@@ -749,6 +749,27 @@ eq "by digest too" yes "$(yes_no is_published ghcr.io/svin24/melissa@sha256:abc)
 eq "a fork's image is not" no "$(yes_no is_published ghcr.io/svin24/melissa-fork:edge)"
 eq "a local build is not" no "$(yes_no is_published localhost/melissa:latest)"
 
+# A reinstall keeps every earlier choice; an environment variable wins.
+keptv() { # [VAR=value ...]: the choices install.sh ends up with, and whether it says what it kept
+    (unset IMAGE AUTO_UPDATE SCHEDULE VERIFY UI_PORT UI_BIND APP_PORT_BASE BIND APP_ADDRESSES HOST_TAILSCALE \
+         TAILSCALE_NAME DOCKER_FORWARD NET_CHECK SET_SYSCTLS; export INSTALL_ENV="$tr_dir/install.env"
+     for kv in "$@"; do export "${kv?}"; done
+     . "$here/install.sh"; echo "$HOST_TAILSCALE $UI_PORT $UI_BIND $BIND <${APP_ADDRESSES-unset}> $DOCKER_FORWARD|$KEPT")
+}
+printf 'IMAGE=x\nUI_PORT=9090\nUI_BIND=127.0.0.2\nHOST_TAILSCALE=no\nDOCKER_FORWARD="no"\nAPP_ADDRESSES=""\n' > "$tr_dir/install.env"
+got=$(FAKE_TAILSCALED=yes keptv)
+eq "reinstall keeps HOST_TAILSCALE=no (the host runs Tailscale)" "no 9090 127.0.0.2 0.0.0.0 <unset> no" "${got%%|*}"
+eq "keeps UI_PORT" yes "$(yes_if '[[ $got == *UI_PORT=9090* ]]')"
+eq "says what it kept" yes "$(yes_if '[[ $got == *"|"*HOST_TAILSCALE=no* ]]')"
+eq "an environment variable wins" "auto 7000 127.0.0.2 0.0.0.0 <unset> no" "$(keptv UI_PORT=7000 HOST_TAILSCALE=auto | sed 's/|.*//')"
+printf 'APP_ADDRESSES="10.0.0.5"\n' > "$tr_dir/install.env"
+eq "APP_ADDRESSES is kept" "<10.0.0.5>" "$(keptv | awk '{print $5}')"
+eq "APP_ADDRESSES= clears it" "<>" "$(keptv APP_ADDRESSES= | awk '{print $5}')"
+eq "no install.env: defaults" "auto 8080 127.0.0.1 0.0.0.0 <unset> auto|" "$(rm -f "$tr_dir/install.env"; keptv)"
+eq "install.sh writes every choice" yes "$(yes_if 'for k in UI_PORT UI_BIND BIND APP_PORT_BASE APP_ADDRESSES ALLOW_ADDRESS_MISMATCH SET_SYSCTLS HOST_TAILSCALE TAILSCALE_NAME DOCKER_FORWARD NET_CHECK NET_CHECK_HOST VERIFY; do grep -q "^$k=" "$here/install.sh" || exit 1; done')"
+eq "the resolved HOST_TAILSCALE is what is stored" yes "$(yes_no grep -qx 'HOST_TAILSCALE=\$host_ts' "$here/install.sh")"
+rm -f "$tr_dir/install.env"
+
 # --- signature policy (trust.sh): one entry added and removed, the rest untouched ---------------
 for tool in jq python3; do
     command -v "$tool" >/dev/null || { echo "skip: $tool not installed"; continue; }
