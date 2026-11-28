@@ -49,6 +49,44 @@ remove_apparmor() {
     say "unloaded and removed the AppArmor profile $MELISSA_APPARMOR_PROFILE ($APPARMOR_DIR/$MELISSA_APPARMOR_PROFILE)"
 }
 
+# drive_units mount|automount: the backup drive's units by name (melissa-host-update writes them for
+# $STATE/backup-drives/<uuid>), found also when the helper is gone or could not let go.
+drive_units() {
+    local prefix f n
+    prefix=$(systemd-escape -p "$STATE/backup-drives") || return 0
+    for f in "$UNITDIR"/*."$1"; do
+        n=${f##*/}
+        case "$n" in "$prefix"-*) printf '%s\n' "$n" ;; esac
+    done
+}
+
+# drives_mounted: a drive is mounted below backup-drives (an automount's own autofs mount aside).
+drives_mounted() {
+    findmnt -rn -o TARGET,FSTYPE 2>/dev/null \
+        | awk -v p="$STATE/backup-drives/" 'index($1, p) == 1 && $2 != "autofs" { f = 1 } END { exit !f }'
+}
+
+# remove_drive_units: unmount the backup drive and remove its units and device drop-ins. 1 while it
+# is mounted and in use; then nothing is changed. The mounts are stopped first (a plain unmount,
+# which fails while busy): stopping an automount first would detach the drive lazily.
+remove_drive_units() {
+    local n f
+    while IFS= read -r n; do systemctl stop "$n" 2>/dev/null || true; done < <(drive_units mount)
+    drives_mounted && return 1
+    while IFS= read -r n; do
+        systemctl disable -q --now "$n" 2>/dev/null || true; rm -f "$UNITDIR/$n"
+    done < <(drive_units automount)
+    while IFS= read -r n; do
+        systemctl disable -q "$n" 2>/dev/null || true; rm -f "$UNITDIR/$n"
+    done < <(drive_units mount)
+    for f in "$UNITDIR"/dev-disk-by?x2duuid-*.device.d/50-melissa-backup.conf; do
+        [ -e "$f" ] || continue
+        rm -f "$f"; rmdir "${f%/*}" 2>/dev/null || true
+    done
+    systemctl daemon-reload 2>/dev/null || true
+    return 0
+}
+
 # Sourced (packaging/container/test-install.sh): only the functions.
 [ "${BASH_SOURCE[0]}" = "$0" ] || return 0
 
@@ -70,6 +108,21 @@ if systemctl cat melissa.service >/dev/null 2>&1; then
     systemctl stop melissa.service || true
 fi
 podman rm -f -i melissa >/dev/null 2>&1 || true
+# The backup drive (melissa-host-update): unmount it and remove its units, before anything is
+# deleted (it is mounted below $STATE). Its backups stay on it.
+if [ -x "$LIBEXEC/melissa-host-update" ] && "$LIBEXEC/melissa-host-update" drive-forget >/dev/null 2>&1; then
+    say "let go of the backup drive (its backups stay on it)"
+fi
+# Whatever the helper left (busy, an older helper, no helper): by name.
+if ! remove_drive_units; then
+    if [ "$PURGE" = yes ]; then
+        echo "melissa-uninstall: a drive is still mounted below $STATE/backup-drives and in use:" \
+            "--purge stops here (Melissa is stopped, nothing else removed). Close what uses it" \
+            "(findmnt | grep backup-drives; fuser -vm <that mount>), then run again." >&2
+        exit 1
+    fi
+    say "WARNING: the backup drive is still in use: it stays mounted below $STATE/backup-drives, with its units"
+fi
 systemctl disable -q --now melissa-update.path melissa-auto-update.timer melissa-check.timer 2>/dev/null || true
 rm -rf "$UNITDIR/melissa-auto-update.timer.d"
 rm -f "$QUADLET" "$UNITDIR/melissa-update.path" "$UNITDIR/melissa-update.service" \
@@ -108,11 +161,14 @@ if [ "$PURGE" = yes ]; then
     for i in "$PREVIOUS" ${IMAGE:+"$IMAGE"}; do
         podman rmi "$i" >/dev/null 2>&1 && say "removed image $i" || true
     done
-    rm -rf "$STATE"
+    # Never into another filesystem: a backup drive still mounted below backup-drives stays whole.
+    rm -rf --one-file-system "$STATE" || say "WARNING: some of $STATE was left (a drive still mounted there?)"
     say "purged"
 else
     rm -rf "$STATE/request" "$STATE/status" "$STATE/running-id" "$STATE/available-for" \
-        "$STATE/available.json" "$STATE/held.json" "$STATE/updated.json" "$STATE/lock" "$STATE/in-progress" "$STATE/pull-tmp"
+        "$STATE/available.json" "$STATE/held.json" "$STATE/updated.json" "$STATE/lock" "$STATE/in-progress" "$STATE/pull-tmp" \
+        "$STATE/drives-last.json" "$STATE/drives.lock"
+    rmdir "$STATE/backup-drives" 2>/dev/null || true
     say "removed. Kept: volume melissa-var (your data), images ($IMAGE${IMAGE:+, }$PREVIOUS if present),"
     say "  $STATE/install.env and $STATE/snapshots (k3s datastore copies). Install again to continue, or run with --purge to delete them."
 fi

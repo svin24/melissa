@@ -18,17 +18,23 @@
 #                                  a unit timeout): health check, else back to the image before
 #   melissa-host-update resume-later   start `resume` in the background if one was cut off
 #                                  (Melissa's ExecStartPost, the update units' ExecStopPost)
+#   melissa-host-update drives     write drives.json (also after `status` and `check`)
+#   melissa-host-update drive-use <id>   use the drive with that filesystem UUID for backups
+#   melissa-host-update drive-forget     stop using the backup drive (its data stays)
 #
 # The server (inside the container, unprivileged) asks by creating an empty file in
 # /var/lib/melissa-container/request (bind-mounted at /run/melissa-update-request), named check,
-# apply, rollback, auto-on, auto-off or schedule-<daily|mon|...|sun>-<00..23>. Only those names are
-# acted on; file contents are never read and nothing else travels from the web.
+# apply, rollback, auto-on, auto-off, schedule-<daily|mon|...|sun>-<00..23>, drives-scan,
+# backup-drive-use-<filesystem UUID> or backup-drive-forget. Only those names are acted on (a UUID
+# only when lsblk lists exactly one filesystem with it); file contents are never read and nothing
+# else travels from the web.
 # Results go to /var/lib/melissa-container/status (root, read-only inside at /run/melissa-update):
 #   status.json  {"image", "auto_update", "schedule", "next_run", "tz_offset", "running", "staged",
 #                 "available", "previous", "held", "just_updated"}
 #   last.json    {"action", "ok", "at", "message", "kind", "version"}
 #   action.json  while something runs: {"action", "step", "version", "bytes_done", "bytes_total",
 #                 "started", "updated"}
+#   drives.json  the drives for backups and the disk check (format 1, see "Drives" below)
 # While an update or rollback switches images, $STATE/in-progress says which (mode, old and new
 # image id, their versions): starts in between don't move the rollback tag, and a cut-off one is
 # finished or undone by `resume`.
@@ -64,6 +70,8 @@ paths() {
     ENV_FILE=$STATE/install.env
     DROPIN=$UNITDIR/$TIMER.d/schedule.conf
     SNAPSHOTS=$STATE/snapshots
+    DRIVES=$STATE/backup-drives
+    DRIVE_RECORD=$STATE/backup-drive
 }
 paths
 
@@ -282,7 +290,8 @@ status() {
 
 # What this helper can do, for the image (read-only inside at /run/melissa-update/helper): k3s-prepare
 # turns Secrets encryption on for an older datastore only once the host snapshots before updates.
-HELPER_FEATURES="snapshots=1"
+HELPER_FEATURES="snapshots=1
+drives=1"
 helper_file() { printf '%s\n' "$HELPER_FEATURES" | write helper; }
 
 # --- Health ---------------------------------------------------------------------------------------
@@ -845,6 +854,463 @@ auto_mode() { # what AUTO_UPDATE is when on, for this image
     case "$(ref)" in localhost/*) echo local ;; *) echo registry ;; esac
 }
 
+# --- Drives (Settings → Backups, the disk check) --------------------------------------------------
+#
+# drives.json (format 1; crates/hoststatus reads it; fields are only ever added):
+#   {"format":1,"updated":<unix>,"drives":[<drive>,...],"drives_shared":bool,
+#    "system_size_bytes":n|null,"system_free_bytes":n|null,"last":{...}|null}
+#   <drive>: {"id" (filesystem UUID),"label","model","size_bytes","free_bytes","fstype","transport",
+#     "removable","connected","system","backup","usable","reason","container_path","free_at",
+#     "mounted_at":[host mount points other than Melissa's],"melissa_mounted"}
+# One entry per filesystem lsblk shows with a UUID (not swap, RAID/LVM/ZFS members, loop, zram or
+# optical). system: on a disk that holds /, /var, /sysroot or the melissa-var volume (or mounted at
+# one of the system's own places; every member of such a multi-device btrfs), reason "system"; or
+# mounted by the host anywhere but /run/media, /media and Melissa's place (the owner's data disk at
+# /home, /srv, ...), reason "in_use". Never usable. usable: ext4, xfs, btrfs, exfat or ntfs (the
+# page warns about the last two), writable, at least MIN_DRIVE_BYTES, not system; reason says why not.
+# The backup drive stays listed while unplugged (connected false, reason not_connected, the values
+# seen last). system_*: the filesystem holding melissa-var (k3s's storage), for the disk check.
+# drives_shared: the running container sees $DRIVES at /run/melissa-backup (else: re-run install.sh).
+# last: the outcome of the last drive request ({"action","ok","at","id","message","busy"}; busy:
+# try again later).
+#
+# The backup drive gets host units by UUID (never a device name): a .mount at $DRIVES/<uuid>
+# (nofail,nosuid,nodev,noexec) and an .automount that mounts it on first use and unmounts it after
+# DRIVE_IDLE without use, so a spinning disk can sleep (DRIVE_AUTOMOUNT=no in install.env: mounted
+# whenever it is plugged in instead). The Quadlet shares $DRIVES at /run/melissa-backup with rslave
+# propagation, so the drive appears inside at /run/melissa-backup/<uuid> (container_path) without a
+# restart. Nothing here ever formats or writes to a drive.
+# Already mounted elsewhere (the desktop under /run/media, the owner's fstab): the filesystem is
+# mounted a second time at Melissa's place and mounted_at says where else it is. The kernel shares
+# one filesystem between both mounts, and udisks won't power a drive off while one is mounted
+# (with the automount: only during a backup). Not a bind of the desktop's mount point: once the desktop
+# unmounts, that bind would be an empty directory on /run that still looks like a mount point. A
+# FUSE mount (ntfs-3g) is refused: two drivers writing one device would corrupt it.
+
+CONTAINER_DRIVES=/run/melissa-backup
+MIN_DRIVE_BYTES=$((8 * 1024 * 1024 * 1024))
+DRIVE_IDLE=10min
+# How long a mount waits for an unplugged drive (else 90 s for every access to the empty place).
+DRIVE_DEVICE_TIMEOUT=10s
+DRIVE_AUTOMOUNT=yes
+LSBLK_COLS=NAME,PATH,PKNAME,TYPE,UUID,LABEL,MODEL,SIZE,FSTYPE,TRAN,RM,HOTPLUG,RO,FSAVAIL,MOUNTPOINTS
+
+# A query that may hang (a dead USB disk, a stuck podman) gives up after 20 s. A shell function of
+# the same name (test-install.sh's stand-ins) runs as it is.
+t20() { if declare -F "$1" >/dev/null; then "$@"; else timeout 20 "$@"; fi; }
+
+declare -gA D=() ROW=() PARENTS=()
+D_N=0
+SYSTEM_DISKS=" "
+
+# lsblk's rows: D[<row>,<COLUMN>], values still \xHH-escaped as lsblk -P prints them (it escapes
+# quotes, backslashes and everything unprintable, so a value never holds a raw quote). ROW[name]:
+# the first row of a device; PARENTS[name]: its parents (a device under several is listed once per
+# parent).
+drive_rows() {
+    local line rest i=0 cols=$LSBLK_COLS out n
+    D=() ROW=() PARENTS=() D_N=0
+    out=$(LC_ALL=C t20 lsblk -P -b -o "$cols" 2>/dev/null) || {
+        # util-linux before 2.37: one mount point per device.
+        cols=${LSBLK_COLS/MOUNTPOINTS/MOUNTPOINT}
+        out=$(LC_ALL=C t20 lsblk -P -b -o "$cols" 2>/dev/null) || return 0
+    }
+    while IFS= read -r line; do
+        rest=$line
+        while [[ $rest =~ ^\ *([A-Z]+)=\"([^\"]*)\"(.*)$ ]]; do
+            D[$i,${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+            rest=${BASH_REMATCH[3]}
+        done
+        n=${D[$i,NAME]:-}
+        [ -n "$n" ] || continue
+        [ -n "${D[$i,MOUNTPOINTS]+x}" ] || D[$i,MOUNTPOINTS]=${D[$i,MOUNTPOINT]:-}
+        [ -n "${ROW[$n]:-}" ] || ROW[$n]=$i
+        [ -z "${D[$i,PKNAME]:-}" ] || PARENTS[$n]+=" ${D[$i,PKNAME]}"
+        i=$((i + 1))
+    done <<<"$out"
+    D_N=$i
+}
+
+unesc() { printf '%b' "$1"; }
+num() { case "$1" in ''|*[!0-9]*) echo null ;; *) echo "$1" ;; esac; }
+# Valid UTF-8 only (a broken label must not break the file for the server's parser).
+utf8() { if command -v iconv >/dev/null 2>&1; then iconv -f UTF-8 -t UTF-8 -c 2>/dev/null; else LC_ALL=C tr -d '\200-\377'; fi; }
+jstr() { # jstr <lsblk value>: a JSON string (no control characters, at most 200 bytes, trimmed) or null
+    local s
+    s=$(unesc "$1" | LC_ALL=C tr -d '\000-\037\177' | head -c 200 | utf8 | sed 's/^ *//; s/ *$//')
+    [ -n "$s" ] || { echo null; return; }
+    s=${s//\\/\\\\}
+    printf '"%s"' "${s//\"/\\\"}"
+}
+valid_id() { [[ $1 =~ ^[0-9A-Za-z-]{1,64}$ ]]; }
+
+disks_of() { # disks_of <name>: the whole disks it is on (itself for a disk), space separated
+    local todo=("$1") seen=" " out='' n p
+    while [ "${#todo[@]}" -gt 0 ]; do
+        n=${todo[0]}; todo=("${todo[@]:1}")
+        case "$seen" in *" $n "*) continue ;; esac
+        seen+="$n "
+        if [ -z "${PARENTS[$n]:-}" ]; then out+="$n "; continue; fi
+        for p in ${PARENTS[$n]}; do todo+=("$p"); done
+    done
+    echo "${out% }"
+}
+
+var_volume_dir() { t20 podman volume inspect "$VOLUME" --format '{{.Mountpoint}}' 2>/dev/null; }
+
+# mount_kind <row>: "system" when mounted at one of the system's own places, "in_use" when mounted
+# anywhere else but the desktop's (/run/media, /media) and Melissa's own place (the owner's data
+# disk at /home, /srv, /mnt/...), else nothing.
+mount_kind() {
+    local mp kind=''
+    while IFS= read -r mp; do
+        [ -n "$mp" ] || continue
+        case "$mp" in
+        /|/var|/sysroot|/usr|/boot|/boot/efi|/efi|'[SWAP]') echo system; return ;;
+        /run/media/*|/media/*|"$DRIVES"/*) ;;
+        *) kind=in_use ;;
+        esac
+    done <<<"$(unesc "${D[$1,MOUNTPOINTS]:-}")"
+    echo "$kind"
+}
+
+on_system_disk() { # on_system_disk <row>
+    local d
+    for d in $(disks_of "${D[$1,NAME]}"); do
+        case "$SYSTEM_DISKS" in *" $d "*) return 0 ;; esac
+    done
+    return 1
+}
+
+# SYSTEM_DISKS: the disks under /, /var, /sysroot (ostree) and the melissa-var volume. SYS_IDS and
+# INUSE_IDS: the filesystem UUIDs that are system (on such a disk, or mounted at a system place) or
+# in use by the host (mount_kind). A filesystem over several devices (btrfs) has one UUID on every
+# member, so each member is what the mounted one is, and a system member's disk is a system disk.
+SYS_IDS=" "
+INUSE_IDS=" "
+find_system_disks() {
+    local p src real i path u kind
+    SYSTEM_DISKS=" " SYS_IDS=" " INUSE_IDS=" "
+    for p in / /var /sysroot "$(var_volume_dir)"; do
+        [ -n "$p" ] && [ -e "$p" ] || continue
+        src=$(t20 findmnt -n -o SOURCE --target "$p" 2>/dev/null | head -n 1)
+        src=${src%%\[*}   # btrfs: /dev/x[/subvolume]
+        case "$src" in /dev/*) ;; *) continue ;; esac
+        real=$(readlink -f "$src" 2>/dev/null || echo "$src")
+        for ((i = 0; i < D_N; i++)); do
+            path=$(unesc "${D[$i,PATH]:-}")
+            if [ "$path" = "$src" ] || [ "$path" = "$real" ]; then
+                SYSTEM_DISKS+="$(disks_of "${D[$i,NAME]}") "
+            fi
+        done
+    done
+    for ((i = 0; i < D_N; i++)); do
+        u=${D[$i,UUID]:-}
+        [ -n "$u" ] || continue
+        kind=$(mount_kind "$i")
+        if [ "$kind" = system ] || on_system_disk "$i"; then SYS_IDS+="$u "
+        elif [ "$kind" = in_use ]; then INUSE_IDS+="$u "; fi
+    done
+    for ((i = 0; i < D_N; i++)); do
+        case "$SYS_IDS" in *" ${D[$i,UUID]:-none} "*) SYSTEM_DISKS+="$(disks_of "${D[$i,NAME]}") " ;; esac
+    done
+}
+
+listed() { # listed <row>: a filesystem the owner could mean
+    valid_id "${D[$1,UUID]:-}" || return 1
+    case "${D[$1,TYPE]:-}" in loop|rom) return 1 ;; esac
+    case "${D[$1,NAME]}" in zram*) return 1 ;; esac
+    case "${D[$1,FSTYPE]:-}" in ''|swap|*_member) return 1 ;; esac
+    return 0
+}
+
+fs_supported() { case "$1" in ext4|xfs|btrfs|exfat|ntfs) return 0 ;; *) return 1 ;; esac; }
+
+# row_info <row>: I_DISK (its disk's row), I_TRAN, I_REMOVABLE, I_FS, I_SIZE.
+row_info() {
+    local i=$1 disk
+    disk=$(disks_of "${D[$i,NAME]}"); disk=${disk%% *}
+    I_DISK=${ROW[$disk]:-$i}
+    I_TRAN=$(unesc "${D[$i,TRAN]:-${D[$I_DISK,TRAN]:-}}")
+    [[ $I_TRAN =~ ^[a-z0-9_-]{1,20}$ ]] || I_TRAN=unknown
+    I_REMOVABLE=false
+    if [ "${D[$i,RM]:-}" = 1 ] || [ "${D[$i,HOTPLUG]:-}" = 1 ] \
+        || [ "${D[$I_DISK,RM]:-}" = 1 ] || [ "${D[$I_DISK,HOTPLUG]:-}" = 1 ]; then I_REMOVABLE=true; fi
+    I_FS=${D[$i,FSTYPE]:-}
+    [[ $I_FS =~ ^[A-Za-z0-9_.-]{1,32}$ ]] || I_FS=unknown
+    I_SIZE=$(num "${D[$i,SIZE]:-}"); [ "$I_SIZE" != null ] || I_SIZE=0
+}
+
+# classify <row>: C_SYSTEM, C_USABLE (true|false) and C_REASON (JSON).
+# in_use (the host's own data disk) is system too: never Melissa's to mount.
+classify() {
+    local i=$1 u=" ${D[$1,UUID]:-none} "
+    row_info "$i"
+    C_SYSTEM=false
+    if on_system_disk "$i"; then C_SYSTEM=true; fi
+    case "$SYS_IDS" in *"$u"*) C_SYSTEM=true ;; esac
+    C_USABLE=false
+    if [ "$C_SYSTEM" = true ]; then C_REASON='"system"'
+    elif case "$INUSE_IDS" in *"$u"*) true ;; *) false ;; esac; then C_SYSTEM=true; C_REASON='"in_use"'
+    elif ! fs_supported "$I_FS"; then C_REASON='"unsupported_fs"'
+    elif [ "${D[$i,RO]:-}" = 1 ]; then C_REASON='"read_only"'
+    elif [ "$I_SIZE" -lt "$MIN_DRIVE_BYTES" ]; then C_REASON='"too_small"'
+    else C_USABLE=true; C_REASON=null; fi
+}
+
+# The backup drive Melissa uses ($DRIVE_RECORD: what lsblk said when last seen, never sourced).
+record_get() { sed -n "s/^$1=//p" "$DRIVE_RECORD" 2>/dev/null | head -n 1; }
+record_uuid() { local u; u=$(record_get UUID); if valid_id "$u"; then echo "$u"; fi; }
+record_write() { # record_write <row> <free> <free_at>
+    row_info "$1"
+    printf 'UUID=%s\nFSTYPE=%s\nLABEL=%s\nMODEL=%s\nSIZE=%s\nTRAN=%s\nREMOVABLE=%s\nFREE=%s\nFREE_AT=%s\n' \
+        "${D[$1,UUID]}" "$I_FS" "${D[$1,LABEL]:-}" "${D[$I_DISK,MODEL]:-}" "$I_SIZE" "$I_TRAN" \
+        "$I_REMOVABLE" "$2" "$3" | keep backup-drive
+}
+
+drive_json() { # drive_json <row> <backup drive's uuid>
+    local i=$1 u=${D[$1,UUID]} backup=false cpath=null mine=false others='' mp free free_at=null rfree
+    classify "$i"
+    [ "$u" = "$2" ] && { backup=true; cpath="\"$CONTAINER_DRIVES/$u\""; }
+    while IFS= read -r mp; do
+        [ -n "$mp" ] || continue
+        if [ "$mp" = "$DRIVES/$u" ]; then mine=true; continue; fi
+        mp=${mp//\\/\\x5c}; others+="${others:+,}$(jstr "$mp")"
+    done <<<"$(unesc "${D[$i,MOUNTPOINTS]:-}")"
+    free=$(num "${D[$i,FSAVAIL]:-}")
+    if [ "$free" != null ]; then
+        free_at=$(now)
+    elif [ "$backup" = true ]; then
+        # Not mounted now (the automount let it sleep): what it had when last seen mounted.
+        rfree=$(num "$(record_get FREE)")
+        if [ "$rfree" != null ]; then free=$rfree; free_at=$(num "$(record_get FREE_AT)"); fi
+    fi
+    if [ "$backup" = true ]; then
+        record_write "$i" "${free/null/}" "${free_at/null/}"
+    fi
+    printf '{"id":"%s","label":%s,"model":%s,"size_bytes":%s,"free_bytes":%s,"fstype":"%s","transport":"%s","removable":%s,"connected":true,"system":%s,"backup":%s,"usable":%s,"reason":%s,"container_path":%s,"free_at":%s,"mounted_at":[%s],"melissa_mounted":%s}' \
+        "$u" "$(jstr "${D[$i,LABEL]:-}")" "$(jstr "${D[$I_DISK,MODEL]:-}")" "$I_SIZE" "$free" "$I_FS" \
+        "$I_TRAN" "$I_REMOVABLE" "$C_SYSTEM" "$backup" "$C_USABLE" "$C_REASON" "$cpath" "$free_at" \
+        "$others" "$mine"
+}
+
+absent_json() { # the backup drive while it is not plugged in, from the record
+    local u=$1 fs tran rem
+    fs=$(record_get FSTYPE); [[ $fs =~ ^[A-Za-z0-9_.-]{1,32}$ ]] || fs=unknown
+    tran=$(record_get TRAN); [[ $tran =~ ^[a-z0-9_-]{1,20}$ ]] || tran=unknown
+    rem=$(record_get REMOVABLE); [ "$rem" = true ] || rem=false
+    printf '{"id":"%s","label":%s,"model":%s,"size_bytes":%s,"free_bytes":%s,"fstype":"%s","transport":"%s","removable":%s,"connected":false,"system":false,"backup":true,"usable":false,"reason":"not_connected","container_path":"%s/%s","free_at":%s,"mounted_at":[],"melissa_mounted":false}' \
+        "$u" "$(jstr "$(record_get LABEL)")" "$(jstr "$(record_get MODEL)")" \
+        "$(num "$(record_get SIZE)" | sed 's/^null$/0/')" "$(num "$(record_get FREE)")" "$fs" "$tran" "$rem" \
+        "$CONTAINER_DRIVES" "$u" "$(num "$(record_get FREE_AT)")"
+}
+
+# Does the running container see $DRIVES at /run/melissa-backup, with later mounts propagating in?
+drives_shared() {
+    local m
+    m=$(t20 podman container inspect "$NAME" --format '{{range .Mounts}}{{.Destination}}={{.Propagation}} {{end}}' 2>/dev/null) \
+        || { echo false; return; }
+    case " $m " in
+    *" $CONTAINER_DRIVES=rslave "*|*" $CONTAINER_DRIVES=slave "*|*" $CONTAINER_DRIVES=rshared "*|*" $CONTAINER_DRIVES=shared "*) echo true ;;
+    *) echo false ;;
+    esac
+}
+
+# "<size> <free>" in bytes of the filesystem holding melissa-var (k3s's storage), else /var's.
+system_space() {
+    local d; d=$(var_volume_dir)
+    [ -n "$d" ] && [ -d "$d" ] || d=/var
+    t20 df -PB1 "$d" 2>/dev/null | awk 'NR == 2 { print $2, $4 }'
+}
+
+# drive_last <action> <ok> <id> <message> [busy]: the outcome for the page (drives.json "last";
+# "busy":true when it may simply be tried again later).
+drive_last() {
+    local id=null busy=false
+    valid_id "$3" && id="\"$3\""
+    [ "${5:-}" = busy ] && busy=true
+    printf '{"action":"%s","ok":%s,"at":%s,"id":%s,"message":"%s","busy":%s}\n' \
+        "$1" "$2" "$(now)" "$id" "$(clean "$4")" "$busy" | keep drives-last.json
+    echo "melissa-host-update: drive $1 ok=$2 $4"
+}
+
+DRIVES_LOCKED=no
+DRIVES_LOCK_WAIT=300
+drives_lock() { # drives_lock <action>: one drive action or scan at a time (they are quick)
+    [ "$DRIVES_LOCKED" = yes ] && return 0
+    if exec 8>"$STATE/drives.lock" && flock -w "$DRIVES_LOCK_WAIT" 8; then DRIVES_LOCKED=yes; return 0; fi
+    drive_last "$1" false "" "busy: another drive action is still running; try again later" busy
+    return 1
+}
+
+# The backup job's lock (crates/backup Device::lock: flock on lock in its config directory, on the
+# melissa-var volume), held while Melissa lets go of a drive so that no backup starts meanwhile. 1
+# when a backup holds it now. No backup set up yet (no directory): nothing to hold.
+backup_lock() {
+    local d dir
+    d=$(var_volume_dir)
+    [ -n "$d" ] || return 0
+    dir=$d/lib/melissa-container/backup
+    [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+    exec 7>>"$dir/lock" && flock -n 7
+}
+backup_unlock() { exec 7>&-; }
+
+drives_scan() {
+    local adopted i n names=" " list='' found=no ss sf last=null
+    drives_lock scan || return 1
+    drive_rows
+    find_system_disks
+    adopted=$(record_uuid)
+    for ((i = 0; i < D_N; i++)); do
+        listed "$i" || continue
+        n=${D[$i,NAME]}
+        case "$names" in *" $n "*) continue ;; esac
+        names+="$n "
+        [ "${D[$i,UUID]}" = "$adopted" ] && found=yes
+        list+="${list:+,}$(drive_json "$i" "$adopted")"
+    done
+    if [ -n "$adopted" ] && [ "$found" = no ]; then list+="${list:+,}$(absent_json "$adopted")"; fi
+    read -r ss sf <<<"$(system_space)"
+    [ -r "$STATE/drives-last.json" ] && last=$(head -n 1 "$STATE/drives-last.json")
+    printf '{"format":1,"updated":%s,"drives":[%s],"drives_shared":%s,"system_size_bytes":%s,"system_free_bytes":%s,"last":%s}\n' \
+        "$(now)" "$list" "$(drives_shared)" "$(num "${ss:-}")" "$(num "${sf:-}")" "${last:-null}" | write drives.json
+}
+
+# Unit names for the drive with filesystem UUID <uuid>.
+drive_unit() { systemd-escape -p --suffix="$2" "$DRIVES/$1"; } # drive_unit <uuid> mount|automount
+dev_unit() { systemd-escape -p --suffix=device "/dev/disk/by-uuid/$1"; }
+mount_type() { case "$1" in ntfs) echo ntfs3 ;; *) echo "$1" ;; esac; } # the kernel's driver, never FUSE
+
+unit_file() { # unit_file <name>: stdin -> $UNITDIR/<name>, whole or not at all
+    cat > "$UNITDIR/$1.new" && mv -f "$UNITDIR/$1.new" "$UNITDIR/$1"
+}
+
+drive_units_write() { # drive_units_write <uuid> <fstype>
+    local u=$1 where=$DRIVES/$1 mount auto dev
+    mount=$(drive_unit "$u" mount) && auto=$(drive_unit "$u" automount) && dev=$(dev_unit "$u") || return 1
+    [ "$DRIVE_AUTOMOUNT" = no ] || DRIVE_AUTOMOUNT=yes
+    mkdir -p "$where" && chmod 0755 "$DRIVES" || return 1
+    {
+        printf '# Written by melissa-host-update: the drive Melissa backs up to (filesystem %s).\n' "$u"
+        printf '# Removed by "melissa-host-update drive-forget" (Settings → Backups). Never formats.\n'
+        printf '[Unit]\nDescription=Melissa backup drive %s\nDocumentation=file:///usr/local/share/melissa/README.md\n\n' "$u"
+        printf '[Mount]\nWhat=/dev/disk/by-uuid/%s\nWhere=%s\nType=%s\nOptions=nofail,nosuid,nodev,noexec\nTimeoutSec=120\n' \
+            "$u" "$where" "$(mount_type "$2")"
+        if [ "$DRIVE_AUTOMOUNT" = no ]; then printf '\n[Install]\nWantedBy=%s\n' "$dev"; fi
+    } | unit_file "$mount" || return 1
+    if [ "$DRIVE_AUTOMOUNT" = yes ]; then
+        {
+            printf '# Written by melissa-host-update: mounts the backup drive when used, unmounts it when idle.\n'
+            printf '[Unit]\nDescription=Melissa backup drive %s (mounted when used)\n\n' "$u"
+            printf '[Automount]\nWhere=%s\nTimeoutIdleSec=%s\n\n[Install]\nWantedBy=local-fs.target\n' "$where" "$DRIVE_IDLE"
+        } | unit_file "$auto" || return 1
+    else
+        rm -f "$UNITDIR/$auto"
+    fi
+    # An unplugged drive: a use fails after DRIVE_DEVICE_TIMEOUT, not systemd's 90 s.
+    mkdir -p "$UNITDIR/$dev.d" \
+        && printf '# Written by melissa-host-update (Melissa backup drive).\n[Unit]\nJobRunningTimeoutSec=%s\n' \
+            "$DRIVE_DEVICE_TIMEOUT" | unit_file "$dev.d/50-melissa-backup.conf" || return 1
+    systemctl daemon-reload
+    if [ "$DRIVE_AUTOMOUNT" = yes ]; then systemctl enable -q --now "$auto"
+    else systemctl enable -q "$mount"; fi
+}
+
+# drive_mounted <uuid>: the drive itself is mounted at Melissa's place (the automount's own autofs
+# mount there does not count).
+drive_mounted() {
+    systemctl is-active -q "$(drive_unit "$1" mount)" 2>/dev/null \
+        || t20 findmnt -rn -o FSTYPE --mountpoint "$DRIVES/$1" 2>/dev/null | grep -qvx autofs
+}
+
+# drive_units_remove <uuid>: unmount and remove its units (the drive's data stays). 1 when it is in
+# use (a backup runs, or holds the backup job's lock): then nothing changes.
+drive_units_remove() {
+    local rc=0
+    backup_lock || return 1
+    drive_units_remove_locked "$1" || rc=$?
+    backup_unlock
+    return "$rc"
+}
+drive_units_remove_locked() {
+    local u=$1 where=$DRIVES/$1 mount auto dev
+    mount=$(drive_unit "$u" mount) && auto=$(drive_unit "$u" automount) && dev=$(dev_unit "$u") || return 1
+    # The mount first, a plain unmount: it fails (EBUSY) and the drive stays mounted while anything
+    # uses it. Never the automount first: stopping it detaches what is mounted below it lazily
+    # (MNT_DETACH), the mount unit reports inactive, and a backup would go on writing through the
+    # container's copy (both seen in a throwaway container). Left: an access in the moment between
+    # the two stops is detached the same way; the backup job's lock keeps backups out of it.
+    systemctl stop "$mount" 2>/dev/null
+    drive_mounted "$u" && return 1
+    [ ! -e "$UNITDIR/$auto" ] || systemctl disable -q --now "$auto" 2>/dev/null
+    systemctl disable -q "$mount" 2>/dev/null
+    rm -f "$UNITDIR/$mount" "$UNITDIR/$auto" "$UNITDIR/$dev.d/50-melissa-backup.conf"
+    rmdir "$UNITDIR/$dev.d" 2>/dev/null
+    systemctl daemon-reload
+    # Only ever an empty directory (rmdir), never the drive's files.
+    rmdir "$where" 2>/dev/null
+    return 0
+}
+
+fuse_mounted() { t20 findmnt -rn -o FSTYPE -S "$1" 2>/dev/null | grep -q '^fuse'; } # fuse_mounted <device>
+
+# drive_use <uuid>: make the filesystem with that UUID (exactly one in lsblk's list, connected,
+# usable) Melissa's backup drive, in place of the one before.
+drive_use() {
+    local want=$1 i row='' n=0 names=" " u old where
+    if ! valid_id "$want"; then drive_last use false "" "not a drive id"; return 1; fi
+    drives_lock use || return 1
+    drive_rows
+    find_system_disks
+    for ((i = 0; i < D_N; i++)); do
+        listed "$i" && [ "${D[$i,UUID]}" = "$want" ] || continue
+        case "$names" in *" ${D[$i,NAME]} "*) continue ;; esac
+        names+="${D[$i,NAME]} "; row=$i; n=$((n + 1))
+    done
+    if [ "$n" = 0 ]; then drive_last use false "$want" "no connected drive has this id (is it plugged in?)"; return 1; fi
+    if [ "$n" -gt 1 ]; then drive_last use false "$want" "several filesystems have this id (a copied drive?): not used"; return 1; fi
+    u=${D[$row,UUID]}
+    classify "$row"
+    if [ "$C_USABLE" != true ]; then
+        drive_last use false "$u" "this drive can't hold backups (${C_REASON//\"/})"; return 1
+    fi
+    if fuse_mounted "$(unesc "${D[$row,PATH]}")"; then
+        drive_last use false "$u" "it is mounted with a FUSE driver (ntfs-3g): unmount it on the host first"; return 1
+    fi
+    old=$(record_uuid)
+    if [ -n "$old" ] && [ "$old" != "$u" ]; then
+        if ! drive_units_remove "$old"; then
+            drive_last use false "$u" "busy: the current backup drive is in use (a backup running?); try again later" busy; return 1
+        fi
+        rm -f "$DRIVE_RECORD"
+    fi
+    if ! drive_units_write "$u" "$I_FS" || ! systemctl start "$(drive_unit "$u" mount)"; then
+        drive_units_remove "$u" && rm -f "$DRIVE_RECORD"
+        drive_last use false "$u" "could not mount it (the host's journal says why: journalctl -b -e)"; return 1
+    fi
+    record_write "$row" "" ""
+    where=$(unesc "${D[$row,MOUNTPOINTS]:-}" | grep -vx -- "$DRIVES/$u" | grep -v '^$' | head -n 1)
+    drive_last use true "$u" "backups go to this drive${where:+ (also mounted at $where)}"
+}
+
+drive_forget() {
+    local u
+    drives_lock forget || return 1
+    u=$(record_uuid)
+    if [ -z "$u" ]; then rm -f "$DRIVE_RECORD"; drive_last forget true "" "no backup drive"; return 0; fi
+    if ! drive_units_remove "$u"; then
+        drive_last forget false "$u" "busy: the backup drive is in use (a backup running?); try again later" busy; return 1
+    fi
+    rm -f "$DRIVE_RECORD"
+    drive_last forget true "$u" "Melissa no longer uses this drive (its backups stay on it)"
+}
+
+drives_scan_later() {
+    systemd-run --no-block --quiet --collect --unit=melissa-drives-scan \
+        "$(readlink -f "$0")" drives >/dev/null 2>&1 || true
+}
+
 # --- Requests from the server ---------------------------------------------------------------------
 
 # Delete the datastore snapshots (a factory reset: they hold the old data and its Secrets key).
@@ -873,6 +1339,15 @@ requests() {
         n=${f#schedule-}
         if valid_schedule "$n"; then SCHEDULE=$n; setting=yes; fi
     done
+    # Backup drives: a fresh list, a drive to use (its filesystem UUID, checked against lsblk's
+    # list, never used as a path before that), or none.
+    local drives=no use=()
+    for f in "${seen[@]}"; do
+        case "$f" in
+        drives-scan|backup-drive-forget) drives=yes ;;
+        backup-drive-use-*) drives=yes; use+=("${f#backup-drive-use-}") ;;
+        esac
+    done
     # forget-snapshots: a factory reset inside removed the datastore these copies are of.
     if has forget-snapshots; then todo+=(forget_snapshots); fi
     for verb in check apply rollback; do
@@ -886,6 +1361,13 @@ requests() {
         status
         echo "melissa-host-update: automatic updates $AUTO_UPDATE, schedule $SCHEDULE"
     fi
+    # Before the update verbs (an apply can take long); quick, and under their own lock.
+    if [ "$drives" = yes ]; then
+        if has backup-drive-forget; then drive_forget; fi
+        if [ "${#use[@]}" = 1 ]; then drive_use "${use[0]}"
+        elif [ "${#use[@]}" -gt 1 ]; then drive_last use false "" "several drives were asked for at once: none was used"; fi
+        drives_scan
+    fi
     for verb in "${todo[@]}"; do "$verb"; done
 }
 
@@ -895,14 +1377,30 @@ load_env
 mkdir -p "$STATUS"
 helper_file 2>/dev/null || true
 case "${1:-}" in
-status) status; if [ "$(id -u)" = 0 ]; then resume_later; fi ;;
+status)
+    status
+    # After every start: drives_shared says whether this container sees the backup drives. In the
+    # background, so a hanging drive never holds up Melissa's start.
+    if [ "$(id -u)" = 0 ]; then drives_scan_later; resume_later; fi ;;
 check|requests)
     [ "$(id -u)" = 0 ] || { echo "melissa-host-update: run as root" >&2; exit 1; }
     # A cut-off update first (it needs the lock the action would take).
     cut_off && resume
-    "$1" ;;
+    "$1"; rc=$?
+    # The daily check refreshes the drive list too (free space, drives plugged in meanwhile).
+    if [ "$1" = check ]; then drives_scan || true; fi
+    exit "$rc" ;;
 apply|auto|rollback|timers|resume|resume-later)
     [ "$(id -u)" = 0 ] || { echo "melissa-host-update: run as root" >&2; exit 1; }
     "${1//-/_}" ;;
-*) sed -n '2,39p' "$0"; exit 2 ;;
+drives|drive-use|drive-forget)
+    [ "$(id -u)" = 0 ] || { echo "melissa-host-update: run as root" >&2; exit 1; }
+    rc=0
+    case "$1" in
+    drive-use) drive_use "${2:-}" || rc=$? ;;
+    drive-forget) drive_forget || rc=$? ;;
+    esac
+    drives_scan && echo "melissa-host-update: $STATUS/drives.json"
+    exit "$rc" ;;
+*) sed -n '2,44p' "$0"; exit 2 ;;
 esac

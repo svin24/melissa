@@ -2197,3 +2197,18 @@ everywhere modern hardware is"); nothing else. Why: "modern Linux devices with m
   `build-gate`; the job still starts as soon as the image is built, on its own runner, so a publish waits about
   two more minutes. It had passed all 10 runs it ran in (advisory). Its one outside dependency, the busybox pull
   from Docker Hub, is done first with retries.
+- **2026-11-28 — Backup drives are mounted on the host, by UUID, with an automount, and shared into the
+  container with rslave propagation.** The host's `melissa-host-update` lists filesystems (`drives.json`, read by
+  `crates/hoststatus`; also the free space of `melissa-var`'s filesystem for the disk check) and, on the server's
+  fixed-name request, writes a `.mount` (`nofail,nosuid,nodev,noexec`, the kernel's driver) and an `.automount`
+  (10 minutes idle) for `/var/lib/melissa-container/backup-drives/<uuid>`, which the Quadlet shares at
+  `/run/melissa-backup` (rslave). The id is used only after lsblk lists exactly one filesystem with it; the
+  system disk, vfat, read-only, small (< 8 GiB) and FUSE-mounted filesystems are refused; nothing formats. A
+  drive the desktop has mounted under `/run/media` is mounted a second time at Melissa's place (the kernel
+  shares the filesystem; `mounted_at` shows the other). Why: the container must not touch devices (the udev
+  incident above); by UUID survives device renames; the automount lets a spinning disk sleep and keeps it
+  unmounted (safe to pull) between backups; rslave shows a drive mounted later without a restart. Alternatives:
+  mounting inside the container (needs devices and udev there), an fstab line (editing the owner's file), a
+  bind of the desktop's `/run/media` mount (becomes an empty mount point on `/run` when the desktop unmounts,
+  which the backup's check can't tell from the drive), refusing desktop-mounted drives (GNOME mounts every
+  drive at plug-in). Design: `docs/design/BACKUPS-2026-11-28.md`, "Drives".

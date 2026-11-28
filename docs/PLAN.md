@@ -860,7 +860,10 @@ Roadmap (rough, phases may overlap):
   image) behind a `BackupEngine` trait, a root `melissa-backup` unit driven by fixed-name requests, Melissa's
   state + a raw k3s snapshot + every app's export (spec, labels, Secret values, volumes) with app-aware hooks
   (the spec's `backup` field), weekly by default, optional encryption with a recovery key, marker-checked
-  drive, one-app restore. Open: the drive helper, the Settings UI, the first-run restore flow (Q113).
+  drive, one-app restore. Host drive support built (2026-11-28): `melissa-host-update` lists drives in
+  `drives.json` (also free space for the disk check; `crates/hoststatus` reads it) and mounts the chosen
+  one by UUID with an automount, shared into the container at `/run/melissa-backup` (rslave). Open: the
+  Settings UI, the first-run restore flow (Q113).
 - **M5 — Published image:** the container image signed and on an update channel (ghcr.io; owner's yes given
   2026-11-27, `:edge` from master first, `:stable` from tags); later
   the reference distro (bootc, archived) with an installer/first-boot flow.
@@ -1817,10 +1820,18 @@ Roadmap (rough, phases may overlap):
     backed up: after a restore, agents sign in again. A backup missed because the drive was away runs as
     soon as the drive is back (the hourly check), not at the next slot. Before every restore the app's
     current data is kept as `<volume>.pre-restore-<UTC time>` for 7 days.
-    Open: what happens when the old device is still around (two devices with one device id). (b) The
-    drive helper: who mounts a drive the owner picks below `/run/melissa-backup/<name>` (host helper vs
-    inside the container), labels, safe unplug, refusing a target on the same disk as `/var` (root
-    already refuses a target that is not a mounted filesystem). (c) Settings UI: set up (encryption on by
+    Open: what happens when the old device is still around (two devices with one device id). (b) ~~The
+    drive helper~~ Built 2026-11-28 on the host (the container never touches devices): `melissa-host-update`
+    writes `drives.json` (crates/hoststatus), takes `drives-scan`, `backup-drive-use-<uuid>` (checked
+    against lsblk) and `backup-drive-forget`, refuses the system disk, mounts by UUID with an automount
+    (10 min idle) at `/var/lib/melissa-container/backup-drives/<uuid>` = `/run/melissa-backup/<uuid>`
+    inside (Quadlet volume, rslave; older installs re-run install.sh, `drives_shared`). A drive the desktop
+    mounted is mounted a second time, not bound or refused (design doc, "Drives"). After review: letting
+    go stops the mount before the automount (whose stop detaches lazily) under the backup job's lock;
+    the host's own data disks are `in_use`; uninstall `--purge` stops while a drive is mounted. Still to verify on
+    real hardware: the automount triggered from inside the container, udisks's eject beside Melissa's
+    mount, exFAT/NTFS with restic. Open: whether a copied drive plugged in beside the backup drive
+    (same UUID) needs more than the refusal at adoption; a page-side "safely remove". (c) Settings UI: set up (encryption on by
     default, the recovery key shown once with "I have written it down" → `ack-key`), schedule, retention,
     last run per item, restore one app (pick a run). (d) First-run "restore this device": enter the key,
     `adopt`, `restore_state`, redeploy each app from its backed-up spec, restore it; whether to offer the

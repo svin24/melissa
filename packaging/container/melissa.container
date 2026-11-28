@@ -76,6 +76,11 @@ Volume=melissa-var:/var
 # Updates: the host helper writes status here (read-only inside) and picks up requests there.
 Volume=/var/lib/melissa-container/status:/run/melissa-update:ro,z
 Volume=/var/lib/melissa-container/request:/run/melissa-update-request:z
+# Backups: the host helper mounts the drive the owner picks at backup-drives/<filesystem UUID>
+# (melissa-host-update, an automount). rslave: a drive mounted (or unmounted) later appears inside
+# at /run/melissa-backup/<UUID> without a restart; nothing inside propagates back to the host. No
+# :z: relabelling would walk a mounted drive's files (--privileged runs without SELinux separation).
+Volume=/var/lib/melissa-container/backup-drives:/run/melissa-backup:rslave
 StopTimeout=60
 
 [Service]
