@@ -1027,7 +1027,8 @@ fn normal(
             card.history.push(("Restore problem".into(), e.clone()));
         }
     }
-    let latest = last.map(|r| moment(r.started, now, hours));
+    // Said mid-sentence ("the copy from today at 10:36").
+    let latest = last.map(|r| lower_first(&moment(r.started, now, hours)));
 
     let head = if busy {
         HeadState::Busy
