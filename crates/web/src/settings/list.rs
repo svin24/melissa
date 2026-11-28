@@ -88,6 +88,10 @@ async fn values(ui: &Ui, providers: Option<&pages::ProvidersView>) -> ListLevel 
             None => "Firewall".into(),
         };
         values.push((pages::APPS_URL, apps));
+        values.push((
+            super::backup_pages::BACKUPS_URL,
+            super::backups::list_word(ui).into(),
+        ));
         let tailscale = match ui.settings.parts().tailscale.clone() {
             Some(c) => tailscale_words(&c.cached_state().await),
             None => None,

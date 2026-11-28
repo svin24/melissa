@@ -60,6 +60,10 @@
 //! - `GET /settings/apps`; `POST /ui/settings/apps` (`open_to` = `this_device`, `tailnet` or
 //!   `home_network`): who may open the apps on this device, applied at once (`apps.rs`;
 //!   container install only, else the page says the host's firewall decides).
+//! - `GET /settings/backups[?drive=1]` (`backups.rs`, markup in `backup_pages.rs`): set up
+//!   (drive, encryption with the recovery key shown once, schedule), the status and Back up
+//!   now, the schedule, Restore one app (typed word RESTORE; password again). Only request
+//!   files for root's backup unit and the host helper, see `backups.rs` for the routes.
 //! - `GET /settings/tailscale` (`tailscale.rs`): Melissa's own Tailscale, off by default;
 //!   `GET /ui/settings/tailscale[?waiting=1]` the region (polled while starting; `waiting`:
 //!   204 while a sign-in page is open), `POST /ui/settings/tailscale/{enable|disable}`, and
@@ -122,6 +126,8 @@ mod add_provider;
 pub(crate) mod agents;
 mod apply;
 mod apps;
+pub(crate) mod backup_pages;
+pub(crate) mod backups;
 mod developer;
 mod device;
 mod files;
@@ -203,6 +209,9 @@ pub struct SettingsParts {
     pub tailscale: Option<melissa_settings::tailscale::TailscaleControl>,
     /// Factory reset (Settings → Reset); `None`: not on this install (no root unit).
     pub factory_reset: Option<melissa_settings::factory_reset::Requester>,
+    /// Backups (Settings → Backups): root's backup unit and the host's drives; `None`: not on
+    /// this install.
+    pub backups: Option<backups::BackupEnv>,
     /// First-run setup sends the owner through its steps (`setup.rs`); off in routers built
     /// for tests, which open the chat directly.
     pub onboarding: bool,
@@ -271,6 +280,7 @@ impl Settings {
             setup_passwords: None,
             tailscale: None,
             factory_reset: None,
+            backups: None,
             onboarding: false,
             attention: crate::attention::Attention::in_memory(crate::attention::Sources::none()),
             push: None,
@@ -543,6 +553,28 @@ pub(crate) fn ui_routes() -> Router<Ui> {
         .route("/ui/settings/schedules/wait", post(schedules::wait))
         .route(pages::APPS_URL, get(apps::page))
         .route("/ui/settings/apps", post(apps::save))
+        .route(backup_pages::BACKUPS_URL, get(backups::page))
+        .route("/ui/settings/backups", get(backups::region))
+        .route("/ui/settings/backups/scan", post(backups::scan))
+        .route("/ui/settings/backups/drive", post(backups::choose_drive))
+        .route("/ui/settings/backups/encryption", post(backups::encryption))
+        .route("/ui/settings/backups/setup", post(backups::setup))
+        .route(backup_pages::RESTORE_ALL_URL, post(backups::restore_all))
+        .route(backup_pages::REINSTALL_URL, post(backups::reinstall::start))
+        .route(
+            backup_pages::REINSTALL_REGION_URL,
+            get(backups::reinstall::poll),
+        )
+        .route(backup_pages::KEY_URL, post(backups::recovery_key))
+        .route(backup_pages::KEY_REVEAL_URL, post(backups::reveal_key))
+        .route(backup_pages::WITHDRAW_URL, post(backups::withdraw))
+        .route(backup_pages::CANCEL_DRIVE_URL, post(backups::cancel_drive))
+        .route("/ui/settings/backups/key-saved", post(backups::key_saved))
+        .route("/ui/settings/backups/start", post(backups::start))
+        .route("/ui/settings/backups/run", post(backups::run))
+        .route("/ui/settings/backups/when", post(backups::when))
+        .route("/ui/settings/backups/keep", post(backups::keep))
+        .route("/ui/settings/backups/restore", post(backups::restore))
         .route(pages::TAILSCALE_URL, get(tailscale::page))
         .route("/ui/settings/tailscale", get(tailscale::region))
         .route("/ui/settings/tailscale/enable", post(tailscale::enable))

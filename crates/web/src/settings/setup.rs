@@ -34,15 +34,16 @@ use melissa_agent::lead::backends::BackendView;
 use serde::Deserialize;
 
 use super::{
+    backups::first_run,
     device,
     pages::{self, ProvidersView, Step as ProviderStep},
     providers, tailscale, voice,
 };
 use crate::{
     components::{
-        link_button, live_region, notice, notice_link, provider_tiles, select_field_at,
-        setup_actions, setup_page, setup_submit, text_field, Btn, Choice, ProviderTile, TileLink,
-        Tone,
+        link_button, live_region, notice, notice_link, provider_tiles, radio_list, select_field_at,
+        setup_actions, setup_page, setup_submit, text_field, Btn, Choice, ProviderTile, RadioRow,
+        TileLink, Tone,
     },
     feed::backend_label,
     ui::Ui,
@@ -52,6 +53,8 @@ pub(crate) const SETUP_URL: &str = "/setup";
 pub(crate) const EXTRAS_URL: &str = "/setup/extras";
 pub(crate) const PROVIDER_URL: &str = "/setup/provider";
 pub(crate) const DISMISS_URL: &str = "/ui/setup/dismiss";
+const START_URL: &str = "/ui/setup/start";
+const RESTORE_URL: &str = "/setup/restore";
 const MODEL_REGION_ID: &str = "setup-model";
 /// The model list is asked for again this many times (every 3 s) while a provider hasn't
 /// reported its models yet.
@@ -60,6 +63,11 @@ const MODEL_POLLS: u32 = 10;
 /// The steps, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SetupStep {
+    /// "Start fresh" or "Restore from a backup" (owner design "Draft — Backups" board 9,
+    /// 2026-11-28). Asked once, on a device where nothing is set up yet; not in [`STEPS`]
+    /// (never put off, never in the checklist). "Start fresh" is kept as `start` in the
+    /// steps put off.
+    Start,
     Device,
     Provider,
     Model,
@@ -76,6 +84,7 @@ pub(crate) const STEPS: [SetupStep; 4] = [
 impl SetupStep {
     pub(crate) fn key(self) -> &'static str {
         match self {
+            Self::Start => "start",
             Self::Device => "device",
             Self::Provider => "provider",
             Self::Model => "model",
@@ -91,6 +100,14 @@ impl SetupStep {
         STEPS.iter().position(|s| *s == self).unwrap_or(0)
     }
 
+    /// Its place in the stepper, which leads with Start.
+    fn shown_index(self) -> usize {
+        match self {
+            Self::Start => 0,
+            s => s.index() + 1,
+        }
+    }
+
     /// Device, Provider and Model must be done or put off before the chat opens.
     pub(crate) fn required(self) -> bool {
         self != Self::Extras
@@ -103,6 +120,7 @@ impl SetupStep {
     /// The stepper's word.
     fn short(self) -> &'static str {
         match self {
+            Self::Start => "Start",
             Self::Device => "Device",
             Self::Provider => "Provider",
             Self::Model => "Model",
@@ -113,6 +131,7 @@ impl SetupStep {
     /// The step's heading, also its line in the checklist.
     fn heading(self) -> &'static str {
         match self {
+            Self::Start => "Set up Melissa",
             Self::Device => "Name this device",
             Self::Provider => "Connect a provider",
             Self::Model => "Choose Melissa's model",
@@ -135,6 +154,7 @@ pub(crate) struct Progress {
 impl Progress {
     pub(crate) fn done(&self, step: SetupStep) -> bool {
         match step {
+            SetupStep::Start => !self.start_open(),
             SetupStep::Device => self.device_named,
             SetupStep::Provider => self.provider_ready,
             SetupStep::Model => self.model_chosen,
@@ -156,13 +176,25 @@ impl Progress {
             && (step != SetupStep::Provider || !self.model_chosen)
     }
 
+    /// Start is asked on a device where nothing is set up yet: no name, no model chosen and
+    /// nothing put off ("Start fresh" is kept as put off).
+    fn start_open(&self) -> bool {
+        !self.device_named && !self.model_chosen && self.skipped.is_empty()
+    }
+
     /// The required step the owner's chat sends them to, if any.
     pub(crate) fn blocking(&self) -> Option<SetupStep> {
+        if self.start_open() {
+            return Some(SetupStep::Start);
+        }
         STEPS.into_iter().find(|s| s.required() && self.open(*s))
     }
 
     /// Where `GET /setup` starts: the first open step, else Extras.
     fn start(&self) -> SetupStep {
+        if self.start_open() {
+            return SetupStep::Start;
+        }
         STEPS
             .into_iter()
             .find(|s| self.open(*s))
@@ -176,6 +208,9 @@ impl Progress {
     fn after(&self, step: SetupStep) -> String {
         if step == SetupStep::Extras {
             return crate::pages::MELISSA_CHAT_URL.into();
+        }
+        if step == SetupStep::Start {
+            return SetupStep::Device.href();
         }
         STEPS
             .into_iter()
@@ -312,8 +347,43 @@ fn members_away() -> Option<Response> {
 }
 
 fn step_page(step: SetupStep, content: Markup) -> Markup {
-    let names: Vec<&str> = STEPS.iter().map(|s| s.short()).collect();
-    setup_page(&names, step.index(), step.heading(), content)
+    let names: Vec<&str> = std::iter::once(SetupStep::Start)
+        .chain(STEPS)
+        .map(|s| s.short())
+        .collect();
+    setup_page(&names, step.shown_index(), step.heading(), content)
+}
+
+/// The Start step: start fresh, or restore from a backup (board 9).
+fn start_form() -> Markup {
+    let rows = [
+        RadioRow {
+            value: "fresh",
+            title: "Start fresh",
+            badge: None,
+            sub: "Name this device, connect a provider, choose a model.",
+            icon: None,
+            checked: true,
+            disabled: false,
+        },
+        RadioRow {
+            value: "restore",
+            title: "Restore from a backup",
+            badge: None,
+            sub: "Plug in the backup drive first. You need its recovery key.",
+            icon: None,
+            checked: false,
+            disabled: false,
+        },
+    ];
+    html! {
+        p.quiet { "Start fresh, or bring Melissa back from a backup drive." }
+        form.stack #setup-start-form method="post" action=(START_URL) {
+            (crate::components::csrf_field())
+            (radio_list("start", "How to set up", false, &rows))
+        }
+        (setup_actions(setup_submit("setup-start-form", "Continue"), None))
+    }
 }
 
 fn later_url(step: SetupStep) -> String {
@@ -334,20 +404,34 @@ pub(super) struct StepQuery {
     /// Model step: how often the list was asked for again.
     #[serde(default)]
     n: Option<u32>,
+    /// Restore: a refusal's fixed code (see `backups::first_run`).
+    #[serde(default)]
+    e: Option<String>,
 }
 
 async fn step(
     State(ui): State<Ui>,
+    headers: HeaderMap,
     Path(key): Path<String>,
     Query(q): Query<StepQuery>,
 ) -> Response {
     if let Some(r) = members_away() {
         return r;
     }
-    let Some(step) = SetupStep::from_key(&key) else {
+    if key == "restore" {
+        return first_run::page(&ui, &headers, q.e.as_deref()).await;
+    }
+    // Start isn't among the steps that can be put off (`from_key`), but has its page.
+    let step = if key == SetupStep::Start.key() {
+        Some(SetupStep::Start)
+    } else {
+        SetupStep::from_key(&key)
+    };
+    let Some(step) = step else {
         return (StatusCode::NOT_FOUND, crate::pages::not_found()).into_response();
     };
     let content = match step {
+        SetupStep::Start => start_form(),
         SetupStep::Device => device_form(&ui, None),
         SetupStep::Provider => {
             let pick = q.p.clone().or_else(|| first_ready(&ui));
@@ -636,6 +720,32 @@ async fn save_model(State(ui): State<Ui>, Form(form): Form<ModelForm>) -> Respon
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct StartForm {
+    #[serde(default)]
+    start: String,
+}
+
+/// `POST /ui/setup/start` (`start` = fresh|restore): "Start fresh" goes on to Device (kept as
+/// `start` among the steps put off, so it isn't asked again); "Restore" opens its page.
+async fn save_start(State(ui): State<Ui>, Form(form): Form<StartForm>) -> Response {
+    if let Some(r) = owner_only() {
+        return r;
+    }
+    if form.start == "restore" {
+        return Redirect::to(RESTORE_URL).into_response();
+    }
+    let saved = ui.settings.parts().prefs.update(|p| {
+        if !p.setup.skipped.iter().any(|s| s == "start") {
+            p.setup.skipped.push("start".into());
+        }
+    });
+    if let Err(e) = saved {
+        tracing::error!("saving setup progress: {e}");
+    }
+    Redirect::to(&progress(&ui).await.after(SetupStep::Start)).into_response()
+}
+
 async fn later(State(ui): State<Ui>, Path(key): Path<String>) -> Response {
     if let Some(r) = owner_only() {
         return r;
@@ -679,18 +789,51 @@ pub(super) fn routes() -> Router<Ui> {
     Router::new()
         .route(SETUP_URL, get(start))
         .route("/setup/{step}", get(step))
+        .route(START_URL, post(save_start))
         .route("/ui/setup/device", post(save_device))
         .route("/ui/setup/model", get(model_poll).post(save_model))
         .route("/ui/setup/{step}/later", post(later))
         .route(DISMISS_URL, post(dismiss))
+        .route(first_run::REGION_URL, get(first_run::poll))
+        .route(first_run::DRIVE_URL, post(first_run::drive))
+        .route(first_run::CANCEL_DRIVE_URL, post(first_run::cancel_drive))
+        .route(first_run::KEY_URL, post(first_run::key))
+        .route(first_run::START_URL, post(first_run::start))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Past Start ("Start fresh" chosen), as the step tests assume.
     fn p() -> Progress {
-        Progress::default()
+        Progress {
+            skipped: vec!["start".into()],
+            ..Progress::default()
+        }
+    }
+
+    #[test]
+    fn a_new_device_is_asked_how_to_start_once() {
+        let mut p = Progress::default();
+        assert_eq!(p.blocking(), Some(SetupStep::Start));
+        assert_eq!(p.start(), SetupStep::Start);
+        assert_eq!(
+            redirect_for(true, true, &p).as_deref(),
+            Some("/setup/start")
+        );
+        // Start fresh is kept among the steps put off; it is never in the checklist.
+        p.skipped.push("start".into());
+        assert_eq!(p.blocking(), Some(SetupStep::Device));
+        assert!(!p.checklist().contains(&SetupStep::Start));
+        // A device set up before Start existed is never asked.
+        let named = Progress {
+            device_named: true,
+            ..Progress::default()
+        };
+        assert_ne!(named.blocking(), Some(SetupStep::Start));
+        assert_eq!(SetupStep::Start.shown_index(), 0);
+        assert_eq!(SetupStep::Device.shown_index(), 1);
     }
 
     #[test]

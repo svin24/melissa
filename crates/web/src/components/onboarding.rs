@@ -31,14 +31,49 @@ pub fn setup_page(steps: &[&str], current: usize, heading: &str, content: Markup
 /// A step's buttons: its one primary action and, if the step can wait, a quiet "Later"
 /// (a POST to `later`; its own form, so it sits next to a submit button of another form).
 pub fn setup_actions(primary: Markup, later: Option<&str>) -> Markup {
+    setup_actions_with(&SetupActions {
+        primary,
+        later,
+        ..SetupActions::default()
+    })
+}
+
+/// A step's buttons beyond the primary one and "Later".
+#[derive(Default)]
+pub struct SetupActions<'a> {
+    /// The one primary action (a submit button of the step's form, or a disabled one).
+    pub primary: Markup,
+    /// "Later": a POST to this.
+    pub later: Option<&'a str>,
+    /// Another way on, as a secondary button that posts a plain form ("Start fresh instead").
+    pub secondary: Option<PostAction<'a>>,
+    /// "Back": a link to the step before.
+    pub back: Option<&'a str>,
+}
+
+/// A button that posts a plain form: where, its label, hidden name/value fields.
+pub struct PostAction<'a> {
+    pub action: &'a str,
+    pub label: &'a str,
+    pub fields: &'a [(&'a str, &'a str)],
+}
+
+/// [`setup_actions`] with every option.
+pub fn setup_actions_with(a: &SetupActions<'_>) -> Markup {
     html! {
         div.action-row.setup-actions {
-            (primary)
-            @if let Some(action) = later {
+            (a.primary)
+            @if let Some(s) = &a.secondary {
+                (super::post_button_with(s.action, Btn::secondary(), s.label, s.fields))
+            }
+            @if let Some(action) = a.later {
                 form.inline method="post" action=(action) {
                     (csrf_field())
                     button.(Btn::link()) type="submit" { "Later" }
                 }
+            }
+            @if let Some(href) = a.back {
+                a.(Btn::link()) href=(href) { "Back" }
             }
         }
     }

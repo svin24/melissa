@@ -116,7 +116,7 @@ pub(crate) fn local_now() -> Zoned {
     Timestamp::now().to_zoned(TimeZone::system())
 }
 
-fn zoned(secs: u64, tz: &TimeZone) -> Option<Zoned> {
+pub(super) fn zoned(secs: u64, tz: &TimeZone) -> Option<Zoned> {
     let t = Timestamp::from_second(i64::try_from(secs).ok()?).ok()?;
     Some(t.to_zoned(tz.clone()))
 }
@@ -142,7 +142,7 @@ pub(crate) fn next_run(s: Schedule, now: &Zoned) -> Option<Zoned> {
 }
 
 /// "tonight around 03:00", "today around 15:00", "tomorrow around 03:00", "Sunday around 03:00".
-fn when_words(run: &Zoned, now: &Zoned, hours: Hours) -> String {
+pub(super) fn when_words(run: &Zoned, now: &Zoned, hours: Hours) -> String {
     let time = hours.hour(u8::try_from(run.hour()).unwrap_or(0));
     let away = run.timestamp().as_second() - now.timestamp().as_second();
     let night = run.hour() >= 18 || run.hour() < 6;
@@ -175,7 +175,7 @@ fn weekday_name(z: &Zoned) -> &'static str {
 }
 
 /// A moment for people: "today at 03:07", "on 26 Nov at 03:07".
-fn moment_words(secs: u64, now: &Zoned, hours: Hours) -> String {
+pub(super) fn moment_words(secs: u64, now: &Zoned, hours: Hours) -> String {
     let Some(z) = zoned(secs, now.time_zone()) else {
         return String::new();
     };
@@ -204,7 +204,7 @@ fn since_words(secs: u64, now: &Zoned, hours: Hours) -> String {
 }
 
 /// "UTC+01:00".
-fn utc_offset(now: &Zoned) -> String {
+pub(super) fn utc_offset(now: &Zoned) -> String {
     let secs = now.offset().seconds();
     let sign = if secs < 0 { '-' } else { '+' };
     let secs = secs.unsigned_abs();
