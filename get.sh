@@ -5,46 +5,57 @@
 #   curl -fsSL https://raw.githubusercontent.com/svin24/melissa/master/get.sh | sudo CHANNEL=stable sh
 #   curl -fsSL https://raw.githubusercontent.com/svin24/melissa/master/get.sh | sudo sh -s -- --preflight
 #
-# What it does:
-#   1. Checks the host: root, Linux, systemd, podman 5 or newer, curl, tar, bash.
-#   2. Downloads Melissa's source tarball from GitHub (codeload.github.com) into a temporary
-#      directory and extracts packaging/container/ from it.
-#   3. Runs packaging/container/install.sh from there (its own preflight runs first), with this
-#      environment and the --preflight argument passed on. Settings: packaging/container/README.md.
-#   4. Deletes the temporary directory. install.sh keeps uninstall.sh on the host:
-#      sudo /usr/local/libexec/melissa/uninstall.sh [--purge]
+# The same command installs, reinstalls and upgrades. What it does:
+#   1. Checks the host: root, Linux, systemd, podman 5 or newer, curl, bash.
+#   2. Pulls Melissa's image ghcr.io/svin24/melissa:<CHANNEL> (edge by default) with a temporary
+#      podman signature policy that accepts only that repository, and only with a cosign signature
+#      made by Melissa's key. The public key is pinned below (MELISSA_KEY, the same key as
+#      packaging/container/melissa-signing.pub). A missing or wrong signature stops here.
+#   3. Copies the install files (install.sh, uninstall.sh, the Quadlet template, the host helper,
+#      ...) out of that verified image (/usr/share/melissa/install) into a temporary directory.
+#   4. Upgrade of a running install: switches the image first with the installed host helper
+#      (melissa-host-update apply: datastore snapshot, back to the old image if the new one does not
+#      start), as Settings → Updates does.
+#   5. Runs that install.sh with this environment and the --preflight argument passed on. A reinstall
+#      keeps the earlier choices (install.env). install.sh keeps a copy of the install files in
+#      /usr/local/libexec/melissa/install, so later runs need no download:
+#        sudo /usr/local/libexec/melissa/install/install.sh
+#        sudo /usr/local/libexec/melissa/uninstall.sh [--purge]
+#   6. Deletes the temporary directory.
+# Nothing from the network runs before its signature is checked; only this script itself comes over
+# plain HTTPS (read it first: curl -fsSLO ...; less get.sh; sudo sh get.sh).
 #
-# Which source it downloads:
-#   MELISSA_REF set   that branch, tag or commit
-#   CHANNEL=edge      master (the default; the edge image is built from master)
-#   CHANNEL=beta      the newest beta tag (vYY.MM.N-beta.K) in https://github.com/svin24/melissa/tags.atom
-#                     (no API token). No beta yet: it stops and says to use edge.
-#   CHANNEL=stable    the latest release tag (vYY.MM.N), read from the redirect of
-#                     https://github.com/svin24/melissa/releases/latest (no API token). No release
-#                     yet (or the latest is a beta): it stops and says to use edge.
-# Nothing else is downloaded here; install.sh then pulls the container image.
+# Which image:
+#   CHANNEL=edge      every master commit that passed the release gate (the default)
+#   CHANNEL=beta      vYY.MM.N-beta.K tags; CHANNEL=stable: vYY.MM.N tags. No release on that channel
+#                     yet: it stops and says so.
+#   IMAGE=ghcr.io/svin24/melissa:<tag> or @sha256:<digest>: that image (it must be Melissa's).
+#   Neither, on a reinstall: the image the earlier install recorded (install.env).
 set -eu
 
-REPO=svin24/melissa
-RELEASES_LATEST=https://github.com/$REPO/releases/latest
-TAGS_FEED=https://github.com/$REPO/tags.atom
-TARBALL_BASE=https://codeload.github.com/$REPO/tar.gz
+SIGNED_REPO=ghcr.io/svin24/melissa
 SYSTEMD_RUN=/run/systemd/system
+STATE=/var/lib/melissa-container
+LIBEXEC=/usr/local/libexec/melissa
+# Where the image keeps the install files (Containerfile).
+IMAGE_INSTALL_DIR=/usr/share/melissa/install
+# Melissa's image signing key (cosign, ECDSA P-256): packaging/container/melissa-signing.pub.
+MELISSA_KEY='-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEgv56hJA+ZzhrUI17vJBTtV7HlZrN
+zrrvFMtceOdzwfKPmH091BJzNwAzxD+Gz5lGbz227FpfDSSTT0+FRkewZQ==
+-----END PUBLIC KEY-----'
 
 say() { echo "melissa-get: $*"; }
-die() { echo "melissa-get: $*" >&2; exit 1; }
+err() { echo "melissa-get: $*" >&2; }
 
 usage() {
     cat <<EOF
 usage: get.sh [--preflight]
-  curl -fsSL https://raw.githubusercontent.com/$REPO/master/get.sh | sudo sh
-  curl -fsSL https://raw.githubusercontent.com/$REPO/master/get.sh | sudo sh -s -- --preflight
+  curl -fsSL https://raw.githubusercontent.com/svin24/melissa/master/get.sh | sudo sh
+  curl -fsSL https://raw.githubusercontent.com/svin24/melissa/master/get.sh | sudo sh -s -- --preflight
   Settings go between sudo and sh, e.g. sudo CHANNEL=stable sh (see packaging/container/README.md).
 EOF
 }
-
-# get_curl ARGS...: curl over HTTPS only.
-get_curl() { curl --proto '=https' --tlsv1.2 -fsS "$@"; }
 
 # host_problems: one line per missing requirement (nothing printed: the host is fine).
 host_problems() {
@@ -52,7 +63,7 @@ host_problems() {
     [ "$(id -u)" = 0 ] || echo "run as root (curl ... | sudo sh)"
     [ "$(uname -s)" = Linux ] || echo "Melissa's container install needs Linux"
     [ -d "$SYSTEMD_RUN" ] || echo "systemd is not running as PID 1"
-    for c in curl tar bash; do
+    for c in curl bash; do
         command -v "$c" >/dev/null 2>&1 || echo "$c is not installed"
     done
     if command -v podman >/dev/null 2>&1; then
@@ -66,71 +77,128 @@ host_problems() {
     fi
 }
 
-# valid_ref REF: a branch, tag or commit name (letters, digits, . _ - /; no ..).
-valid_ref() {
-    case "$1" in
-    '' | -* | *..* | *[!A-Za-z0-9._/-]*) return 1 ;;
-    *) return 0 ;;
-    esac
+# recorded_image: the IMAGE an earlier install recorded in install.env (empty: none).
+recorded_image() {
+    [ -r "$STATE/install.env" ] || return 0
+    sed -n 's/^IMAGE=//p' "$STATE/install.env" | tr -d '"' | tail -n 1
 }
 
-# latest_tag: the tag GitHub's releases/latest redirects to (stdout), or status 1.
-latest_tag() {
-    loc=$(get_curl -I "$RELEASES_LATEST" 2>/dev/null | tr -d '\r' | sed -n 's/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]: *//p' | tail -n 1)
-    case "$loc" in
-    */releases/tag/v*-*) return 1 ;; # a beta (or another pre-release) is not a stable release
-    */releases/tag/v*) tag=${loc##*/releases/tag/} ;;
+# melissa_image REF: is REF Melissa's published image, by tag or by digest?
+melissa_image() {
+    case "$1" in
+    "$SIGNED_REPO":*) t=${1#"$SIGNED_REPO":} ;;
+    "$SIGNED_REPO"@sha256:*) t=${1#"$SIGNED_REPO"@sha256:}
+        case "$t" in *[!0-9a-f]*) return 1 ;; esac
+        [ "${#t}" = 64 ]; return ;;
     *) return 1 ;;
     esac
-    valid_ref "$tag" || return 1
-    echo "$tag"
+    case "$t" in '' | [.-]* | *[!A-Za-z0-9._-]*) return 1 ;; esac
+    [ "${#t}" -le 128 ]
 }
 
-# latest_beta_tag: the newest vYY.MM.N-beta.K tag in GitHub's tags feed (stdout), or status 1.
-latest_beta_tag() {
-    tag=$(get_curl "$TAGS_FEED" 2>/dev/null \
-        | grep -o '/releases/tag/v[1-9][0-9]\.[01][0-9]\.[0-9][0-9]*-beta\.[1-9][0-9]*"' \
-        | sed 's|^/releases/tag/||; s|"$||' \
-        | awk -F'[v.-]' '{ printf "%02d%02d%09d%09d %s\n", $2, $3, $4, $6, $0 }' \
-        | sort | tail -n 1 | cut -d' ' -f2)
-    [ -n "$tag" ] && valid_ref "$tag" || return 1
-    echo "$tag"
+# pick_image: the image to install (stdout), from IMAGE, CHANNEL or the earlier install.
+pick_image() {
+    if [ -n "${IMAGE:-}" ]; then
+        melissa_image "$IMAGE" && { echo "$IMAGE"; return 0; }
+        err "IMAGE=$IMAGE is not Melissa's published image ($SIGNED_REPO:<tag> or @sha256:<digest>)."
+        err "A local build installs from a checkout: packaging/container/README.md, \"A local build\"."
+        return 1
+    fi
+    if [ -n "${CHANNEL:-}" ]; then
+        case "$CHANNEL" in
+        edge | beta | stable) echo "$SIGNED_REPO:$CHANNEL"; return 0 ;;
+        *) err "CHANNEL must be edge, beta or stable"; return 1 ;;
+        esac
+    fi
+    prev=$(recorded_image)
+    if [ -z "$prev" ]; then echo "$SIGNED_REPO:edge"; return 0; fi
+    melissa_image "$prev" && { echo "$prev"; return 0; }
+    err "this host runs $prev (install.env), not Melissa's published image. Reinstall it from"
+    err "its checkout (packaging/container/install.sh), or set CHANNEL to move to the published image."
+    return 1
 }
 
-# pick_ref: the source ref to download (stdout), from MELISSA_REF or CHANNEL.
-pick_ref() {
-    if [ -n "${MELISSA_REF:-}" ]; then
-        valid_ref "$MELISSA_REF" || { echo "melissa-get: MELISSA_REF '$MELISSA_REF' is not a branch, tag or commit name" >&2; return 1; }
-        echo "$MELISSA_REF"
+# trust_files DIR: the pinned key, a signature policy that accepts nothing but Melissa's signed
+# image, and a registries.d entry telling podman to read the cosign signatures stored next to it.
+# Only the pull below uses them (--signature-policy, and a HOME and XDG_CONFIG_HOME of its own);
+# nothing on the host changes. install.sh sets up the same check for good (trust.sh).
+trust_files() {
+    case "$1" in *'"'* | *\\*) err "unusable temporary directory $1"; return 1 ;; esac
+    mkdir -p "$1/.config/containers/registries.d"
+    printf '%s\n' "$MELISSA_KEY" > "$1/melissa.pub"
+    printf '{"default":[{"type":"reject"}],"transports":{"docker":{"%s":[{"type":"sigstoreSigned","keyPath":"%s","signedIdentity":{"type":"matchRepository"}}]}}}\n' \
+        "$SIGNED_REPO" "$1/melissa.pub" > "$1/policy.json"
+    printf 'docker:\n  %s:\n    use-sigstore-attachments: true\n' "$SIGNED_REPO" \
+        > "$1/.config/containers/registries.d/melissa.yaml"
+}
+
+# verified_pull IMAGE DIR: pull IMAGE under the policy in DIR (trust_files); prints the image ID.
+verified_pull() {
+    log=$2/pull.log
+    # Progress (stderr) shows as it comes and is kept for the error check; the ID is on stdout.
+    # The status goes through a file: a pipeline only reports tee's.
+    { rc=0
+      HOME=$2 XDG_CONFIG_HOME=$2/.config podman pull --signature-policy "$2/policy.json" "$1" \
+          2>&1 >"$2/pull.id" || rc=$?
+      echo "$rc" > "$2/pull.rc"; } | tee "$log" >&2
+    if [ "$(cat "$2/pull.rc")" = 0 ]; then
+        id=$(tail -n 1 "$2/pull.id")
+        case "$id" in
+        '' | *[!0-9a-f]*) err "podman pull gave no image ID for $1"; return 1 ;;
+        esac
+        echo "$id"
         return 0
     fi
-    case "${CHANNEL:-edge}" in
-    edge) echo master ;;
-    beta)
-        latest_beta_tag && return 0
-        echo "melissa-get: there is no beta release yet ($TAGS_FEED has no vYY.MM.N-beta.K tag)." >&2
-        echo "melissa-get: use the edge channel (the default: leave CHANNEL out), or set MELISSA_REF." >&2
-        return 1 ;;
-    stable)
-        latest_tag && return 0
-        echo "melissa-get: there is no stable release yet ($RELEASES_LATEST has no v* tag)." >&2
-        echo "melissa-get: use the edge channel (the default: leave CHANNEL out), or set MELISSA_REF." >&2
-        return 1 ;;
-    *) echo "melissa-get: CHANNEL must be edge, beta or stable" >&2; return 1 ;;
-    esac
+    if grep -qiE 'manifest unknown|HTTP/[0-9.]+ 404' "$log"; then
+        case "$1" in
+        "$SIGNED_REPO":beta | "$SIGNED_REPO":stable)
+            err "there are no releases on the ${1##*:} channel yet. Use the edge channel for now"
+            err "(the default: leave CHANNEL out)." ;;
+        *) err "$1 is not in the registry." ;;
+        esac
+    # Not just "signature": a good pull prints "Getting image source signatures" before a network error.
+    elif grep -qiE 'source image rejected|signature verification failed' "$log"; then
+        err "REFUSED: $1 does not carry a valid signature from Melissa's key. Nothing was installed."
+    else
+        err "could not download $1 (see above)."
+    fi
+    return 1
 }
 
-# fetch REF DIR: download the tarball of REF into DIR and extract packaging/container/; prints
-# the path of that directory.
-fetch() {
-    get_curl -L -o "$2/melissa.tar.gz" "$TARBALL_BASE/$1" || { echo "melissa-get: download of $TARBALL_BASE/$1 failed" >&2; return 1; }
-    top=$(tar -tzf "$2/melissa.tar.gz" | head -n 1)
-    top=${top%%/*}
-    [ -n "$top" ] || { echo "melissa-get: the download is not a source tarball" >&2; return 1; }
-    tar -xzf "$2/melissa.tar.gz" -C "$2" "$top/packaging/container" \
-        || { echo "melissa-get: no packaging/container in the tarball of $1" >&2; return 1; }
-    [ -f "$2/$top/packaging/container/install.sh" ] || { echo "melissa-get: no install.sh in the tarball of $1" >&2; return 1; }
-    echo "$2/$top/packaging/container"
+# extract ID DIR: copy the install files out of image ID into DIR/install.
+extract() {
+    cid=$(podman create --pull=never "$1") || { err "could not open image $1"; return 1; }
+    rc=0
+    podman cp "$cid:$IMAGE_INSTALL_DIR" "$2/install" >/dev/null 2>&1 || rc=1
+    podman rm -f "$cid" >/dev/null 2>&1 || true
+    if [ "$rc" != 0 ] || [ ! -f "$2/install/install.sh" ]; then
+        err "the image has no install files in $IMAGE_INSTALL_DIR (an image from before get.sh read them"
+        err "from the image). Use a newer image, or install from a checkout."
+        return 1
+    fi
+}
+
+# upgrade_first IMAGE OLD NEW PREFLIGHT: an earlier install runs IMAGE, which was OLD before this pull
+# and is NEW now. Put the name back on OLD, so nothing switches images behind the owner's back, then
+# (not for --preflight) let the installed host helper switch to NEW with its snapshot and rollback.
+upgrade_first() {
+    [ -n "$2" ] && [ "$2" != "$3" ] && [ "$(recorded_image)" = "$1" ] || return 0
+    podman tag "$2" "$1" || { err "could not put $1 back on the image Melissa runs"; return 1; }
+    if [ -n "$4" ]; then
+        say "a newer image is downloaded; installing switches to it (with a datastore snapshot)"
+        return 0
+    fi
+    if [ -x "$LIBEXEC/melissa-host-update" ] && systemctl is-active -q melissa.service 2>/dev/null; then
+        say "updating the running Melissa first (melissa-host-update apply: snapshot, back on failure)"
+        if ! "$LIBEXEC/melissa-host-update" apply; then
+            err "the update did not go through; Melissa still runs the image it ran before."
+            err "Settings → Updates (or $STATE/status/last.json) says why. Nothing was reinstalled."
+            return 1
+        fi
+        return 0
+    fi
+    # Not running: install.sh starts it on the new image.
+    podman tag "$3" "$1"
 }
 
 main() {
@@ -141,9 +209,9 @@ main() {
     esac
     [ "$#" -le 1 ] || { usage >&2; exit 2; }
 
-    say "Melissa container install: check this host, download Melissa's source from GitHub"
-    say "  (codeload.github.com) into a temporary directory, run packaging/container/install.sh${1:+ $1}"
-    say "  from it, then delete the directory. Undo later: sudo /usr/local/libexec/melissa/uninstall.sh"
+    say "Melissa container install: check this host, pull Melissa's signed image and check its"
+    say "  signature against the key in this script, copy install.sh out of that image and run it${1:+ $1}."
+    say "  Undo later: sudo $LIBEXEC/uninstall.sh"
     case "${UI_BIND:-127.0.0.1}" in 127.0.0.1) say "  The web UI stays on this machine (127.0.0.1); apps open only from this device until you change Settings → Apps." ;; esac
 
     problems=$(host_problems)
@@ -151,17 +219,24 @@ main() {
         printf '%s\n' "$problems" | sed 's/^/melissa-get: FAIL: /' >&2
         exit 1
     fi
-    ref=$(pick_ref) || exit 1
+    image=$(pick_image) || exit 1
+    case "${VERIFY:-yes}" in yes) ;; *) say "VERIFY=$VERIFY: get.sh checks the signature anyway; install.sh then skips its own check." ;; esac
 
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/melissa-get.XXXXXX")
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
-    say "downloading $TARBALL_BASE/$ref"
-    dir=$(fetch "$ref" "$tmp") || exit 1
-    say "running install.sh${1:+ $1} (source: $ref)"
+    trust_files "$tmp" || exit 1
+    old=$(podman image inspect --format '{{.Id}}' "$image" 2>/dev/null || true)
+    say "pulling $image (signature required)"
+    id=$(verified_pull "$image" "$tmp") || exit 1
+    say "signature ok: image $(printf '%.12s' "$id")"
+    extract "$id" "$tmp" || exit 1
+    upgrade_first "$image" "$old" "$id" "${1:-}" || exit 1
+    # install.sh picks the same image from the same IMAGE, CHANNEL and install.env.
+    say "running install.sh${1:+ $1} from the image"
     # stdin is this script when piped to sh: install.sh reads nothing from it.
     status=0
-    bash "$dir/install.sh" "$@" </dev/null || status=$?
+    bash "$tmp/install/install.sh" "$@" </dev/null || status=$?
     exit "$status"
 }
 

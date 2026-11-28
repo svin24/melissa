@@ -78,10 +78,15 @@ form one k3s cluster. Design and runbook: `docs/design/INTERCONNECT-2026-11-27.m
   `/etc/sysctl.d/90-melissa-kubelet.conf` with a notice (restored by `uninstall.sh`). Data: the `melissa-var`
   volume (`/var`, with `/etc/melissa` and k3s's node password symlinked onto it); the container is recreated
   from the image at every start. `uninstall.sh` keeps the volume unless `--purge`.
-  One-line install (owner, 2026-11-27): `get.sh` at the repo root (`curl ... | sudo sh`) checks the host,
-  downloads the source tarball from codeload.github.com (master; `CHANNEL=stable`: the latest `v*` release
-  tag; `CHANNEL=beta`: the newest beta tag) into a temporary directory and runs install.sh from it. install.sh keeps `uninstall.sh`, `trust.sh` and
-  `apparmor.sh` in `/usr/local/libexec/melissa/`, so uninstall works without a checkout.
+  One-line install (owner, 2026-11-27; from the signed image since 2026-11-28, MVP "Install without
+  cloning"): `get.sh` at the repo root (`curl ... | sudo sh`, from raw.githubusercontent.com at master)
+  checks the host, pulls `ghcr.io/svin24/melissa:<CHANNEL>` under a temporary signature policy with
+  Melissa's public key pinned in get.sh, copies the install files out of that verified image
+  (`/usr/share/melissa/install`) and runs install.sh from them; nothing unverified runs. An upgrade of a
+  running install switches images through `melissa-host-update apply` first (snapshot, rollback).
+  install.sh keeps `uninstall.sh`, `trust.sh` and `apparmor.sh` in `/usr/local/libexec/melissa/`, and
+  all install files in `/usr/local/libexec/melissa/install/` (refreshed by the helper from every
+  verified image it switches to), so reinstall and uninstall work without a checkout. Q118.
 - **Network:** podman's default bridge. UI: host `127.0.0.1:8080` → container `:8081` → lead agent on its own
   loopback, nftables-filtered so pods can't reach it. Apps: NodePorts 30000–30079 published on `BIND`
   (0.0.0.0 by default since 2026-11-21); **who may open apps is Melissa's setting** (Settings → Apps, "Apps open
@@ -2011,9 +2016,8 @@ Roadmap (rough, phases may overlap):
     the channel from Settings (101c) needs a safe downgrade path first: edge to beta or stable usually goes
     back to an older image and k3s datastore (the update path only restores snapshots on a rollback). (c)
     The Nix package still names its version from `crates/server/Cargo.toml` (0.0.2); give it the flake's
-    date and revision, or `0.0.0-dev`? (d) `get.sh CHANNEL=stable` uses GitHub's releases/latest, so a
-    stable release needs a GitHub Release (not only the tag), and a beta must not be published as a full
-    GitHub Release (mark it pre-release, or make none). (e) Old `:sha-<rev>` tags stay in the registry;
+    date and revision, or `0.0.0-dev`? (d) Done (2026-11-28): get.sh follows the image's channel tags
+    (`:beta`, `:stable`), no longer GitHub's releases/latest. (e) Old `:sha-<rev>` tags stay in the registry;
     no retention yet (101h).
 117. Settings → Help, open items (2026-11-28; section 6 "Settings → Help"). (a) The design's LAN HTTPS
     lines (port 7383, "Install the certificate") wait for phase 2 of HTTPS access; today the remote topic
@@ -2031,3 +2035,15 @@ Roadmap (rough, phases may overlap):
     redactor stays as a second pass, and lines are cut at a word's end after it. A bare `code` field is
     never kept (sign-in and setup codes). Messages with something filled in show as `[message left out]`;
     moving the detail into allowed fields is a per-call-site follow-up. (g) The member's note uses the owner's username, so it can start in lower case.
+118. Install without cloning, open items (2026-11-28; get.sh now installs from the signed image, see
+    "One-line install" above). (a) get.sh itself is fetched from `raw.githubusercontent.com/.../master`
+    over HTTPS only: it is the one unsigned step (it holds the pinned key). Add a release asset once stable
+    releases exist? (b) A key rotation needs a get.sh with both keys for a while (old installs' policy
+    keeps the old `keyPath` until install.sh runs again). (c) `--preflight` pulls the whole image, because
+    the checks ship in it; a small separate "installer" image or a signed file would make that cheaper.
+    (d) A channel switch through get.sh (CHANNEL given on a reinstall) restarts on the other image
+    without the helper's datastore snapshot, as install.sh did before (116b). (e) The helper refreshes
+    only `/usr/local/libexec/melissa/install/`; the installed helper, units and Quadlet still change
+    only when install.sh runs. (f) get.sh relies on podman honouring a per-user registries.d under
+    `$XDG_CONFIG_HOME` (podman 6) or `$HOME/.config` (older) for root; if it ever doesn't, the pull fails
+    closed ("no signature"), never open.

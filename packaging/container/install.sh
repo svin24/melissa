@@ -6,6 +6,9 @@
 #   sudo packaging/container/install.sh               preflight, install, start, print the UI URL
 #   sudo packaging/container/install.sh --preflight   only check the host
 #
+# Without a checkout: get.sh (the one-liner) runs the copy from Melissa's verified image, and every
+# install keeps one on the host: sudo /usr/local/libexec/melissa/install/install.sh (a reinstall).
+#
 # Environment (all optional). A reinstall keeps every choice of the earlier install: each variable
 # below defaults to the value in install.env (/var/lib/melissa-container), and a variable set in the
 # environment always wins. HOST_TAILSCALE=auto is stored as the yes/no it resolved to, so a host that
@@ -133,6 +136,15 @@ QUADLET_GENERATED=${QUADLET_GENERATED:-/run/systemd/generator/melissa.service}
 UNITDIR=/etc/systemd/system
 LIBEXEC=/usr/local/libexec/melissa
 SHARE=/usr/local/share/melissa
+# The install files, kept on the host so a reinstall needs no checkout and no download
+# (sudo /usr/local/libexec/melissa/install/install.sh). The image ships the same set in
+# /usr/share/melissa/install (Containerfile; get.sh runs install.sh from there), and
+# melissa-host-update refreshes this copy from every verified image Melissa switches to.
+INSTALL_COPY=${INSTALL_COPY:-$LIBEXEC/install}
+INSTALL_SET="install.sh uninstall.sh trust.sh apparmor.sh melissa.container melissa-signing.pub README.md
+    host/melissa-host-update host/melissa-update.path host/melissa-update.service
+    host/melissa-auto-update.timer host/melissa-auto-update.service host/melissa-check.timer
+    host/melissa-check.service host/apparmor/melissa-container"
 SYSCTL_FILE=/etc/sysctl.d/90-melissa-kubelet.conf
 MODULES_FILE=/etc/modules-load.d/melissa.conf
 DOCKER_FORWARD_UNIT=melissa-docker-forward.service
@@ -586,6 +598,7 @@ install_files() {
         "$here/host/melissa-auto-update.timer" "$here/host/melissa-auto-update.service" \
         "$here/host/melissa-check.timer" "$here/host/melissa-check.service" "$UNITDIR/"
     install -m 0644 "$here/README.md" "$SHARE/README.md"
+    copy_install_set "$here" "$INSTALL_COPY" || die "could not copy the install files to $INSTALL_COPY"
     local timer_ours=${TIMER_OURS:-no} docker_subnets=''
     if [ -r "$STATE/install.env" ]; then
         timer_ours=$(sed -n 's/^TIMER_OURS=//p' "$STATE/install.env")
@@ -622,6 +635,23 @@ EOF
         || die "Quadlet did not generate melissa.service (check: /usr/libexec/podman/quadlet -dryrun)"
     systemctl enable -q --now melissa-update.path
     update_timers
+}
+
+# copy_install_set SRC DEST: the files of INSTALL_SET from SRC into DEST, replacing what DEST held
+# (built next to it, then swapped in). Nothing to do when install.sh runs from DEST itself.
+copy_install_set() {
+    local src=$1 dest=$2 f mode new old
+    [ "$(cd "$src" && pwd -P)" != "$(cd "$dest" 2>/dev/null && pwd -P)" ] || return 0
+    mkdir -p "$(dirname "$dest")"
+    new=$(mktemp -d "$dest.new.XXXXXX") || return 1
+    for f in $INSTALL_SET; do
+        case "$f" in *.sh | host/melissa-host-update) mode=0755 ;; *) mode=0644 ;; esac
+        install -D -m "$mode" "$src/$f" "$new/$f" || { rm -rf "$new"; return 1; }
+    done
+    chmod 0755 "$new"
+    old=$dest.old.$$
+    if [ -e "$dest" ]; then mv "$dest" "$old" || { rm -rf "$new"; return 1; }; fi
+    mv "$new" "$dest" && rm -rf "$old"
 }
 
 # The automatic update's time (drop-in) and whether its timer is on, written by the helper itself
@@ -990,7 +1020,7 @@ wait_for() { # seconds, description, command...
 case "${1:-}" in
 --preflight) preflight; exit $? ;;
 "") ;;
-*) sed -n '2,67p' "$0"; exit 2 ;;
+*) sed -n '2,70p' "$0"; exit 2 ;;
 esac
 
 [ -z "$KEPT" ] || say "kept from the previous install (install.env; an environment variable overrides):$KEPT"
