@@ -47,6 +47,17 @@ Sysctl=net.ipv4.conf.default.accept_source_route=0 net.ipv4.conf.eth0.accept_sou
 Sysctl=net.ipv4.conf.default.promote_secondaries=1 net.ipv4.conf.eth0.promote_secondaries=1
 Sysctl="net.ipv4.ping_group_range=0 2147483647"
 PublishPort=@UI_BIND@:@UI_PORT@:8081
+# Home network HTTPS (Settings → Remote access, off by default): the certificate page (plain HTTP,
+# no sign-in, only the CA's public certificate and steps) and the HTTPS address. Published on
+# LAN_BIND (every address by default); Melissa's filter (melissa-home-network.service) lets the
+# home network's private ranges in only while the owner has it on, and the server listens only then.
+PublishPort=@LAN_BIND@:@LAN_HTTP_PORT@:7380
+PublishPort=@LAN_BIND@:@LAN_HTTPS_PORT@:7383
+# The host's name: the address is https://<name>.local (avahi on the host answers for it), and
+# root's local CA is limited to it. Empty: home network HTTPS isn't offered. Host ports for links.
+Environment=MELISSA_LAN_NAME=@LAN_NAME@
+Environment=MELISSA_LAN_HTTP_PORT=@LAN_HTTP_PORT@
+Environment=MELISSA_LAN_HTTPS_PORT=@LAN_HTTPS_PORT@
 # App NodePorts 30000-30079 (first app port on the host: APP_PORT_BASE), TCP and UDP (game servers).
 # BIND is 0.0.0.0 by default: Melissa's own filter decides who may open apps (Settings → Apps,
 # melissa-app-access.service; this device only until the owner says otherwise). A loopback or

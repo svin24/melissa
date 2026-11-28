@@ -114,6 +114,7 @@ noticeable: history, counters, logins to providers), **cache** (rebuilt or re-fe
 | `tailscale.toml` | TOML (`deny_unknown_fields`) | UI | root (`melissa-tailscaled` start), UI | yes (no key) | atomic | treated as unreadable (Tailscale stays off); saves refused | **must** |
 | `app-access.toml` | TOML (`deny_unknown_fields`) | UI, agents' `set_app_access` (owner approved) | root (`app-access apply`: nftables) | yes (no key) | atomic | unreadable: the filter fails closed (this device only); saves refused | **must** |
 | `app-people.json` | JSON `{apps: {app: {open: everyone\|only\|chosen, ...}}}`: who can open each app (2026-11-28) | UI ("Who can open it", owner and admins), the server when an app is installed (only the person who asked) or a person is removed | server (gate, Apps list, agents' tools) | yes (key) | atomic | **fails closed**: members see no app until Melissa is updated again; saves refused (an image from before 2026-11-28 ignores the file: every app open to every member) | **must** |
+| `home-network.toml` (2026-11-28: `enabled`, `ca_round`) | TOML (`deny_unknown_fields`) | UI (Settings → Remote access, with the password) | root (`home-network apply`: CA, leaf, nftables), server | yes (no key) | atomic | unreadable: treated as off, the ports stay shut; saves refused | should |
 | `cluster-join.token`, `cluster-invitation.token`, `cluster-request.json`, `cluster-answer.json` | multi-device hand-off files | server / root | root / server | no (short-lived requests) | atomic | — | no (tokens) |
 
 ### Root-owned (container)
@@ -123,16 +124,19 @@ noticeable: history, counters, logins to providers), **cache** (rebuilt or re-fe
 | `/var/lib/melissa-container/cluster/setting.toml` (0600, dir 0700) | TOML (`deny_unknown_fields`) | root (`melissa-server cluster ...`) | root | yes (no key); a newer one is refused like an unreadable one, never saved over | **must** (multi-device) |
 | `/var/lib/melissa-container/cluster/` other files (node name, agent token, has-peers marker) | plain text | root | root, k3s | no | must (token: encrypted) |
 | `/var/lib/melissa-container/reset/factory-reset.json` | JSON marker, transient | server | root reset unit | no (a stale marker always means "finish the wipe") | no |
-| `/var/lib/melissa-container/install.env`, `status/` (`status.json`, `held.json`, `action.json`), `request/` | install settings, the update helper's status and requests | install.sh, `melissa-host-update` (shell) | helper, server (read-only `/run/melissa-update`) | no (shell-written; outside this crate) | install.env: should; the rest no |
+| `/var/lib/melissa-container/install.env`, `status/` (`status.json`, `held.json`, `action.json`, `lan.json`), `request/` | install settings, the update helper's status and requests | install.sh, `melissa-host-update` (shell) | helper, server (read-only `/run/melissa-update`) | no (shell-written; outside this crate) | install.env: should; the rest no |
 | `/var/lib/melissa-container/rancher-node` (`/etc/rancher/node`) | k3s node password | k3s | k3s | k3s's | must (a node rejoining needs it) |
 | `/var/lib/melissa-tailscale/` | Melissa's own Tailscale state | tailscaled | tailscaled | tailscaled's | should (else sign in again) |
+| `/var/lib/melissa-container/home-network-ca/` (0700 root: `ca.key` 0600, `ca.der`, `ca.json`) | the home network CA (2026-11-28) | root (`home-network apply`) | root | `ca.json` versioned by its fields (`scoped`, `subnet`, `round`); a CA for another name, another `ca_round`, without `scoped` (every private range) or with a bad fingerprint is replaced | **must** (else every phone and laptop installs a new CA); the key is secret: encrypted backups only |
+| `/var/lib/melissa-container/home-network-tls/` (2750 root:melissa: `cert.pem`, `key.pem` 0640, `ca.der`, `info.json`) | the leaf and its facts | root | server | `info.json` by its fields | no (made again from the CA) |
 | `/var/lib/rancher/k3s/` (+ `.single-node-backup`, `.agent-backup`), `/var/lib/kubelet`, `/var/lib/cni` | k3s datastore, app volumes (local-path), images | k3s | k3s | k3s's | **must**: the datastore and app volumes are the apps' data (backups of app data are the backup feature's own design: per-app, quiesced) |
 | `/var/log/journal` | the journal | journald | owner | — | no |
 
 ### Runtime only (tmpfs, never persisted)
 
 `/run/melissa/api.sock`, `/run/melissa-kube/*.kubeconfig`, `/run/melissa-net`, `/run/melissa-cluster/`,
-`/run/melissa-app-access/status.json`, `/run/melissa-agent-install/*.log`, `/run/melissa-update(-request)`,
+`/run/melissa-app-access/status.json`, `/run/melissa-home-network/status.json`,
+`/run/melissa-agent-install/*.log`, `/run/melissa-update(-request)`,
 `$XDG_RUNTIME_DIR/melissa/egress`, `/voice` scratch. Rebuilt at every start; no backup.
 
 ## For the backup feature

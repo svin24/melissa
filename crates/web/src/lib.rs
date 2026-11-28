@@ -20,6 +20,7 @@ mod fake_usage;
 mod feed;
 mod files;
 mod front;
+pub mod home_network;
 mod logos;
 mod looks;
 mod markdown;
@@ -153,7 +154,11 @@ pub fn router_with_settings(
     });
     mcp.registry().set_people(people.clone());
     let gate = Gate::new(auth).with_scope(people);
+    let apps_by_name = ui.clone();
     let app = ui_routes(board, Some(ui.clone()))
+        .merge(home_network::cert_routes(
+            ui.settings.home_network().cloned(),
+        ))
         .merge(ui::routes(ui.clone()))
         .merge(apps::routes(ui.clone()))
         .merge(setup_password::routes(ui.clone()))
@@ -174,7 +179,12 @@ pub fn router_with_settings(
         // Outside auth, so pages the sign-in gate answers with get the looks too.
         .layer(middleware::from_fn(looks::layer))
         .layer(middleware::from_fn(security));
-    auth::pending::with_replay(app, &gate.pending)
+    // Outermost: `<app>.<name>.local` on the home network listener is an app, not Melissa
+    // (a no-op on every other listener: only that one marks such requests).
+    auth::pending::with_replay(app, &gate.pending).layer(middleware::from_fn_with_state(
+        apps_by_name,
+        home_network::apps_layer,
+    ))
 }
 
 /// State of the task pages: the board, and the lead agent's UI (for the rail) when there is one.
@@ -683,6 +693,7 @@ mod tests {
         mod backups;
         mod details;
         mod help;
+        mod home_network;
         mod mobile;
         mod push;
         mod reauth;
@@ -1050,6 +1061,8 @@ mod tests {
             catalog: Catalog,
             setup: Option<Arc<dyn SetupPasswords>>,
             tailscale: Option<melissa_settings::tailscale::TailscaleControl>,
+            /// Home network HTTPS (Settings → Remote access's tests).
+            home_network: Option<melissa_settings::home_network::HomeNetworkControl>,
             /// First-run setup on (its own tests; the others open the chat directly).
             onboarding: bool,
             /// Settings → Backups with its directories under `dir` (its own tests).
@@ -1081,6 +1094,7 @@ mod tests {
                     catalog: Catalog::unavailable(),
                     setup: None,
                     tailscale: None,
+                    home_network: None,
                     onboarding: false,
                     backups: false,
                     reinstalls: crate::Reinstalls::default(),
@@ -1217,6 +1231,8 @@ mod tests {
                     ),
                     setup_passwords: self.setup.clone(),
                     tailscale: self.tailscale.clone(),
+                    home_network: self.home_network.clone(),
+                    app_port_offset: 0,
                     factory_reset: Some(melissa_settings::factory_reset::Requester::new(
                         self.dir.join("reset"),
                         Some(melissa_agent::AuditLog::new(self.dir.join("audit.jsonl"))),

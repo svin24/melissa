@@ -26,6 +26,7 @@ pub mod cluster;
 pub mod disk;
 pub mod factory_reset;
 pub mod formats;
+pub mod home_network;
 pub mod install;
 pub mod prefs;
 pub mod providers;

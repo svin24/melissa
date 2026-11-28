@@ -21,6 +21,15 @@
 //! host's own `tailscale serve` in front of it, `[web] trust_forwarded`); the second one
 //! ([`Front::tailscale_serve`], `[web] proxy_listen`, 127.0.0.1:8082) is the target of
 //! Melissa's own `tailscale serve` and nothing else.
+//!
+//! Home network HTTPS (`crate::home_network`; open only while the owner has it on): the
+//! HTTPS listener ([`Front::home_network`], :7383) terminates TLS itself, so it says HTTPS
+//! without trusting any header, and answers to `<name>.local`, the LAN address in its
+//! certificate and loopback names; `<app>.<name>.local` goes to that app (marked
+//! [`AppHost`], picked up by `crate::home_network::apps_layer`). A Host that names another
+//! server than the TLS SNI is refused. No HSTS on `.local`: an app's plain `http://` link on
+//! the same name must keep working. The certificate page's plain listener
+//! ([`Front::cert_page`], :7380) answers to the same names over plain HTTP.
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -34,7 +43,7 @@ use axum::{
     response::{IntoResponse, Response},
     Router,
 };
-use melissa_settings::tailscale::TailscaleControl;
+use melissa_settings::{home_network::HomeNetworkControl, tailscale::TailscaleControl};
 
 /// Headers a proxy sets; taken out of every request (see the module docs).
 const FORWARDED: &[&str] = &[
@@ -61,6 +70,8 @@ pub(crate) const TAILSCALE_LOGIN: &str = "tailscale-user-login";
 /// serve` listener only.
 pub(crate) const VIA: &str = "x-melissa-via";
 const VIA_SERVE: &str = "tailscale-serve";
+/// Set on requests through the home network HTTPS listener only.
+const VIA_HOME: &str = "home-network";
 /// HSTS for the ts.net origin: one day, this host name only.
 const HSTS: &str = "max-age=86400";
 
@@ -68,6 +79,8 @@ const HSTS: &str = "max-age=86400";
 enum Kind {
     Direct,
     TailscaleServe,
+    HomeNetwork,
+    CertPage,
 }
 
 /// What a listener trusts and which host names it answers to.
@@ -77,7 +90,16 @@ pub struct Front {
     trust_forwarded: bool,
     hosts: Arc<Vec<String>>,
     tailscale: Option<TailscaleControl>,
+    home: Option<HomeNetworkControl>,
 }
+
+/// The server name the TLS client asked for (set per connection by the HTTPS listener).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsSni(pub Option<String>);
+
+/// A request for `<app>.<name>.local` on the home network listener: the app's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppHost(pub String);
 
 impl Front {
     /// The main listener. `trust_forwarded`: an HTTPS proxy on this host (the host's own
@@ -93,6 +115,7 @@ impl Front {
             trust_forwarded,
             hosts: Arc::new(normalize(hosts)),
             tailscale,
+            home: None,
         }
     }
 
@@ -103,7 +126,49 @@ impl Front {
             trust_forwarded: true,
             hosts: Arc::new(Vec::new()),
             tailscale: Some(tailscale),
+            home: None,
         }
+    }
+
+    /// The home network HTTPS listener (TLS terminated here; trusts no header).
+    pub fn home_network(home: HomeNetworkControl) -> Self {
+        Self {
+            kind: Kind::HomeNetwork,
+            trust_forwarded: false,
+            hosts: Arc::new(Vec::new()),
+            tailscale: None,
+            home: Some(home),
+        }
+    }
+
+    /// The certificate page's plain HTTP listener on the home network.
+    pub fn cert_page(home: HomeNetworkControl) -> Self {
+        Self {
+            kind: Kind::CertPage,
+            trust_forwarded: false,
+            hosts: Arc::new(Vec::new()),
+            tailscale: None,
+            home: Some(home),
+        }
+    }
+
+    /// For the home network listeners: `<name>.local`, the LAN address in the certificate
+    /// or the one the host reports (`Some(None)`), or an app below the name
+    /// (`Some(Some(app))`). `None`: not one of those.
+    fn home_name(&self, name: &str) -> Option<Option<String>> {
+        let home = self.home.as_ref()?;
+        let own = home.host();
+        if name == own {
+            return Some(None);
+        }
+        if let Ok(ip) = name.parse::<std::net::Ipv4Addr>() {
+            let known =
+                home.certificate().and_then(|c| c.ip) == Some(ip) || home.host_ip() == Some(ip);
+            return known.then_some(None);
+        }
+        let label = name.strip_suffix(&format!(".{own}"))?;
+        (self.kind == Kind::HomeNetwork && melissa_settings::home_network::valid_label(label))
+            .then(|| Some(label.to_string()))
     }
 
     async fn own_name(&self) -> Option<String> {
@@ -189,18 +254,37 @@ fn clean_login(v: &HeaderValue) -> Option<HeaderValue> {
     ok.then(|| HeaderValue::from_str(s).ok()).flatten()
 }
 
+fn wrong_address() -> Response {
+    (
+        StatusCode::MISDIRECTED_REQUEST,
+        crate::pages::error_page(
+            "Wrong address",
+            "Melissa doesn't answer at this address. Open her on this device, or at the \
+             address in Settings → Remote access.",
+        ),
+    )
+        .into_response()
+}
+
+/// The front's checks as a layer (the home network listeners wrap their own routers).
+pub(crate) fn wrap(app: Router, front: Front) -> Router {
+    app.layer(middleware::from_fn_with_state(front, layer))
+}
+
 async fn layer(State(front): State<Front>, mut req: Request, next: Next) -> Response {
     let h = req.headers();
     let trusted = front.trust_forwarded;
-    let https = trusted
-        && h.get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"));
+    // The home network listener terminates TLS itself: HTTPS without believing any header.
+    let https = front.kind == Kind::HomeNetwork
+        || (trusted
+            && h.get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(',').next())
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("https")));
     let client = if trusted { forwarded_for(h) } else { None };
     let login = match front.kind {
         Kind::TailscaleServe => h.get(TAILSCALE_LOGIN).and_then(clean_login),
-        Kind::Direct => None,
+        _ => None,
     };
     let h = req.headers_mut();
     for name in FORWARDED.iter().chain(TAILSCALE_IDENTITY).chain(&[VIA]) {
@@ -215,35 +299,48 @@ async fn layer(State(front): State<Front>, mut req: Request, next: Next) -> Resp
             h.insert(TAILSCALE_LOGIN, l);
         }
     }
+    if front.kind == Kind::HomeNetwork {
+        h.insert(VIA, HeaderValue::from_static(VIA_HOME));
+    }
     if let Some(ip) = client {
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::new(ip, 0)));
     }
 
     let host = host_name(req.headers());
+    let home = match front.kind {
+        Kind::HomeNetwork | Kind::CertPage => host.as_deref().and_then(|n| front.home_name(n)),
+        _ => None,
+    };
+    // A Host that names another server than the one TLS was set up for (domain fronting).
+    let sni = req.extensions().get::<TlsSni>().and_then(|s| s.0.clone());
+    if let (Some(sni), Some(name)) = (&sni, &host) {
+        if !sni.eq_ignore_ascii_case(name) {
+            tracing::debug!(host = ?host, "refused: Host and TLS server name differ");
+            return wrong_address();
+        }
+    }
     let own = match front.kind {
         // Only names that can be this device cost a status read.
         _ if host.as_deref().is_some_and(is_loopback_name) => None,
+        Kind::HomeNetwork | Kind::CertPage => None,
         _ => front.own_name().await,
     };
-    let allowed = host.as_deref().is_some_and(|name| {
-        is_loopback_name(name)
-            || front.hosts.iter().any(|h| h == name)
-            || own.as_deref() == Some(name)
-            || (front.kind == Kind::Direct && https && name.ends_with(".ts.net"))
-    });
+    let allowed = home.is_some()
+        || host.as_deref().is_some_and(|name| {
+            is_loopback_name(name)
+                || front.hosts.iter().any(|h| h == name)
+                || own.as_deref() == Some(name)
+                || (front.kind == Kind::Direct && https && name.ends_with(".ts.net"))
+        });
     if !allowed {
         tracing::debug!(host = ?host, "refused a request for another host name");
-        return (
-            StatusCode::MISDIRECTED_REQUEST,
-            crate::pages::error_page(
-                "Wrong address",
-                "Melissa doesn't answer at this address. Open her on this device, or at the \
-                 address in Settings → Tailscale.",
-            ),
-        )
-            .into_response();
+        return wrong_address();
     }
+    if let Some(Some(app)) = home {
+        req.extensions_mut().insert(AppHost(app));
+    }
+    // Never on the home network's `.local` names (Kind::HomeNetwork): see the module docs.
     let hsts = front.kind == Kind::TailscaleServe && https && own.is_some() && own == host;
     let mut res = next.run(req).await;
     if hsts {

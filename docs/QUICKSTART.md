@@ -19,8 +19,8 @@ spend your subscription.
 
 ## 1. Container (rootful podman)
 
-Needs Linux with systemd, cgroup v2, podman 5+, root, `curl`, and free ports 8080 and
-30000-30079. Full guide, settings and what it changes on the host:
+Needs Linux with systemd, cgroup v2, podman 5+, root, `curl`, and free ports 7380-7383 and
+30000-30079 (installs from before 2026-11-28 keep the UI on 8080). Full guide, settings and what it changes on the host:
 [packaging/container/README.md](../packaging/container/README.md).
 
 Install, upgrade or reinstall, without a git checkout:
@@ -82,7 +82,7 @@ just container-build           # builds localhost/melissa:dev
 just container-install         # sudo: installs it as localhost/melissa:latest, starts melissa.service
 ```
 
-Open **http://127.0.0.1:8080** and enter the setup code, a username and a password: you become the owner
+Open **http://127.0.0.1:7381** and enter the setup code, a username and a password: you become the owner
 (others join through Settings → People). A short setup follows: a device name, a provider (install and sign
 in right there), a model. Then chat with Melissa.
 
@@ -109,24 +109,30 @@ just container-smoke           # sudo: checks k3s, Traefik, policies, an app por
 
 ### Use it from another machine
 
-The web UI listens on `127.0.0.1:8080` of the host only, and Melissa takes passwords from another device
-only over HTTPS. The simplest way is Melissa's own Tailscale: Settings → Tailscale → **Enable**, sign in,
-then **Open Melissa from your other devices** → Turn on. The UI is then at
-`https://<name>.<tailnet>.ts.net` for your tailnet's devices.
+The web UI listens on `127.0.0.1:7381` of the host only (your `UI_PORT`; 8080 on older installs), and
+Melissa takes passwords from another device only over HTTPS.
 
-Without Tailscale, reach it through SSH, which does the authentication. `<host>` is the machine running Melissa, `<user>` your account there; `-N`
+**At home:** Settings → Remote access → **Open Melissa on your home network**, with your password. Each
+phone or laptop then installs Melissa's certificate once (scan the QR code, or open
+`http://<host>.local:7380/certificate`) and opens `https://<host>.local:7383`. No internet needed.
+
+**Anywhere, with Tailscale:** Settings → Remote access → Open Tailscale settings → **Enable**, sign in, then
+**Open Melissa from your other devices** → Turn on. The UI is then at `https://<name>.<tailnet>.ts.net`
+for your tailnet's devices.
+
+Without either, reach it through SSH, which does the authentication. `<host>` is the machine running Melissa, `<user>` your account there; `-N`
 keeps the tunnel open without a shell:
 ```
-ssh -N -L 8080:127.0.0.1:8080 <user>@<host>
+ssh -N -L 7381:127.0.0.1:7381 <user>@<host>
 ```
-then browse to http://127.0.0.1:8080 on the other computer (another local port if 8080 is taken there:
-`-L 18080:127.0.0.1:8080`). In `~/.ssh/config`: `Host melissa` / `HostName <host>` / `User <user>` /
-`LocalForward 8080 127.0.0.1:8080`, then `ssh -N melissa`.
+then browse to http://127.0.0.1:7381 on the other computer (another local port if 7381 is taken there:
+`-L 17381:127.0.0.1:7381`). In `~/.ssh/config`: `Host melissa` / `HostName <host>` / `User <user>` /
+`LocalForward 7381 127.0.0.1:7381`, then `ssh -N melissa`.
 
-**The host runs Tailscale itself:** Melissa leaves it alone; Settings → Tailscale shows the command that
-publishes the UI to your tailnet with a Tailscale certificate:
+**The host runs Tailscale itself:** Melissa leaves it alone; Settings → Remote access → Tailscale shows the
+command that publishes the UI to your tailnet with a Tailscale certificate:
 ```
-sudo tailscale serve --bg http://127.0.0.1:8080
+sudo tailscale serve --bg http://127.0.0.1:7381
 ```
 It is then at `https://<host>.example-tailnet.ts.net` (your tailnet's name instead of `example-tailnet`);
 `sudo tailscale serve reset` turns it off. An existing `--https=8443` setup keeps working. Melissa must

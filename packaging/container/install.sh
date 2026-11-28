@@ -26,8 +26,21 @@
 #   IMAGE_ARCHIVE=path.tar          `podman save` archive to load first (tagged as IMAGE)
 #   VERIFY=yes                      published images: podman refuses them unless they carry Melissa's
 #                                   signature (melissa-signing.pub, trust.sh). no: skip the check.
-#   UI_PORT=8080                    host port of the web UI (on UI_BIND)
+#   UI_PORT=7381                    host port of the web UI (on UI_BIND). Melissa's ports are 7380-7383:
+#                                   7380 the certificate page and 7383 HTTPS on the home network
+#                                   (below), 7381 this UI, 7382 kept free (pairing). Installs from
+#                                   before 2026-11-28 used 8080: a reinstall keeps the port in
+#                                   install.env (UI_PORT=7381 moves it; README, "Ports").
 #   UI_BIND=127.0.0.1               keep it on loopback: sign-in runs over plain HTTP (README, "Remote")
+#   LAN_NAME=<short host name>      the name in https://<name>.local (Settings → Remote access → Home
+#                                   network; off until the owner turns it on). It must be what the
+#                                   host's mDNS (avahi) answers for; lower case letters, digits and
+#                                   dashes. Melissa's local CA is limited to it. Invalid or "none":
+#                                   home network HTTPS isn't offered.
+#   LAN_HTTP_PORT=7380              host port of the certificate page (plain HTTP, no sign-in)
+#   LAN_HTTPS_PORT=7383             host port of the home network HTTPS address
+#   LAN_BIND=0.0.0.0                host address for those two; Melissa's filter lets only the home
+#                                   network's private ranges in, and only while it is on
 #   APP_PORT_BASE=30000             host port of app NodePort 30000 (80 ports: base..base+79)
 #   BIND=0.0.0.0                    host address for the app ports. Default: every address, and
 #                                   Melissa decides who may open apps (Settings → Apps: this device,
@@ -107,14 +120,24 @@ elif [ -z "${IMAGE:-}" ]; then
 fi
 # SCHEDULE is also changed by Settings → Updates (it writes install.env).
 keep SCHEDULE VERIFY UI_PORT UI_BIND APP_PORT_BASE BIND APP_ADDRESSES ALLOW_ADDRESS_MISMATCH \
-    SET_SYSCTLS HOST_TAILSCALE TAILSCALE_NAME DOCKER_FORWARD NET_CHECK NET_CHECK_HOST DRIVE_AUTOMOUNT
+    SET_SYSCTLS HOST_TAILSCALE TAILSCALE_NAME DOCKER_FORWARD NET_CHECK NET_CHECK_HOST DRIVE_AUTOMOUNT \
+    LAN_NAME LAN_HTTP_PORT LAN_HTTPS_PORT LAN_BIND
+# The port move (2026-11-28): new installs get 7381; an earlier install whose install.env predates
+# UI_PORT ran on 8080 and stays there.
+if [ -z "${UI_PORT:-}" ] && [ -r "$INSTALL_ENV" ]; then
+    UI_PORT=8080
+    KEPT="$KEPT UI_PORT=8080"
+fi
 SCHEDULE=${SCHEDULE:-daily-03}
 [[ $SCHEDULE =~ ^(daily|mon|tue|wed|thu|fri|sat|sun)-([01][0-9]|2[0-3])$ ]] \
     || { echo "melissa-install: SCHEDULE must be daily-HH or mon..sun-HH (HH 00..23)" >&2; exit 2; }
 IMAGE=${IMAGE:-$SIGNED_REPO:$CHANNEL}
 VERIFY=${VERIFY:-yes}
-UI_PORT=${UI_PORT:-8080}
+UI_PORT=${UI_PORT:-7381}
 UI_BIND=${UI_BIND:-127.0.0.1}
+LAN_HTTP_PORT=${LAN_HTTP_PORT:-7380}
+LAN_HTTPS_PORT=${LAN_HTTPS_PORT:-7383}
+LAN_BIND=${LAN_BIND:-0.0.0.0}
 APP_PORT_BASE=${APP_PORT_BASE:-30000}
 BIND=${BIND:-0.0.0.0}
 SET_SYSCTLS=${SET_SYSCTLS:-yes}
@@ -242,6 +265,18 @@ from_elsewhere() {
     else
         echo "Settings → Tailscale → Open Melissa from your other devices (HTTPS), or ssh -L"
     fi
+}
+
+# lan_name HOSTNAME: the <name> of https://<name>.local: LAN_NAME, else the short host name in
+# lower case (what avahi answers for). Empty when it isn't one DNS label (letters, digits, inner
+# dashes, at most 63) or LAN_NAME=none: home network HTTPS is then not offered.
+lan_name() {
+    local raw=${LAN_NAME:-${1%%.*}} name
+    [ "$raw" = none ] && return 0
+    name=$(printf '%s' "${raw%.local}" | tr '[:upper:]' '[:lower:]')
+    [[ $name =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || return 0
+    [ "$name" = localhost ] && return 0
+    echo "$name"
 }
 
 # tailscale_name HOSTNAME: the node name of Melissa's own Tailscale: melissa-<short host name>,
@@ -474,9 +509,10 @@ preflight() {
         else echo "FAIL: kernel module $m cannot be loaded"; ok=1; fi
     done
     if ! systemctl is-active -q melissa.service 2>/dev/null; then
-        for p in "$UI_PORT" "$APP_PORT_BASE" "$APP_PORT_LAST"; do
+        for p in "$UI_PORT" "$APP_PORT_BASE" "$APP_PORT_LAST" "$LAN_HTTP_PORT" "$LAN_HTTPS_PORT"; do
             if ss -Hltn "sport = :$p" 2>/dev/null | grep -q .; then
-                echo "FAIL: host port $p is in use (UI_PORT=$UI_PORT, APP_PORT_BASE=$APP_PORT_BASE)"; ok=1
+                echo "FAIL: host port $p is in use (UI_PORT=$UI_PORT, APP_PORT_BASE=$APP_PORT_BASE," \
+                    "LAN_HTTP_PORT=$LAN_HTTP_PORT, LAN_HTTPS_PORT=$LAN_HTTPS_PORT)"; ok=1
             fi
         done
     fi
@@ -590,6 +626,8 @@ install_files() {
         -e "s#@APP_PORT_LAST@#$APP_PORT_LAST#" -e "s#@PUBLISH_BIND@#$(publish_bind)#" \
         -e "s#@APPARMOR_LINE@#$APPARMOR_LINE#" -e "s#@HOST_TAILSCALE@#$host_ts#" -e "s#@TAILSCALE_NAME@#$(tailscale_name "$(hostname)")#" \
         -e "s#@TAILSCALE_PORT_LINE@#$ts_port_line#" \
+        -e "s#@LAN_BIND@#$LAN_BIND#" -e "s#@LAN_HTTP_PORT@#$LAN_HTTP_PORT#" \
+        -e "s#@LAN_HTTPS_PORT@#$LAN_HTTPS_PORT#" -e "s#@LAN_NAME@#$(lan_name "$(hostname)")#" \
         "$here/melissa.container" > "$QUADLET"
     install -m 0755 "$here/host/melissa-host-update" "$LIBEXEC/melissa-host-update"
     # uninstall.sh and what it sources, so it works without the checkout (get.sh deletes its copy).
@@ -616,6 +654,10 @@ POLICY_CREATED=$POLICY_CREATED
 APPARMOR_PROFILE=$APPARMOR_PROFILE
 UI_PORT=$UI_PORT
 UI_BIND=$UI_BIND
+LAN_NAME="${LAN_NAME:-}"
+LAN_HTTP_PORT=$LAN_HTTP_PORT
+LAN_HTTPS_PORT=$LAN_HTTPS_PORT
+LAN_BIND=$LAN_BIND
 BIND=$BIND
 APP_PORT_BASE=$APP_PORT_BASE
 APP_ADDRESSES="${APP_ADDRESSES:-}"
@@ -1020,7 +1062,7 @@ wait_for() { # seconds, description, command...
 case "${1:-}" in
 --preflight) preflight; exit $? ;;
 "") ;;
-*) sed -n '2,70p' "$0"; exit 2 ;;
+*) sed -n '2,83p' "$0"; exit 2 ;;
 esac
 
 [ -z "$KEPT" ] || say "kept from the previous install (install.env; an environment variable overrides):$KEPT"
@@ -1055,6 +1097,7 @@ Melissa is running (systemctl status melissa). k3s needs a minute or two on the 
   Updates:    Settings → Updates, or sudo $LIBEXEC/melissa-host-update check|apply|rollback
               (automatic: $(if [ "$AUTO_UPDATE" = off ]; then echo "off; a daily check still looks"; else echo "$SCHEDULE, within 15 minutes"; fi))
   Tailscale:  $(case "$(host_tailscale)" in yes) echo "the host's (Melissa uses it)" ;; *) echo "Settings → Tailscale (Melissa's own, off until you enable it)" ;; esac)
+  Home network: $(n=$(lan_name "$(hostname)"); if [ -n "$n" ]; then echo "https://$n.local:$LAN_HTTPS_PORT once you turn it on in Settings → Remote access"; else echo "not offered (no usable host name; LAN_NAME)"; fi)
   From another machine: $(from_elsewhere)
   (sign-in sends passwords, so only HTTPS or this machine). See $SHARE/README.md.
   --privileged rootful container: it has root on this host.

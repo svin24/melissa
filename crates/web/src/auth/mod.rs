@@ -174,8 +174,8 @@ pub(crate) enum Need {
 fn public(path: &str) -> bool {
     matches!(
         path,
-        "/login" | "/claim" | "/healthz" | "/reset-status" | "/sw.js"
-    ) || ["/assets/", "/invite/", "/mcp/"]
+        "/login" | "/claim" | "/healthz" | "/reset-status" | "/sw.js" | "/certificate"
+    ) || ["/assets/", "/invite/", "/mcp/", "/certificate/"]
         .iter()
         .any(|p| path.starts_with(p))
 }
@@ -356,10 +356,16 @@ pub(crate) fn https(headers: &HeaderMap) -> bool {
 }
 
 /// Paths that take a password in their form: over plain HTTP only from this device.
-fn takes_password(path: &str) -> bool {
+pub(crate) fn takes_password(path: &str) -> bool {
     matches!(
         path,
-        "/login" | "/claim" | "/reauth" | "/ui/account/password" | "/ui/settings/tailscale/serve"
+        "/login"
+            | "/claim"
+            | "/reauth"
+            | "/ui/account/password"
+            | "/ui/settings/tailscale/serve"
+            | "/ui/settings/remote/home-network/on"
+            | "/ui/settings/remote/home-network/new-certificate"
     ) || path.starts_with("/invite/")
 }
 
@@ -573,7 +579,7 @@ pub(crate) async fn layer(State(gate): State<Gate>, req: Request, next: Next) ->
             &req,
             StatusCode::FORBIDDEN,
             "Signing in from another device needs HTTPS. Open Melissa at her HTTPS address \
-             (Settings → Tailscale), or on this device.",
+             (Settings → Remote access), or on this device.",
         );
     }
 

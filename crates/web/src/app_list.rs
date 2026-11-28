@@ -108,6 +108,10 @@ pub(crate) struct AppsCx {
     pub names: BTreeMap<String, String>,
     pub prefs: Prefs,
     pub show: Show,
+    /// App links by name on the home network, when they work now.
+    pub home: Option<crate::state::HomeLinks>,
+    /// This browser said it set up Melissa's certificate ("I did this", "Not now").
+    pub cert_notice_dismissed: bool,
 }
 
 /// Whose app `app` is (see the module docs).

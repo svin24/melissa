@@ -14,10 +14,16 @@ enum Who {
 }
 
 async fn status(b: &TestBox, s: &NewSession, method: &str, uri: &str) -> StatusCode {
-    let req = as_(s, method, uri)
+    let mut req = as_(s, method, uri)
         .header("hx-request", "true")
         .body(Body::empty())
         .unwrap();
+    // A form that takes the password over plain HTTP is accepted only from this device (a
+    // transport rule, not a role one): ask as from this device.
+    if crate::auth::takes_password(uri) {
+        req.headers_mut()
+            .insert(header::HOST, header::HeaderValue::from_static("localhost"));
+    }
     // The status only: a stream's body never ends.
     b.app.clone().oneshot(req).await.unwrap().status()
 }
@@ -120,6 +126,24 @@ async fn each_role_reaches_exactly_its_routes() {
         ("GET", "/ui/setup/restore".into(), owner),
         ("POST", "/ui/setup/restore/key".into(), owner),
         ("POST", "/ui/setup/restore/start".into(), owner),
+        // Remote access (home network HTTPS): the owner's and admins'; turning it on and a
+        // new certificate take the password in their own forms.
+        ("GET", "/settings/remote".into(), managers),
+        (
+            "POST",
+            "/ui/settings/remote/home-network/on".into(),
+            managers,
+        ),
+        (
+            "POST",
+            "/ui/settings/remote/home-network/new-certificate".into(),
+            managers,
+        ),
+        ("POST", "/ui/settings/remote/home-network".into(), managers),
+        ("GET", "/settings/tailscale".into(), managers),
+        // The certificate page: public (no sign-in needed; on 7380 its own listener).
+        ("GET", "/certificate".into(), all),
+        ("GET", "/certificate/ca.crt".into(), all),
         // Resetting the device: the owner's alone.
         ("GET", "/settings/reset".into(), owner),
         ("POST", "/api/settings/reset".into(), &[]),
@@ -142,6 +166,28 @@ async fn each_role_reaches_exactly_its_routes() {
             }
         }
     }
+    // The certificate page answers without any sign-in, and Remote access asks for one.
+    let anon = |uri: &str| {
+        axum::http::Request::builder()
+            .uri(uri)
+            .header(header::HOST, "melissa.example.com")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let got = b.app.clone().oneshot(anon("/certificate")).await.unwrap();
+    assert!(got.status() != StatusCode::FORBIDDEN && got.status() != StatusCode::UNAUTHORIZED);
+    assert!(!got.status().is_redirection(), "{}", got.status());
+    let got = b
+        .app
+        .clone()
+        .oneshot(anon("/settings/remote"))
+        .await
+        .unwrap();
+    assert!(
+        got.status() == StatusCode::UNAUTHORIZED || got.status().is_redirection(),
+        "{}",
+        got.status()
+    );
     // Help: an admin reads the topics, never the diagnostics or the owner's checks.
     let req = as_(&b.admin, "GET", "/settings/help")
         .body(Body::empty())

@@ -243,9 +243,11 @@ Kept separate from the container-first text above on purpose (two tracks, two au
 - **HTTPS from other devices (owner, 2026-11-28; DECISIONS; `docs/design/HTTPS-ACCESS-2026-11-28.md`):**
   phase 1 is Melissa's own `tailscale serve` (ts.net certificate, tailnet only), turned on in Settings →
   Tailscale with the password, to a second loopback listener (`[web] proxy_listen`), the only one that trusts
-  forwarded headers. Passwords are refused over plain HTTP except from this device. Phase 2 is LAN HTTPS
-  from a root-held, name-constrained local CA (`<host>.local`, port 7383; Q22). Apps are never served over
-  HTTPS on the UI hostname.
+  forwarded headers. Passwords are refused over plain HTTP except from this device. Phase 2 (built
+  2026-11-28) is home network HTTPS from a root-held, name-constrained local CA (`<name>.local`, port 7383,
+  the certificate page on 7380; Settings → Remote access; Q22, Q119). Apps are never served on the UI's own
+  name: on the home network each app has its own, `<app>.<name>.local`. The LAN ports are 7380–7383 (the
+  UI's loopback port moved from 8080 to 7381; reinstalls keep their port).
 - Public exposure goes through an edge agent (VPS) over the mesh, not by opening home router ports.
 - The LAN UI must keep working with no internet.
 
@@ -982,7 +984,9 @@ Roadmap (rough, phases may overlap):
     generates. Android apps often refuse user-installed CAs; how will the Android app and browsers trust it?
     **Answered for the UI (owner, 2026-11-28; DECISIONS "HTTPS access from other devices"):** phase 1 is
     Melissa's own `tailscale serve` (built); phase 2 is a root-held, name-constrained local CA for
-    `<host>.local` on port 7383 (not built; the Android app pins the CA). App TLS stays open (Q56).
+    `<host>.local` on port 7383 (built 2026-11-28, needs real devices: Q119; the Android app pins the CA).
+    Apps open over HTTPS by name on the home network, `https://<app>.<name>.local:7383` (built 2026-11-28);
+    on the tailnet they stay plain HTTP on their ports (Q56).
 23. ~~Datastore snapshots before staging an update that bumps k3s's Kubernetes minor (rollback restores binaries, not
     /var).~~ Built 2026-11-28 (DECISIONS): `melissa-host-update` stops Melissa before every update's image switch
     and copies k3s's `server/db`, `server/cred` (with the Secrets key) and `server/token` off the volume into
@@ -2039,7 +2043,8 @@ Roadmap (rough, phases may overlap):
     no retention yet (101h).
 117. Settings → Help, open items (2026-11-28; section 6 "Settings → Help"). (a) The design's LAN HTTPS
     lines (port 7383, "Install the certificate") wait for phase 2 of HTTPS access; today the remote topic
-    checks the home network (UI_BIND), the firewall and Tailscale's HTTPS. (b) With podman's DNAT, firewalld
+    checks the home network (UI_BIND), the firewall and Tailscale's HTTPS. (Phase 2 is now built, Q119:
+    wiring Help's lines to Settings → Remote access is still to do.) (b) With podman's DNAT, firewalld
     zones don't matter, so the design's `firewall-cmd --add-port` would not help; Help shows the
     StrictForwardPorts fix instead. ufw is reported as "can't tell" (whether its routed policy drops
     podman's ports isn't worked out). (c) Members' "Ask <owner>" action (a request to the owner) isn't built:
@@ -2065,8 +2070,31 @@ Roadmap (rough, phases may overlap):
     only when install.sh runs. (f) get.sh relies on podman honouring a per-user registries.d under
     `$XDG_CONFIG_HOME` (podman 6) or `$HOME/.config` (older) for root; if it ever doesn't, the pull fails
     closed ("no signature"), never open.
+119. Home network HTTPS and app links by name, open items (2026-11-28; `docs/design/HTTPS-ACCESS-2026-11-28.md`
+    phase 2; built and tested against fakes and a real rustls client only). Needs real devices: (a) mDNS:
+    the host's avahi answers `<name>.local`, but nothing answers `<app>.<name>.local`; publish app names from
+    the host (avahi hosts file or `avahi-publish`, a host-side change), point the router's DNS at Melissa
+    later, or show the IP fallback? Windows and Android resolve `.local` unreliably. (b) The CA install steps
+    (board 4b copy) on Android and iOS, and Firefox's switch on Android. (c) Name Constraints on every OS and
+    browser: fail-closed by design, but a client that rejects them makes the setup fail. (d) Done (review
+    2026-11-28): the CA names only the subnet the device was on when it was made (its prefix, at most a
+    /24); a move elsewhere leaves the leaf name-only and Settings offers "Make a new certificate". Left: a
+    stolen CA key could still vouch for other addresses in that /24 (the router's page if it is on it);
+    the host helper takes the default route's interface, skipping VPNs, tunnels and bridges, which a
+    multi-homed host may still get wrong. (e) `*.<name>.local` are one site. The proxy takes Melissa's
+    cookies out of what apps get and makes every Set-Cookie host-only, but script in an app's page can
+    still set a cookie for `.<name>.local` that Melissa's UI then receives (Melissa trusts only its
+    `__Host-` session cookie over HTTPS, which such a cookie can't replace; the looks cookies could be
+    changed), and SameSite doesn't separate them. (f) The leaf key is readable by the `melissa` uid (group), so
+    an unsandboxed agent (Q85h) could impersonate Melissa on the LAN until the next re-issue; root-side TLS
+    termination would close that. (g) NodePorts on 127.0.0.1 inside the container need kube-proxy's
+    `route_localnet` (k3s sets it in iptables mode). (h) Per-person app access on these names (members'
+    apps) needs a "sign in with Melissa" step on the proxy; today it follows "Apps open to" like the ports.
+    (i) The device choice wraps to two lines at 390 px on the certificate page. (j) "Make a new
+    certificate" and the "This device moved to another network" row are new card states built from
+    existing components after the review (not in the Penpot draft): owner/design review.
 120. Members & permissions, open items (2026-11-28; section 6c; DECISIONS "Members, admins and who can
-    open an app"). (Question 119 is kept for LAN HTTPS.) (a) **Network enforcement after the MVP:** "Who can open it" hides an app in Melissa
+    open an app"). (a) **Network enforcement after the MVP:** "Who can open it" hides an app in Melissa
     and keeps agents off it, but the app's own address still answers anyone on the network (its own
     sign-in protects it); filtering per person needs to know who is behind a LAN address (Tailscale
     identity, Q80 (f), or a Melissa-side proxy). (b) Sharing a helper with a member has no UI yet: a member
@@ -2086,3 +2114,8 @@ Roadmap (rough, phases may overlap):
     or role change, not at once; an agent that works for a member keeps member limits even when the
     owner or an admin talks to it (their answers still decide its requests); only an agent's own tools
     (`agent:*`) carry a "Runs:" line, Melissa's tools are described from their checked arguments.
+    (j) The home network's names (merge with question 119): Remote access, "Turn on" and "Make a new
+    certificate" are the owner's and admins' (the password in their own forms); the certificate page
+    on 7380 is public on its own listener and never meets the sign-in gate; the app proxy on
+    `<app>.<name>.local` runs before the gate, knows nobody and follows "Apps open to" only (119 (h));
+    "Who can open it" limits who is shown those links in Melissa.

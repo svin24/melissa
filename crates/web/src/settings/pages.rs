@@ -8,16 +8,16 @@ use crate::{
     components::{
         about_head, action_button, actions, announce_oob, announcer, away_card, badge, busy_button,
         code, command_block, confirm_card, danger_confirm, detail_head, disclosure,
-        external_button, facts, group, inline_form, inline_number, inline_select,
-        inline_select_with, inline_text_form, license_text, lines_field, link, link_button,
-        live_region, log_view, markdown_document, narrow_only, new_tab_button, notice,
+        external_button, facts, group, home_network_card, inline_form, inline_number,
+        inline_select, inline_select_with, inline_text_form, license_text, lines_field, link,
+        link_button, live_region, log_view, markdown_document, narrow_only, new_tab_button, notice,
         one_field_form, people::password_checked, pick_list, plain_action, progress_bar,
         provider_logo, region, select_field_at, setting_card, setting_card_with, setting_row,
         setting_row_details, setting_row_full, setting_row_with, settings_form, settings_frame_at,
         settings_head, settings_head_busy, settings_tools_oob, split_card, status_badge,
-        text_field, text_field_checked, toggle, update_tab_state, var_list, wide_only, Btn, Choice,
-        ConfirmCard, DangerConfirm, Glyph, LogLine, Mark, Nav, PickRow, SettingsHead,
-        SettingsSection, Toggle, Tone, VarRow,
+        tailscale_summary, text_field, text_field_checked, toggle, update_tab_state, var_list,
+        wide_only, Btn, Choice, ConfirmCard, DangerConfirm, Glyph, HomeNetworkCard, LogLine, Mark,
+        Nav, PickRow, SettingsHead, SettingsSection, Toggle, Tone, VarRow,
     },
     components::{avatar, icon_picker, Avatar},
     pages::{rail_for, Frame},
@@ -92,12 +92,13 @@ pub const SECTIONS: [Section; 16] = [
         icon: Glyph::History,
         keywords: "Backups back up now drive encryption recovery key schedule keep restore",
     },
+    // Was "Tailscale" (2026-11-28): the home network and Tailscale, which is one level down.
     Section {
-        href: TAILSCALE_URL,
-        label: "Tailscale",
+        href: REMOTE_URL,
+        label: REMOTE_LABEL,
         group: "System",
         icon: Glyph::Server,
-        keywords: "Tailscale tailnet enable sign in disable connected",
+        keywords: "Remote access Home network HTTPS certificate QR code other devices phone laptop Tailscale tailnet enable sign in disable connected",
     },
     Section {
         href: UPDATES_URL,
@@ -172,7 +173,12 @@ pub const APPS_URL: &str = "/settings/apps";
 /// DOM id of the Apps region.
 pub const APPS_ID: &str = "apps-settings";
 
-/// The Tailscale section: Melissa's own Tailscale (off by default).
+/// The Remote access section: the home network (HTTPS with Melissa's certificate) and the
+/// Tailscale card leading to its page.
+pub const REMOTE_URL: &str = "/settings/remote";
+pub const REMOTE_LABEL: &str = "Remote access";
+
+/// Melissa's own Tailscale (off by default): a page of Remote access.
 pub const TAILSCALE_URL: &str = "/settings/tailscale";
 /// DOM id of the Tailscale region.
 pub const TAILSCALE_ID: &str = "tailscale-settings";
@@ -1928,7 +1934,38 @@ pub fn tailscale_page(f: &Frame<'_>, v: &TailscaleView) -> Markup {
         lead: Some("Puts this device on your tailnet. Off until you enable it."),
         tools: None,
     };
-    frame(f, "Tailscale", head, tailscale_region(v))
+    frame_head(
+        f,
+        REMOTE_LABEL,
+        Some("Tailscale"),
+        head,
+        tailscale_region(v),
+    )
+}
+
+/// Settings → Remote access: the Home network card (its region), then Tailscale's.
+pub fn remote_page(
+    f: &Frame<'_>,
+    home: &HomeNetworkCard<'_>,
+    flash: Option<&Flash>,
+    tailscale: Option<(&str, bool)>,
+) -> Markup {
+    let head = SettingsHead {
+        lead: Some("Open Melissa from your other phones and laptops, over HTTPS."),
+        tools: None,
+    };
+    let content = html! {
+        (remote_home_region(home, flash))
+        @if let Some((sentence, connected)) = tailscale {
+            (tailscale_summary(sentence, connected, TAILSCALE_URL))
+        }
+    };
+    frame(f, REMOTE_LABEL, head, content)
+}
+
+/// The Home network card's region (its switch and form swap it).
+pub fn remote_home_region(home: &HomeNetworkCard<'_>, flash: Option<&Flash>) -> Markup {
+    home_network_card(home, flash.map(|f| (f.text.as_str(), f.tone)))
 }
 
 pub fn tailscale_region(v: &TailscaleView) -> Markup {

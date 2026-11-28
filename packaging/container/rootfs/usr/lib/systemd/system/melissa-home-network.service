@@ -1,0 +1,36 @@
+# Open Melissa on the home network over HTTPS (Settings → Remote access; off by default).
+# As root: when the setting is on, makes Melissa's local CA once (its key stays in
+# /var/lib/melissa-container/home-network-ca, root only; a critical name constraint limits it to
+# <host>.local, the names below it and the private IPv4 ranges) and issues the certificate the
+# server serves (home-network-tls, group melissa) for <host>.local, *.<host>.local and the host's
+# LAN address. Then it puts the nftables table melissa_home_network in place: the LAN ports 7380
+# (certificate page) and 7383 (HTTPS) open to the home network's private ranges while it is on,
+# shut otherwise, never from k3s's pods or the tailnet interface. Fails closed.
+# Runs at every start (before the server), and when the server starts it after a change or when
+# the LAN address moved (polkit: 55-melissa-home-network.rules allows the server's user to start
+# this unit and nothing else). It takes nothing from the server but the on/off setting: the name
+# comes from install.sh (MELISSA_LAN_NAME), the address from the host helper (lan.json).
+# Container image only. Code: melissa_settings::home_network; docs: docs/design/HTTPS-ACCESS-2026-11-28.md.
+[Unit]
+Description=Melissa: home network HTTPS (local CA, certificate, LAN ports)
+Before=melissa-server.service
+RequiresMountsFor=/var/lib/melissa-container
+
+[Service]
+Type=oneshot
+PassEnvironment=MELISSA_LAN_NAME
+ExecStart=/usr/bin/melissa-server home-network apply /etc/melissa/home-network.toml
+RuntimeDirectory=melissa-home-network
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+# nft needs CAP_NET_ADMIN; reading the server's 0600 setting file needs CAP_DAC_READ_SEARCH.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/melissa-container/home-network-ca /var/lib/melissa-container/home-network-tls
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

@@ -247,7 +247,7 @@ pub fn account_region(v: &AccountView<'_>) -> Markup {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PushStart {
     /// Ready: melissa.js shows the browser's real state (off, on, blocked, needs HTTPS, ...).
-    /// `owner`: the viewer may open Settings → Tailscale.
+    /// `owner`: the viewer may open Settings → Remote access.
     Ready { owner: bool },
     /// This Melissa has no Web Push (its keys couldn't be set up).
     Unavailable,
@@ -324,9 +324,9 @@ fn push_rows(start: PushStart) -> Markup {
                 Some(html! {
                     @if owner {
                         "Needs Melissa opened over HTTPS. Turn it on in "
-                        a href="/settings/tailscale" { "Settings → Tailscale" } "."
+                        a href="/settings/remote" { "Settings → Remote access" } "."
                     } @else {
-                        "Needs Melissa opened over HTTPS. The owner can turn it on in Settings → Tailscale."
+                        "Needs Melissa opened over HTTPS. The owner can turn it on in Settings → Remote access."
                     }
                 }),
                 disabled.clone(),
