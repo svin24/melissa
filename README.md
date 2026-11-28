@@ -34,10 +34,12 @@ curl -fsSLO https://raw.githubusercontent.com/svin24/melissa/master/get.sh
 less get.sh
 sudo sh get.sh
 ```
-[get.sh](get.sh) downloads Melissa's source from GitHub into a temporary directory and runs
-`packaging/container/install.sh` from it. Settings go between `sudo` and `sh`, e.g.
-`curl -fsSL https://raw.githubusercontent.com/svin24/melissa/master/get.sh | sudo CHANNEL=stable sh`.
-From a git clone instead: [docs/QUICKSTART.md](docs/QUICKSTART.md#1-container-rootful-podman).
+No git checkout is needed. [get.sh](get.sh) pulls Melissa's container image, checks its signature
+against the public key written into get.sh, takes `install.sh` out of that verified image and runs it.
+Nothing it downloads runs before that check. The same command upgrades or reinstalls, and keeps your
+earlier settings. Settings go between `sudo` and `sh`, e.g.
+`curl -fsSL https://raw.githubusercontent.com/svin24/melissa/master/get.sh | sudo UI_PORT=8090 sh`.
+Step by step, and installing from a git clone: [docs/QUICKSTART.md](docs/QUICKSTART.md#1-container-rootful-podman).
 
 1. **Container** (the main way): rootful podman started by systemd, with k3s for apps. Any Linux with
    podman 5+.

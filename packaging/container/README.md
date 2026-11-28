@@ -28,11 +28,38 @@ curl -fsSL https://raw.githubusercontent.com/svin24/melissa/master/get.sh | sudo
 curl -fsSL https://raw.githubusercontent.com/svin24/melissa/master/get.sh | sudo CHANNEL=stable sh       # settings between sudo and sh
 curl -fsSL https://raw.githubusercontent.com/svin24/melissa/master/get.sh | sudo sh -s -- --preflight    # only check the host
 ```
-get.sh checks for root, Linux, systemd, podman 5+, curl and tar, downloads the source tarball from
-codeload.github.com (`master`; with `CHANNEL=stable` the tag that github.com/svin24/melissa/releases/latest
-redirects to; with `CHANNEL=beta` the newest `vYY.MM.N-beta.K` tag in github.com/svin24/melissa/tags.atom;
-`MELISSA_REF` overrides them) into a `mktemp -d` directory, extracts `packaging/container/` and runs
-install.sh from there with the same environment. It stops when the channel has no release yet.
+The same command installs, upgrades and reinstalls; no checkout is needed. get.sh:
+
+1. checks for root, Linux, systemd, podman 5+, curl and bash;
+2. pulls `ghcr.io/svin24/melissa:$CHANNEL` (`edge` by default; `IMAGE=ghcr.io/svin24/melissa:<tag>` or
+   `@sha256:<digest>` for one image; on a reinstall without either, the image in install.env) with
+   `podman pull --signature-policy`: a temporary policy that rejects everything except that repository
+   signed with Melissa's key, plus a temporary registries.d entry so podman reads the cosign signatures.
+   The public key is pinned in get.sh itself (`MELISSA_KEY`, the same key as `melissa-signing.pub`;
+   test-get.sh checks they match). A wrong or missing signature, or a channel without releases (`beta`
+   and `stable` today), stops it here. Nothing on the host changes in this step;
+3. copies `/usr/share/melissa/install` (install.sh's `INSTALL_SET`: install.sh, uninstall.sh, trust.sh,
+   apparmor.sh, the Quadlet template, the signing key, this README and `host/`) out of the verified
+   image, by its ID, into a `mktemp -d` directory;
+4. when an earlier install runs that image name on an older image: puts the name back on the old image,
+   then (not with `--preflight`) runs the installed `melissa-host-update apply`, so the switch gets the
+   datastore snapshot and rollback of Settings → Updates. If that fails, it stops without reinstalling;
+5. runs that install.sh with the same environment and argument, then deletes the directory.
+
+`VERIFY=no` does not skip get.sh's check, only install.sh's lasting one.
+
+Why `raw.githubusercontent.com/.../master/get.sh` and not a release asset: it works today (there are
+no releases yet, and a release asset needs a release workflow to upload it), it is the edge channel's
+own source, and a fix or a key rotation reaches new installs at once. Both are served by GitHub over
+HTTPS, so the trust is the same: get.sh itself is the one thing not signature-checked, which is why
+it is short and meant to be read first. Once stable releases exist, a release asset
+(`releases/latest/download/get.sh`) can be added for people who want a pinned script.
+
+install.sh keeps the install files in `/usr/local/libexec/melissa/install/`, so a reinstall works
+without a checkout or a download (`sudo /usr/local/libexec/melissa/install/install.sh`). Every update
+of a published image with `VERIFY=yes` (Settings → Updates, the automatic update, a rollback) replaces
+that copy with the files of the image Melissa now runs; the installed helper, units and Quadlet change
+only when install.sh runs again.
 
 From a source checkout, the published image (no local build):
 ```
@@ -119,6 +146,7 @@ sudo podman exec -it melissa melissa-server chat
 - `/etc/containers/systemd/melissa.container` (Quadlet → `melissa.service`), the volume `melissa-var`.
 - `/etc/systemd/system/melissa-update.{path,service}`, `/usr/local/libexec/melissa/melissa-host-update`,
   `/usr/local/libexec/melissa/{uninstall,trust,apparmor}.sh` (uninstall without the checkout),
+  `/usr/local/libexec/melissa/install/` (the install files, for a reinstall without the checkout),
   `/usr/local/share/melissa/README.md`, `/var/lib/melissa-container/` (install settings, update status
   and requests, `backup-drives/` where the backup drive is mounted).
 - Once the owner picks a backup drive: its mount and automount units in `/etc/systemd/system`
@@ -150,7 +178,7 @@ sudo packaging/container/uninstall.sh            # keeps the data volume and the
 sudo packaging/container/uninstall.sh --purge    # also deletes melissa-var (apps, chats, logins, config) and the images
 ```
 Without a checkout (get.sh installs): `sudo /usr/local/libexec/melissa/uninstall.sh [--purge]`, the copy
-install.sh keeps there.
+install.sh keeps there. It also removes the install files in `/usr/local/libexec/melissa/install/`.
 
 ## Network and the web UI
 The container sits on podman's default bridge (`podman`, 10.88.0.0/16; must not overlap k3s's

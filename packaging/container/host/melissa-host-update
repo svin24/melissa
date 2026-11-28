@@ -70,7 +70,14 @@ START_WAIT=${START_WAIT:-180}
 VOLUME=melissa-var
 KEEP_SNAPSHOTS=3
 
-# install.sh records the settings it used (IMAGE, AUTO_UPDATE, SCHEDULE, ...).
+# Melissa's published, signed image (trust.sh's SIGNED_REPO), and the install files: shipped in the
+# image, kept on the host by install.sh for reinstalls without a checkout (refresh_install).
+SIGNED_REPO=ghcr.io/svin24/melissa
+IMAGE_INSTALL_DIR=/usr/share/melissa/install
+INSTALL_COPY=${INSTALL_COPY:-/usr/local/libexec/melissa/install}
+
+# install.sh records the settings it used (IMAGE, AUTO_UPDATE, SCHEDULE, VERIFY, ...).
+VERIFY=yes
 IMAGE=
 AUTO_UPDATE=off
 SCHEDULE=daily-03
@@ -615,6 +622,33 @@ restart_unit() {
     return "$rc"
 }
 
+# refresh_install <image id>: replace the host's copy of the install files with the one in the image
+# Melissa now runs, so a later reinstall (sudo $INSTALL_COPY/install.sh) matches it. Only for
+# Melissa's published image with the signature check on (VERIFY=yes: podman pulled it only with her
+# signature); anything else, or a failure, leaves the copy as it was (noted, never fatal).
+refresh_install() {
+    local r cid work rc=1
+    r=$(ref)
+    case "$r" in "$SIGNED_REPO":* | "$SIGNED_REPO"@*) ;; *) return 0 ;; esac
+    [ "$VERIFY" = yes ] || return 0
+    [ -d "$(dirname "$INSTALL_COPY")" ] || return 0
+    work=$(mktemp -d "$INSTALL_COPY.new.XXXXXX") || return 0
+    if cid=$(podman create --pull=never "$1" 2>/dev/null); then
+        podman cp "$cid:$IMAGE_INSTALL_DIR" "$work/install" >/dev/null 2>&1 && [ -f "$work/install/install.sh" ] && rc=0
+        podman rm -f "$cid" >/dev/null 2>&1
+    fi
+    if [ "$rc" = 0 ]; then
+        chmod 0755 "$work/install"
+        rm -rf "$INSTALL_COPY.old"
+        { [ ! -e "$INSTALL_COPY" ] || mv "$INSTALL_COPY" "$INSTALL_COPY.old"; } \
+            && mv "$work/install" "$INSTALL_COPY" && rm -rf "$INSTALL_COPY.old" || rc=1
+    fi
+    rm -rf "$work"
+    if [ "$rc" = 0 ]; then echo "melissa-host-update: install files in $INSTALL_COPY now match ${1:0:12}"
+    else echo "melissa-host-update: note: kept the install files in $INSTALL_COPY (none in ${1:0:12})"; fi
+    return 0
+}
+
 # mark <mode> <old id> <new id> <old version> <new version> [snapshot name]
 mark() { printf '%s\n' "$@" | keep in-progress; }
 unmark() { rm -f "$STATE/in-progress"; }
@@ -629,6 +663,7 @@ update_done() {
         "$(clean "$4" 64)" "$(clean "$(label "$2" org.opencontainers.image.revision)" 64)" \
         "$(clean "$5" 64)" "$(clean "$(label "$3" org.opencontainers.image.revision)" 64)" \
         "$(now)" | keep updated.json
+    refresh_install "$3"
     unmark; act_done; status; last "$1" true updated "running ${3:0:12}" "$5"
 }
 
@@ -653,6 +688,7 @@ update_undo() {
 # rollback_done <old id> <new id> <old version> <new version>: back on the previous image.
 rollback_done() {
     rm -f "$STATE/available.json" "$STATE/updated.json" "$STATE/rollback-snapshot"
+    refresh_install "$2"
     unmark; act_done; status; last rollback true rolled_back "running ${2:0:12}$RESTORED" "$4"
 }
 

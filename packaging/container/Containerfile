@@ -253,6 +253,14 @@ ARG MELISSA_REVISION=
 RUN printf 'MELISSA_VERSION=%s\nMELISSA_REVISION=%s\nMELISSA_RUNTIME=container\n' \
         "$MELISSA_VERSION" "$MELISSA_REVISION" > /usr/lib/melissa/release
 
+# The host's install files (install.sh's INSTALL_SET): get.sh verifies this image's signature, then
+# runs install.sh from here, and melissa-host-update refreshes the host's copy from every image it
+# switches to. Nothing inside the container uses them.
+COPY packaging/container/install.sh packaging/container/uninstall.sh packaging/container/trust.sh \
+     packaging/container/apparmor.sh packaging/container/melissa.container \
+     packaging/container/melissa-signing.pub packaging/container/README.md /usr/share/melissa/install/
+COPY packaging/container/host/ /usr/share/melissa/install/host/
+
 # Image lint: what this image must and must not contain.
 RUN set -eu; \
     for f in /usr/bin/melissa-server /usr/bin/melissa-device /usr/bin/melissa-netbridge /usr/bin/k3s \
@@ -323,6 +331,13 @@ RUN set -eu; \
         /usr/lib/systemd/system/melissa-backup.path \
         /usr/lib/systemd/system/melissa-backup.timer; \
     grep -q '^MELISSA_VERSION=' /usr/lib/melissa/release; \
+    # The install files get.sh runs (install.sh's INSTALL_SET).
+    for f in install.sh uninstall.sh trust.sh apparmor.sh melissa.container melissa-signing.pub README.md \
+        host/melissa-host-update host/melissa-update.path host/melissa-update.service \
+        host/melissa-auto-update.timer host/melissa-auto-update.service host/melissa-check.timer \
+        host/melissa-check.service host/apparmor/melissa-container; do \
+        test -s "/usr/share/melissa/install/$f" || { echo "lint: install file $f missing"; exit 1; }; done; \
+    bash -n /usr/share/melissa/install/install.sh || { echo "lint: install.sh does not parse"; exit 1; }; \
     # Secrets encrypted at rest (k3s-secrets-encrypt migrates older datastores).
     grep -qx 'secrets-encryption: true' /etc/rancher/k3s/config.yaml.d/10-melissa.yaml \
         || { echo "lint: k3s secrets-encryption must be on"; exit 1; }; \

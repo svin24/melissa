@@ -1,6 +1,8 @@
 #!/bin/sh
-# Tests for get.sh (the one-line installer): argument and environment handling, the source ref,
-# the host checks and the download, with stubbed id, uname, podman and curl. No root, no network.
+# Tests for get.sh (the one-line installer): arguments and environment, which image, the host checks,
+# the signature-checked pull, the install files from the image and the upgrade path. id, uname,
+# systemctl and podman are stubs; podman's stub plays the registry and the signature check (cosign
+# signatures, checked against the key in the policy get.sh hands it). No root, no network.
 # POSIX sh like get.sh: `just container-test`, or `sh` / `dash packaging/container/test-get.sh`.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -17,12 +19,13 @@ eq() { # description, want, got
 has() { # description, needle, haystack
     case "$3" in *"$2"*) echo "ok: $1" ;; *) printf 'FAIL: %s\n  want: %s\n  in:   %s\n' "$1" "$2" "$3"; fails=$((fails + 1)) ;; esac
 }
+yes_no() { if "$@" >/dev/null 2>&1; then echo yes; else echo no; fi; }
 
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 bin=$t/bin
-mkdir -p "$bin" "$t/only" "$t/systemd" "$t/tmp"
-# Stubs, steered by FAKE_* variables. curl logs its arguments to $t/curl.log.
+mkdir -p "$bin" "$t/only" "$t/systemd" "$t/tmp" "$t/state" "$t/libexec" "$t/local"
+# Stubs, steered by FAKE_* variables; podman logs its arguments to $FAKE_LOG.
 cat > "$bin/id" <<'EOF'
 #!/bin/sh
 echo "${FAKE_UID:-0}"
@@ -31,30 +34,108 @@ cat > "$bin/uname" <<'EOF'
 #!/bin/sh
 echo "${FAKE_OS:-Linux}"
 EOF
-cat > "$bin/podman" <<'EOF'
-#!/bin/sh
-echo "${FAKE_PODMAN-5.4.2}"
-EOF
 cat > "$bin/curl" <<'EOF'
 #!/bin/sh
+exit 0
+EOF
+cat > "$bin/systemctl" <<'EOF'
+#!/bin/sh
+[ "$*" = "is-active -q melissa.service" ] && [ "${FAKE_ACTIVE:-no}" = yes ]
+EOF
+# The registry: $FAKE_REG/<tag>/{id,signed-by,root/}. signed-by is the public key whose private half
+# signed that image. Local storage: $FAKE_LOCAL/<tag> holds the image ID that tag names.
+cat > "$bin/podman" <<'EOF'
+#!/bin/sh
 echo "$*" >> "$FAKE_LOG"
-case "$*" in *tags.atom) [ -n "${FAKE_FEED:-}" ] || exit 22; cat "$FAKE_FEED"; exit 0 ;; esac
-out=
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-    -I) printf 'HTTP/2 302\r\n'; [ -z "${FAKE_LOCATION:-}" ] || printf 'location: %s\r\n' "$FAKE_LOCATION"; printf '\r\n'; exit 0 ;;
-    -o) out=$2; shift ;;
-    esac
-    shift
-done
-[ -n "${FAKE_TARBALL:-}" ] || exit 22
-cp "$FAKE_TARBALL" "$out"
+repo=ghcr.io/svin24/melissa
+tag_of() { case "$1" in "$repo":*) echo "${1#"$repo":}" ;; "$repo"@sha256:*) echo "${1#"$repo"@}" ;; *) echo "-" ;; esac; }
+case "$1" in
+version) echo "${FAKE_PODMAN-5.4.2}" ;;
+pull)
+    shift; policy=; ref=
+    while [ "$#" -gt 0 ]; do
+        case "$1" in --signature-policy) policy=$2; shift ;; -*) ;; *) ref=$1 ;; esac
+        shift
+    done
+    echo "Trying to pull $ref..." >&2
+    tag=$(tag_of "$ref")
+    if [ ! -d "$FAKE_REG/$tag" ]; then
+        echo "Error: initializing source docker://$ref: reading manifest $tag in $repo: manifest unknown" >&2; exit 125
+    fi
+    # podman reads the cosign signatures only when registries.d says so (HOME or XDG_CONFIG_HOME).
+    rd=${XDG_CONFIG_HOME:-$HOME/.config}/containers/registries.d
+    grep -qs "use-sigstore-attachments: true" "$rd"/*.yaml \
+        || { echo "Error: Source image rejected: A signature was required, but no signature exists" >&2; exit 125; }
+    [ -r "$policy" ] || { echo "Error: open $policy: no such file or directory" >&2; exit 125; }
+    grep -q '"default":\[{"type":"reject"}\]' "$policy" || { echo "Error: the test wants a reject-by-default policy" >&2; exit 125; }
+    key=$(sed -n 's/.*"keyPath":"\([^"]*\)".*/\1/p' "$policy")
+    if ! cmp -s "$key" "$FAKE_REG/$tag/signed-by"; then
+        echo "Error: copying system image from manifest list: Source image rejected: cryptographic signature verification failed: invalid signature when validating ASN.1 encoded signature" >&2
+        exit 125
+    fi
+    echo "Getting image source signatures" >&2
+    echo "Copying blob sha256:0123" >&2
+    if [ -n "${FAKE_NET_ERROR:-}" ]; then echo "Error: reading blob sha256:0123: connection reset by peer" >&2; exit 125; fi
+    echo "Writing manifest to image destination" >&2
+    cp "$FAKE_REG/$tag/id" "$FAKE_LOCAL/$tag"
+    cat "$FAKE_REG/$tag/id" ;;
+image)
+    # image inspect --format {{.Id}} REF
+    tag=$(tag_of "$5")
+    [ -r "$FAKE_LOCAL/$tag" ] || exit 125
+    cat "$FAKE_LOCAL/$tag" ;;
+create)
+    for a in "$@"; do id=$a; done
+    echo "ctr-$id" ;;
+cp)
+    id=${2%%:*}; id=${id#ctr-}; src=${2#*:}
+    for d in "$FAKE_REG"/*/; do
+        [ "$(cat "$d/id")" = "$id" ] || continue
+        [ -d "$d/root$src" ] || { echo "Error: $src: no such file or directory" >&2; exit 125; }
+        cp -R "$d/root$src" "$3"; exit 0
+    done
+    exit 125 ;;
+rm) ;;
+tag) tag=$(tag_of "$3"); echo "$2" > "$FAKE_LOCAL/$tag" ;;
+*) exit 125 ;;
+esac
 EOF
 chmod +x "$bin"/*
 ln -s "$bin/id" "$bin/uname" "$t/only/"
-export FAKE_LOG="$t/curl.log"
+export FAKE_LOG="$t/podman.log" FAKE_REG="$t/reg" FAKE_LOCAL="$t/local"
 PATH=$bin:$PATH
 SYSTEMD_RUN=$t/systemd
+STATE=$t/state
+LIBEXEC=$t/libexec
+
+# The registry's images. Each one's install.sh reports what it got, and which image the tag named
+# while it ran.
+key=$here/melissa-signing.pub
+printf -- '-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEnotMelissasKeyAtAllxxxxxxxxxxxxxxx\n-----END PUBLIC KEY-----\n' > "$t/other.pub"
+image() { # tag id signed-by [no-install]
+    mkdir -p "$FAKE_REG/$1/root/usr/share/melissa/install"
+    echo "$2" > "$FAKE_REG/$1/id"
+    cp "$3" "$FAKE_REG/$1/signed-by"
+    [ "${4:-}" = no-install ] && { rm -rf "$FAKE_REG/$1/root/usr"; return; }
+    cat > "$FAKE_REG/$1/root/usr/share/melissa/install/install.sh" <<EOF
+#!/bin/bash
+echo "ran install.sh of $2"
+echo "args=\$*"
+echo "env=CHANNEL:\${CHANNEL:-} IMAGE:\${IMAGE:-} UI_PORT:\${UI_PORT:-} VERIFY:\${VERIFY:-}"
+echo "here=\$(cd "\$(dirname "\$0")" && pwd)"
+echo "tag edge names: \$(cat "$FAKE_LOCAL/edge" 2>/dev/null)"
+if read -r line; then echo "stdin=\$line"; else echo "stdin=empty"; fi
+exit "\${FAKE_INSTALL_STATUS:-0}"
+EOF
+}
+edge_id=1111111111111111111111111111111111111111111111111111111111111111
+image edge "$edge_id" "$key"
+image 26.12.0 2222222222222222222222222222222222222222222222222222222222222222 "$key"
+image tampered 3333333333333333333333333333333333333333333333333333333333333333 "$t/other.pub"
+image old 4444444444444444444444444444444444444444444444444444444444444444 "$key" no-install
+
+# --- the pinned key ----------------------------------------------------------------------------
+eq "key: get.sh pins melissa-signing.pub (trust.sh's key)" "$(cat "$key")" "$MELISSA_KEY"
 
 # --- the host checks -------------------------------------------------------------------------
 eq "host: everything there" "" "$(host_problems)"
@@ -64,107 +145,175 @@ eq "host: podman 4" "podman 4.9.3 is too old: need 5.0 or newer (Quadlet)" "$(FA
 eq "host: podman 10" "" "$(FAKE_PODMAN=10.0.1; export FAKE_PODMAN; host_problems)"
 eq "host: unreadable podman version" "could not read podman's version" "$(FAKE_PODMAN=; export FAKE_PODMAN; host_problems)"
 eq "host: no systemd" "systemd is not running as PID 1" "$(SYSTEMD_RUN=$t/none; host_problems)"
-# shellcheck disable=SC2123 # on purpose: a PATH without curl, tar, bash and podman
+# shellcheck disable=SC2123 # on purpose: a PATH without curl, bash and podman
 eq "host: tools missing" "curl is not installed
-tar is not installed
 bash is not installed
 podman is not installed (need 5.0 or newer)" "$(PATH=$t/only; host_problems)"
 
-# --- which source ----------------------------------------------------------------------------
-eq "ref: edge is master" master "$(unset CHANNEL MELISSA_REF; pick_ref)"
-eq "ref: CHANNEL=edge" master "$(CHANNEL=edge; unset MELISSA_REF; pick_ref)"
-eq "ref: MELISSA_REF wins" v0.3.0 "$(CHANNEL=stable MELISSA_REF=v0.3.0; pick_ref)"
-eq "ref: a branch with a slash" feature/x "$(MELISSA_REF=feature/x; pick_ref)"
+# --- which image -----------------------------------------------------------------------------
+pick() { (unset CHANNEL IMAGE; for kv in "$@"; do export "${kv?}"; done; pick_image 2>&1) }
+eq "image: edge by default" ghcr.io/svin24/melissa:edge "$(pick)"
+eq "image: CHANNEL=beta" ghcr.io/svin24/melissa:beta "$(pick CHANNEL=beta)"
+eq "image: CHANNEL=stable" ghcr.io/svin24/melissa:stable "$(pick CHANNEL=stable)"
+eq "image: unknown channel" "melissa-get: CHANNEL must be edge, beta or stable" "$(pick CHANNEL=nightly)"
+eq "image: IMAGE wins" ghcr.io/svin24/melissa:26.12.0 "$(pick CHANNEL=beta IMAGE=ghcr.io/svin24/melissa:26.12.0)"
+d=sha256:$edge_id
+eq "image: by digest" "ghcr.io/svin24/melissa@$d" "$(pick IMAGE=ghcr.io/svin24/melissa@$d)"
 # shellcheck disable=SC2016 # literal: a command substitution must be refused, not run
-for bad in '-x' 'a..b' 'a b' 'a;b' '$(x)'; do
-    eq "ref: refuses MELISSA_REF '$bad'" no "$(MELISSA_REF=$bad; pick_ref >/dev/null 2>&1 && echo yes || echo no)"
+for bad in localhost/melissa:dev ghcr.io/svin24/melissa-fork:edge ghcr.io/svin24/melissa: 'ghcr.io/svin24/melissa:a;b' \
+    'ghcr.io/svin24/melissa:$(x)' ghcr.io/svin24/melissa:-x ghcr.io/svin24/melissa@sha256:abc; do
+    eq "image: refuses IMAGE=$bad" no "$(yes_no pick IMAGE="$bad")"
 done
-eq "ref: unknown channel" "melissa-get: CHANNEL must be edge, beta or stable" "$(CHANNEL=nightly; unset MELISSA_REF; pick_ref 2>&1)"
-# Beta: the newest beta tag in the tags feed (by version, not by the feed's order).
-cat > "$t/feed" <<'EOF'
-<feed><entry><title>v26.12.0</title><link rel="alternate" type="text/html" href="https://github.com/svin24/melissa/releases/tag/v26.12.0"/></entry>
-<entry><title>v26.12.0-beta.10</title><link rel="alternate" type="text/html" href="https://github.com/svin24/melissa/releases/tag/v26.12.0-beta.10"/></entry>
-<entry><title>v26.12.0-beta.9</title><link rel="alternate" type="text/html" href="https://github.com/svin24/melissa/releases/tag/v26.12.0-beta.9"/></entry>
-<entry><title>v26.11.3-beta.20</title><link rel="alternate" type="text/html" href="https://github.com/svin24/melissa/releases/tag/v26.11.3-beta.20"/></entry>
-<entry><title>bad</title><link rel="alternate" type="text/html" href="https://github.com/svin24/melissa/releases/tag/v26.12.0-beta.11;x"/></entry></feed>
+echo 'IMAGE=ghcr.io/svin24/melissa:stable' > "$STATE/install.env"
+eq "image: a reinstall keeps the recorded image" ghcr.io/svin24/melissa:stable "$(pick)"
+eq "image: CHANNEL on a reinstall wins" ghcr.io/svin24/melissa:edge "$(pick CHANNEL=edge)"
+echo 'IMAGE=localhost/melissa:latest' > "$STATE/install.env"
+has "image: a recorded local build is not replaced silently" "not Melissa's published image" "$(pick)"
+eq "image: ...CHANNEL moves it to the published one" ghcr.io/svin24/melissa:beta "$(pick CHANNEL=beta)"
+rm -f "$STATE/install.env"
+
+# --- the signature-checked pull --------------------------------------------------------------
+v=$t/v; mkdir -p "$v"
+trust_files "$v"
+eq "trust: the key file is the pinned key" yes "$(yes_no cmp -s "$v/melissa.pub" "$key")"
+eq "trust: the policy rejects everything else" yes "$(yes_no grep -q '"default":\[{"type":"reject"}\]' "$v/policy.json")"
+eq "trust: the policy names the key file" yes "$(yes_no grep -qF "\"keyPath\":\"$v/melissa.pub\"" "$v/policy.json")"
+eq "trust: the policy is valid JSON" yes "$(yes_no python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$v/policy.json")"
+eq "trust: registries.d reads cosign signatures" yes "$(yes_no grep -qx '    use-sigstore-attachments: true' "$v/.config/containers/registries.d/melissa.yaml")"
+eq "trust: nothing written outside its directory" "" "$(ls -A "$STATE")$(ls -A "$LIBEXEC")"
+# Under set -e, as get.sh runs (a failing podman must not cut the error handling short).
+vp() { (set -e; verified_pull "$@"); }
+: > "$FAKE_LOG"
+eq "pull: a signed image gives its ID" "$edge_id" "$(vp ghcr.io/svin24/melissa:edge "$v" 2>/dev/null)"
+eq "pull: under get.sh's policy" yes "$(yes_no grep -qF "pull --signature-policy $v/policy.json ghcr.io/svin24/melissa:edge" "$FAKE_LOG")"
+out=$(vp ghcr.io/svin24/melissa:tampered "$v" 2>&1)
+eq "pull: signed with another key: refused" 1 "$?"
+has "pull: ...says so" "REFUSED: ghcr.io/svin24/melissa:tampered does not carry a valid signature from Melissa's key" "$out"
+has "pull: ...shows podman's reason" "cryptographic signature verification failed" "$out"
+rm "$v/.config/containers/registries.d/melissa.yaml"
+eq "pull: without the registries.d entry: refused (fails closed)" no "$(yes_no vp ghcr.io/svin24/melissa:edge "$v")"
+trust_files "$v"
+out=$(vp ghcr.io/svin24/melissa:beta "$v" 2>&1)
+eq "pull: no beta release: refused" 1 "$?"
+has "pull: ...says there are no releases on the beta channel yet" "there are no releases on the beta channel yet" "$out"
+has "pull: ...points to edge" "Use the edge channel" "$out"
+has "pull: no stable release either" "there are no releases on the stable channel yet" "$(vp ghcr.io/svin24/melissa:stable "$v" 2>&1)"
+out=$(FAKE_NET_ERROR=yes; export FAKE_NET_ERROR; vp ghcr.io/svin24/melissa:edge "$v" 2>&1)
+has "pull: a network error after the check is a download error" "could not download ghcr.io/svin24/melissa:edge" "$out"
+eq "pull: ...not a refused signature" no "$(yes_no grep -q REFUSED <<EOF
+$out
 EOF
-: > "$FAKE_LOG"
-eq "ref: beta is the newest beta tag" v26.12.0-beta.10 "$(CHANNEL=beta FAKE_FEED=$t/feed; export FAKE_FEED; unset MELISSA_REF; pick_ref)"
-eq "ref: beta asks GitHub's tags feed" "--proto =https --tlsv1.2 -fsS https://github.com/svin24/melissa/tags.atom" "$(cat "$FAKE_LOG")"
-printf '<feed><entry><title>v26.12.0</title><link href="https://github.com/svin24/melissa/releases/tag/v26.12.0"/></entry></feed>\n' > "$t/feed0"
-out=$(CHANNEL=beta FAKE_FEED=$t/feed0; export FAKE_FEED; unset MELISSA_REF; pick_ref 2>&1)
-has "ref: no beta yet: says so" "there is no beta release yet" "$out"
-has "ref: no beta yet: points to edge" "use the edge channel" "$out"
-eq "ref: no feed: refused" no "$(CHANNEL=beta; unset FAKE_FEED MELISSA_REF; pick_ref >/dev/null 2>&1 && echo yes || echo no)"
-eq "ref: stable never takes a beta" no \
-    "$(CHANNEL=stable FAKE_LOCATION=https://github.com/svin24/melissa/releases/tag/v26.12.0-beta.1; export FAKE_LOCATION; unset MELISSA_REF; pick_ref >/dev/null 2>&1 && echo yes || echo no)"
-: > "$FAKE_LOG"
-eq "ref: stable is the latest release" v1.2.3 \
-    "$(CHANNEL=stable FAKE_LOCATION=https://github.com/svin24/melissa/releases/tag/v1.2.3; export FAKE_LOCATION; unset MELISSA_REF; pick_ref)"
-eq "ref: stable asks GitHub's releases/latest" "--proto =https --tlsv1.2 -fsS -I https://github.com/svin24/melissa/releases/latest" "$(cat "$FAKE_LOG")"
-out=$(CHANNEL=stable FAKE_LOCATION=https://github.com/svin24/melissa/releases; export FAKE_LOCATION; unset MELISSA_REF; pick_ref 2>&1)
-has "ref: no release yet: says so" "there is no stable release yet" "$out"
-has "ref: no release yet: points to edge" "use the edge channel" "$out"
-eq "ref: no redirect at all: refused" no "$(CHANNEL=stable; unset FAKE_LOCATION MELISSA_REF; pick_ref >/dev/null 2>&1 && echo yes || echo no)"
-eq "ref: a tag that isn't v*: refused" no \
-    "$(CHANNEL=stable FAKE_LOCATION=https://github.com/svin24/melissa/releases/tag/nightly; export FAKE_LOCATION; unset MELISSA_REF; pick_ref >/dev/null 2>&1 && echo yes || echo no)"
+)"
+has "pull: another missing tag" "ghcr.io/svin24/melissa:26.13.0 is not in the registry" "$(vp ghcr.io/svin24/melissa:26.13.0 "$v" 2>&1)"
+rm -f "$FAKE_LOCAL"/*
 
-# --- download and run (a fake source tarball whose install.sh reports what it got) -----------
-src=$t/src/melissa-master
-mkdir -p "$src/packaging/container" "$src/crates"
-cat > "$src/packaging/container/install.sh" <<'EOF'
-#!/bin/bash
-echo "args=$*"
-echo "env=CHANNEL:${CHANNEL:-} UI_PORT:${UI_PORT:-} BIND:${BIND:-} VERIFY:${VERIFY:-}"
-echo "here=$(cd "$(dirname "$0")" && pwd)"
-if read -r line; then echo "stdin=$line"; else echo "stdin=empty"; fi
-exit "${FAKE_INSTALL_STATUS:-0}"
-EOF
-echo "not needed" > "$src/crates/big"
-tar -czf "$t/melissa.tar.gz" -C "$t/src" melissa-master
-export FAKE_TARBALL="$t/melissa.tar.gz"
+# --- the install files from the image ----------------------------------------------------------
+mkdir -p "$t/x1"
+(set -e; extract "$edge_id" "$t/x1")
+eq "extract: install.sh from the image" yes "$(yes_no grep -q "ran install.sh of $edge_id" "$t/x1/install/install.sh")"
+mkdir -p "$t/x2"
+out=$( (set -e; extract 4444444444444444444444444444444444444444444444444444444444444444 "$t/x2") 2>&1)
+eq "extract: an image without install files: refused" 1 "$?"
+has "extract: ...says so" "the image has no install files in /usr/share/melissa/install" "$out"
 
+# --- main ------------------------------------------------------------------------------------
+# In a subshell (it exits); TMPDIR shows that the temporary directory goes away.
+run_main() { (set -e; TMPDIR=$t/tmp; main "$@") 2>&1; }
 : > "$FAKE_LOG"
-dir=$(fetch master "$t/tmp")
-eq "fetch: packaging/container extracted" "$t/tmp/melissa-master/packaging/container" "$dir"
-eq "fetch: nothing else extracted" no "$([ -e "$t/tmp/melissa-master/crates" ] && echo yes || echo no)"
-eq "fetch: the codeload URL" "--proto =https --tlsv1.2 -fsS -L -o $t/tmp/melissa.tar.gz https://codeload.github.com/svin24/melissa/tar.gz/master" "$(cat "$FAKE_LOG")"
-rm -rf "$t/tmp"/*
-has "fetch: a failed download says so" "download of https://codeload.github.com/svin24/melissa/tar.gz/master failed" \
-    "$(unset FAKE_TARBALL; fetch master "$t/tmp" 2>&1)"
-echo "not a tarball" > "$t/junk"
-eq "fetch: not a tarball: refused" no "$(FAKE_TARBALL=$t/junk; fetch master "$t/tmp" >/dev/null 2>&1 && echo yes || echo no)"
-rm -rf "${t:?}/tmp"/*
-
-# main in a subshell (it exits); TMPDIR shows that the temporary directory goes away.
-run_main() { (TMPDIR=$t/tmp; main "$@") 2>&1; }
-out=$(echo "from stdin" | CHANNEL=edge UI_PORT=8090 BIND=127.0.0.1 run_main --preflight)
-status=$?
-eq "main: install.sh's status" 0 "$status"
-has "main: prints what it does first" "melissa-get: Melissa container install: check this host" "$out"
-has "main: names the uninstall" "/usr/local/libexec/melissa/uninstall.sh" "$out"
+out=$(echo "from stdin" | CHANNEL=edge UI_PORT=8090 run_main --preflight)
+eq "main: install.sh's status" 0 "$?"
+has "main: says what it does first" "melissa-get: Melissa container install: check this host, pull Melissa's signed image" "$out"
+has "main: names the uninstall" "$LIBEXEC/uninstall.sh" "$out"
+has "main: signature ok" "signature ok: image 111111111111" "$out"
+has "main: runs the verified image's install.sh" "ran install.sh of $edge_id" "$out"
 has "main: --preflight passed on" "args=--preflight" "$out"
-has "main: settings passed on" "env=CHANNEL:edge UI_PORT:8090 BIND:127.0.0.1 VERIFY:" "$out"
-has "main: runs the extracted install.sh" "here=$t/tmp/melissa-get." "$out"
+has "main: settings passed on" "env=CHANNEL:edge IMAGE: UI_PORT:8090 VERIFY:" "$out"
+has "main: from the temporary directory" "here=$t/tmp/melissa-get." "$out"
 has "main: install.sh gets no stdin" "stdin=empty" "$out"
 eq "main: temporary directory removed" "" "$(ls -A "$t/tmp")"
+eq "main: the container it copied from is removed" yes "$(yes_no grep -qx "rm -f ctr-$edge_id" "$FAKE_LOG")"
 out=$(FAKE_INSTALL_STATUS=3 run_main)
 eq "main: install.sh fails: same status" 3 "$?"
 has "main: no argument: none passed" "args=
 " "$out"
 eq "main: temporary directory removed after a failure" "" "$(ls -A "$t/tmp")"
+out=$(IMAGE=ghcr.io/svin24/melissa:26.12.0 VERIFY=no run_main)
+has "main: IMAGE: that image's install.sh" "ran install.sh of 2222222222222222222222222222222222222222222222222222222222222222" "$out"
+has "main: VERIFY=no: get.sh checks anyway" "get.sh checks the signature anyway" "$out"
 
+# A signature mismatch: nothing from the image is opened or run.
 : > "$FAKE_LOG"
-out=$(FAKE_UID=1000; export FAKE_UID; run_main)
-eq "main: not root: exit 1" 1 "$?"
-has "main: not root: summary first" "melissa-get: Melissa container install" "$out"
-has "main: not root: refused" "melissa-get: FAIL: run as root" "$out"
-eq "main: not root: nothing downloaded" "" "$(cat "$FAKE_LOG")"
+out=$(IMAGE=ghcr.io/svin24/melissa:tampered run_main)
+eq "main: wrong signature: exit 1" 1 "$?"
+has "main: wrong signature: REFUSED" "REFUSED: ghcr.io/svin24/melissa:tampered does not carry a valid signature" "$out"
+eq "main: wrong signature: no install.sh ran" no "$(yes_no grep -q 'ran install.sh' <<EOF
+$out
+EOF
+)"
+eq "main: wrong signature: the image was never opened" no "$(yes_no grep -qE '^(create|cp) ' "$FAKE_LOG")"
+eq "main: wrong signature: temporary directory removed" "" "$(ls -A "$t/tmp")"
+
+# A channel without releases.
 : > "$FAKE_LOG"
-out=$(CHANNEL=stable; unset FAKE_LOCATION; run_main)
+out=$(CHANNEL=stable run_main)
 eq "main: no stable release: exit 1" 1 "$?"
-eq "main: no stable release: nothing downloaded" "" "$(grep codeload "$FAKE_LOG")"
+has "main: no stable release: says so" "there are no releases on the stable channel yet" "$out"
+eq "main: no stable release: nothing opened" no "$(yes_no grep -qE '^(create|cp) ' "$FAKE_LOG")"
 
+out=$(FAKE_UID=1000; export FAKE_UID; : > "$FAKE_LOG"; run_main)
+eq "main: not root: exit 1" 1 "$?"
+has "main: not root: refused" "melissa-get: FAIL: run as root" "$out"
+eq "main: not root: nothing pulled" "" "$(grep '^pull' "$FAKE_LOG")"
+
+# --- reinstall and upgrade -----------------------------------------------------------------------
+# The host runs edge image 0000... (recorded in install.env); the registry's edge is newer (1111...).
+cur=0000000000000000000000000000000000000000000000000000000000000000
+cat > "$LIBEXEC/melissa-host-update" <<EOF
+#!/bin/sh
+echo "helper \$* (edge names \$(cat "$FAKE_LOCAL/edge"))"
+[ "\${FAKE_APPLY_RC:-0}" = 0 ] || exit "\$FAKE_APPLY_RC"
+echo "$edge_id" > "$FAKE_LOCAL/edge"
+EOF
+chmod +x "$LIBEXEC/melissa-host-update"
+echo 'IMAGE=ghcr.io/svin24/melissa:edge' > "$STATE/install.env"
+echo "$cur" > "$FAKE_LOCAL/edge"
+out=$(FAKE_ACTIVE=yes run_main)
+eq "upgrade: ok" 0 "$?"
+has "upgrade: the helper switches first, from the running image" "helper apply (edge names $cur)" "$out"
+has "upgrade: then the new image's install.sh, on the new image" "tag edge names: $edge_id" "$out"
+has "upgrade: install.sh keeps the recorded image (no IMAGE given)" "env=CHANNEL: IMAGE: " "$out"
+echo "$cur" > "$FAKE_LOCAL/edge"
+out=$(FAKE_ACTIVE=yes FAKE_APPLY_RC=1 run_main)
+eq "upgrade fails: exit 1" 1 "$?"
+has "upgrade fails: says so" "the update did not go through" "$out"
+eq "upgrade fails: no reinstall" no "$(yes_no grep -q 'ran install.sh' <<EOF
+$out
+EOF
+)"
+eq "upgrade fails: the name stays on the running image" "$cur" "$(cat "$FAKE_LOCAL/edge")"
+echo "$cur" > "$FAKE_LOCAL/edge"
+out=$(FAKE_ACTIVE=yes run_main --preflight)
+has "upgrade, --preflight: no switch" "a newer image is downloaded" "$out"
+eq "upgrade, --preflight: the helper is not run" no "$(yes_no grep -q 'helper apply' <<EOF
+$out
+EOF
+)"
+eq "upgrade, --preflight: the name stays on the running image" "$cur" "$(cat "$FAKE_LOCAL/edge")"
+out=$(FAKE_ACTIVE=no run_main)
+has "upgrade, Melissa stopped: install.sh starts the new image" "tag edge names: $edge_id" "$out"
+eq "upgrade, Melissa stopped: no helper" no "$(yes_no grep -q 'helper apply' <<EOF
+$out
+EOF
+)"
+out=$(FAKE_ACTIVE=yes run_main)
+eq "reinstall, already current: no helper" no "$(yes_no grep -q 'helper apply' <<EOF
+$out
+EOF
+)"
+has "reinstall, already current: install.sh runs" "ran install.sh of $edge_id" "$out"
+rm -f "$STATE/install.env"
+
+# --- arguments -------------------------------------------------------------------------------
 out=$(run_main --purge)
 eq "main: unknown argument: exit 2" 2 "$?"
 has "main: unknown argument: usage" "usage: get.sh [--preflight]" "$out"

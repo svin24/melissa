@@ -2305,3 +2305,14 @@ everywhere modern hardware is"); nothing else. Why: "modern Linux devices with m
   denylist, so state added later starts fresh until someone decides it is safe. Alternatives: a denylist (the
   previous fix: sign-ins and providers only), refuse unencrypted whole restores (loses the chats and files).
   Supersedes the "leaves out `auth/` and `providers.toml`" part of the entry above. PLAN question 113 (e).
+- **2026-11-28 — get.sh installs from the signed image, not from a source tarball (MVP "Install without
+  cloning").** The one-liner stays `curl -fsSL https://raw.githubusercontent.com/svin24/melissa/master/get.sh
+  | sudo sh`. get.sh pins Melissa's cosign public key, pulls the channel's image with a temporary podman
+  policy that accepts only that key, copies install.sh and its files out of the verified image
+  (`/usr/share/melissa/install`) and runs them. Why: the old get.sh ran an unsigned source tarball as root;
+  now only get.sh itself is unsigned, and it is short enough to read. Raw GitHub at master rather than a
+  release asset: it works before the first release, needs no release workflow, and a fix reaches new installs
+  at once; the trust is the same (GitHub over HTTPS). Alternatives: cosign on the host (not installed on most
+  hosts), writing the policy to `/etc` before the pull (changes the host before anything is verified), a
+  release asset (later, PLAN question 118 (a)). Upgrades through get.sh switch images with the host helper
+  (snapshot, rollback) before install.sh runs.

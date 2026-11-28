@@ -19,10 +19,11 @@ spend your subscription.
 
 ## 1. Container (rootful podman)
 
-Needs Linux with systemd, cgroup v2, podman 5+, root, `curl` (or `git`), and free ports 7380-7383 and
+Needs Linux with systemd, cgroup v2, podman 5+, root, `curl`, and free ports 7380-7383 and
 30000-30079 (installs from before 2026-11-28 keep the UI on 8080). Full guide, settings and what it changes on the host:
 [packaging/container/README.md](../packaging/container/README.md).
 
+Install, upgrade or reinstall, without a git checkout:
 ```
 curl -fsSL https://raw.githubusercontent.com/svin24/melissa/master/get.sh | sudo sh
 ```
@@ -34,11 +35,31 @@ less get.sh
 sudo sh get.sh
 ```
 
-[get.sh](../get.sh) checks the host (root, Linux, systemd, podman 5+, curl, tar), downloads Melissa's source
-from GitHub (master; with `CHANNEL=stable` the latest release tag) into a temporary directory, runs
-`packaging/container/install.sh` from it and deletes the directory. Settings go between `sudo` and `sh`:
-`curl -fsSL https://raw.githubusercontent.com/svin24/melissa/master/get.sh | sudo CHANNEL=stable UI_PORT=8090 sh`. (`CHANNEL=stable curl ... | sudo sh` does not
-work: sudo drops that environment.) Only check the host: `... | sudo sh -s -- --preflight`.
+What [get.sh](../get.sh) does, step by step:
+
+1. Checks the host: root, Linux, systemd, podman 5 or newer, `curl`, `bash`.
+2. Pulls the image `ghcr.io/svin24/melissa:edge` with a temporary podman signature policy. The policy
+   accepts only that repository, and only with a signature made by Melissa's key. The public key is
+   written into get.sh itself (the same key as
+   [melissa-signing.pub](../packaging/container/melissa-signing.pub)). A missing or wrong signature
+   stops here, and nothing is installed. Nothing on the host changes in this step.
+3. Copies the install files (`install.sh`, `uninstall.sh`, the Quadlet template, the update helper and
+   its units) out of that verified image, from `/usr/share/melissa/install`, into a temporary directory.
+4. On an upgrade of a running install, switches to the new image first with the installed update
+   helper, the same way Settings → Updates does: it takes a snapshot of k3s's data, and goes back to
+   the old image if the new one does not start.
+5. Runs that `install.sh` (its own host checks first). A reinstall keeps the choices of the earlier
+   install (`/var/lib/melissa-container/install.env`). install.sh keeps a copy of the install files in
+   `/usr/local/libexec/melissa/install/`, and each update replaces it with the files of the new image.
+6. Deletes the temporary directory.
+
+Settings go between `sudo` and `sh`:
+`curl -fsSL https://raw.githubusercontent.com/svin24/melissa/master/get.sh | sudo UI_PORT=8090 sh`.
+`CHANNEL=stable curl ... | sudo sh` does not work, because sudo drops that environment.
+`CHANNEL=beta` and `CHANNEL=stable` follow tagged releases. There are none yet, so get.sh says
+"there are no releases on the ... channel yet" and stops. To only check the host:
+`... | sudo sh -s -- --preflight`. This still pulls the image, because the checks come from it. Later
+reinstalls also work offline from the copy: `sudo /usr/local/libexec/melissa/install/install.sh`.
 
 Or from a git clone:
 ```
@@ -173,7 +194,8 @@ sudo /usr/local/libexec/melissa/uninstall.sh --purge
 sudo packaging/container/uninstall.sh [--purge]         # from a git clone; or: just container-uninstall
 ```
 install.sh puts a copy of uninstall.sh (with `trust.sh` and `apparmor.sh`, which it uses) in
-`/usr/local/libexec/melissa/`, and uninstall removes that copy too.
+`/usr/local/libexec/melissa/`, and the install files in `/usr/local/libexec/melissa/install/`.
+Uninstall removes both.
 
 Both stop Melissa and remove the Quadlet, the update helper and its units, `/etc/modules-load.d/melissa.conf`
 and the sysctl file (restoring the old values), remove the signature check for Melissa's image from
