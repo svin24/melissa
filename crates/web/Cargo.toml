@@ -10,7 +10,10 @@ description = "Melissa web UI: axum + maud, fixed component library, embedded ht
 melissa-agent = { workspace = true }
 melissa-appspec = { workspace = true }
 melissa-auth = { workspace = true }
+# Web Push for alerts (Settings → Account, Notifications on this device).
+melissa-push = { workspace = true }
 melissa-settings = { workspace = true }
+melissa-statefile = { workspace = true }
 melissa-voice = { workspace = true }
 axum = { workspace = true, features = ["multipart"] }
 maud = { workspace = true }
@@ -32,6 +35,8 @@ fake-apps = []
 fake-usage = []
 
 [dev-dependencies]
+base64 = { workspace = true }
+ring = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }

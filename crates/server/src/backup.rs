@@ -30,6 +30,48 @@ use melissa_backup::{
 const USAGE: &str = "usage: melissa-server backup unit | status | now | setup <dir> \
                      [--no-encryption] | adopt <dir> | snapshots | restore-app <app> [<time>]";
 
+/// What Needs attention needs from the backups' status (the server reads it; root writes
+/// it). None where backups aren't on this install or the status can't be read.
+pub fn attention_facts() -> Option<melissa_web::BackupFacts> {
+    let dir = Path::new(melissa_backup::STATUS_DIR);
+    if !dir.is_dir() {
+        return None;
+    }
+    match Status::load(dir) {
+        Ok(s) => Some(facts_of(&s)),
+        Err(e) => {
+            tracing::warn!("backup status for Needs attention: {e}");
+            None
+        }
+    }
+}
+
+fn facts_of(s: &Status) -> melissa_web::BackupFacts {
+    let secs = |t: i64| u64::try_from(t).unwrap_or(0);
+    let apps = |r: &melissa_backup::status::Report, ok: bool| {
+        r.items
+            .iter()
+            .filter(|i| i.ok == ok)
+            .filter_map(|i| i.item.strip_prefix("app:").map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+    melissa_web::BackupFacts {
+        configured: s.ready,
+        running: s.running.is_some(),
+        last_run: s.last_backup.as_ref().map(|r| melissa_web::BackupRun {
+            started: secs(r.started),
+            finished: secs(r.finished),
+            ok: r.ok,
+            whole: r.error.is_some(),
+            failed_apps: apps(r, false),
+            ok_apps: apps(r, true).len(),
+        }),
+        last_ok: s.last_ok.map(secs),
+        waiting_for_drive: s.waiting_for_drive.is_some(),
+        key_pending: s.recovery_key_pending,
+    }
+}
+
 fn is_root() -> bool {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
@@ -167,4 +209,43 @@ fn target(dir: &str) -> anyhow::Result<PathBuf> {
         bail!("{dir}: an absolute path without `..`");
     }
     Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use melissa_backup::status::{ItemResult, Report};
+
+    use super::*;
+
+    #[test]
+    fn needs_attention_gets_the_failed_apps_and_the_drive() {
+        let s = Status {
+            ready: true,
+            last_ok: Some(100),
+            waiting_for_drive: Some(200),
+            recovery_key_pending: true,
+            last_backup: Some(Report {
+                started: 300,
+                finished: 400,
+                ok: false,
+                items: vec![
+                    ItemResult::ok("state"),
+                    ItemResult::ok("app:notes"),
+                    ItemResult::failed("app:photos", "dump failed"),
+                ],
+                ..Report::default()
+            }),
+            ..Status::default()
+        };
+        let f = facts_of(&s);
+        assert!(f.configured && f.waiting_for_drive && f.key_pending && !f.running);
+        let run = f.last_run.unwrap();
+        assert_eq!(run.failed_apps, ["photos"]);
+        assert_eq!(run.ok_apps, 1);
+        assert!(!run.whole && !run.ok);
+        assert_eq!(
+            (run.started, run.finished, f.last_ok),
+            (300, 400, Some(100))
+        );
+    }
 }

@@ -13,6 +13,7 @@
 //!   `enable_tailscale` tools.
 //! - [`factory_reset`]: erase Melissa's data and start her again unclaimed (the marker the
 //!   server writes, the fixed list of what goes, the root unit's sequence).
+//! - [`disk`]: free space on the system disk and the drives the host reports (`drives.json`).
 //! - [`prefs`]: the owner's display preferences for the web UI (`ui.toml`), applied at once.
 //! - [`registry`]: the public ACP agent registry (parse, search, cache, install a release).
 //! - [`version`]: the installed CLIs' `--version`, cached and timed out.
@@ -21,6 +22,7 @@
 
 pub mod app_access;
 pub mod cluster;
+pub mod disk;
 pub mod factory_reset;
 pub mod formats;
 pub mod install;

@@ -19,6 +19,7 @@ mod health;
 mod reach;
 mod redact;
 pub mod render;
+pub mod space;
 
 pub use app_tools::{
     app_tools, generate_secret, network_tools, AppSettings, ForceTiming, Workspaces,
@@ -35,3 +36,4 @@ pub use credentials::{
 pub use health::ClusterHealth;
 pub use reach::{parse_publish_bind, PortProbe, Probe, ReachCheck, TcpProbe};
 pub use redact::{SecretPrints, SECRET_USE_NOTE};
+pub use space::{DiskCheck, SpaceRefusal, SpaceRefusedFn};

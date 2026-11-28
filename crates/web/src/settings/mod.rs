@@ -206,6 +206,11 @@ pub struct SettingsParts {
     /// First-run setup sends the owner through its steps (`setup.rs`); off in routers built
     /// for tests, which open the chat directly.
     pub onboarding: bool,
+    /// Needs attention: its store and where it looks (`crate::attention`).
+    pub attention: crate::attention::Attention,
+    /// Web Push (Settings → Account, Notifications on this device); `None`: not available
+    /// (the page says so).
+    pub push: Option<melissa_push::PushService>,
 }
 
 /// The Settings context. Cheap to clone.
@@ -267,7 +272,39 @@ impl Settings {
             tailscale: None,
             factory_reset: None,
             onboarding: false,
+            attention: crate::attention::Attention::in_memory(crate::attention::Sources::none()),
+            push: None,
         })
+    }
+
+    /// [`Settings::detached`] with Web Push (tests).
+    #[cfg(test)]
+    pub(crate) fn detached_with_push(push: melissa_push::PushService) -> Self {
+        let mut parts = Arc::into_inner(Self::detached().inner)
+            .map(|i| i.parts)
+            .unwrap_or_else(|| unreachable!("a new Settings has one owner"));
+        parts.push = Some(push);
+        Self::new(parts)
+    }
+
+    /// Needs attention's store.
+    pub(crate) fn attention(&self) -> &crate::attention::Attention {
+        &self.inner.parts.attention
+    }
+
+    /// What the host's update helper reports now.
+    pub(crate) fn update_state(&self) -> melissa_settings::updates::UpdateState {
+        self.inner.parts.updates.state()
+    }
+
+    /// The provider (Settings → Providers' id) of a backend.
+    pub(crate) fn provider_of(&self, backend: &str) -> Option<String> {
+        self.inner
+            .parts
+            .backends
+            .iter()
+            .find(|b| b.name == backend)
+            .map(|b| b.provider.clone())
     }
 
     /// The setup password card's server side, if this device has a cluster.
@@ -299,6 +336,11 @@ impl Settings {
     /// Tell live pages that something in Settings may have changed.
     pub(crate) fn touch(&self) {
         self.inner.changes.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Web Push, where this Melissa has it.
+    pub(crate) fn push(&self) -> Option<&melissa_push::PushService> {
+        self.inner.parts.push.as_ref()
     }
 
     /// First-run setup is on (see `setup.rs`).

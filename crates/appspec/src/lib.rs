@@ -20,7 +20,7 @@ pub mod backup;
 mod validate;
 
 pub use backup::{Backup, BackupMode, DumpHook, RestoreHook};
-pub use validate::{normalize_image, ImageRef};
+pub use validate::{binary_quantity, normalize_image, ImageRef};
 
 /// Default domain for app ingress hosts (`<app>.<domain>`); `home.arpa` is reserved for home
 /// networks (RFC 8375).

@@ -277,6 +277,8 @@ pub struct Sidebar<'a> {
     pub groups: &'a [SideGroup<'a>],
     pub current: Nav,
     pub update: &'a UpdateHint,
+    /// The section bar's status item (Needs attention).
+    pub status: &'a super::StatusHint,
     /// Where "+" goes: the new-helper form.
     pub new_agent: &'a str,
     /// Pending approvals in all (a link to the list of them, when any).
@@ -350,7 +352,7 @@ pub fn sidebar(s: &Sidebar<'_>) -> Markup {
                 (agent_groups(s.groups, s.waiting, false))
                 p.side-none.quiet role="status" data-search-empty hidden { "No agents match." }
             }
-            (section_bar(s.current, s.update))
+            (section_bar(s.current, s.update, s.status))
         }
     }
 }
@@ -375,7 +377,7 @@ pub fn agent_groups(groups: &[SideGroup<'_>], waiting: usize, oob: bool) -> Mark
                         section class={ "agent-group group-" (g.kind.key()) } aria-labelledby=(head_id) {
                             h2.group-head id=(head_id) {
                                 @if g.kind == GroupKind::Attention && waiting > 0 {
-                                    a href="/approvals" title="Everything waiting for you" { (g.kind.label()) }
+                                    a href=(super::ATTENTION_URL) title="Everything that needs you" { (g.kind.label()) }
                                 } @else {
                                     span { (g.kind.label()) }
                                 }

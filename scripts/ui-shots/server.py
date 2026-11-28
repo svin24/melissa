@@ -208,6 +208,36 @@ def seed_state(state: Path):
     path = agents / "registry.json"
     path.write_text(json.dumps(registry, indent=2))
     path.chmod(0o600)
+    seed_attention(state)
+
+
+def seed_attention(state: Path):
+    """Needs attention's past events and history (crates/web/src/attention.rs): a failed
+    backup and an install refused for space; the failing app comes from FAKE_APPS."""
+    now = int(time.mktime(time.strptime(FAKE_START, "%Y-%m-%d %H:%M:%S"))) - time.timezone
+    events = [
+        {"key": f"backup:failed:{now - 25200}", "severity": "broken",
+         "title": "Backup failed for Photos",
+         "body": "The other 4 apps are backed up.",
+         "when": "at", "at": now - 25200,
+         "action": ["Open Backups", "/settings/backups"], "dismissable": True},
+        {"key": f"install:nextcloud:{now - 3600}", "severity": "warn",
+         "title": "Nextcloud didn't install",
+         "body": "Not enough space on the system disk (12 GiB free, needs about 20 GiB). "
+                 "Backup drive has 1.2 TiB free.",
+         "when": "at", "at": now - 3600,
+         "action": ["Free space", "/usage"], "dismissable": True},
+    ]
+    resolved = [
+        {"key": "update:failed:1", "title": "Update didn't start", "at": now - 2 * 86400,
+         "dismissed": True},
+        {"key": "disk:low", "title": "System disk almost full", "at": now - 4 * 86400,
+         "dismissed": False},
+    ]
+    doc = {"format": 1, "events": events, "resolved": resolved, "checked": now}
+    path = state / "attention.json"
+    path.write_text(json.dumps(doc, indent=2))
+    path.chmod(0o600)
 
 
 def helper_id(name: str) -> str:

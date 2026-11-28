@@ -75,6 +75,7 @@ use crate::{
         ORIGIN_SPEC, PORTS_ANNOTATION, PORT_ANNOTATION, REPLICAS_BEFORE_STOP_ANNOTATION,
         SPEC_ANNOTATION,
     },
+    space::DiskCheck,
     ClusterError,
 };
 
@@ -120,6 +121,8 @@ pub struct AppSettings {
     /// Fingerprints of the secrets generated for each app, so `app_exec` and `app_logs` can
     /// hide copies the app prints (`crate::redact`). `None`: nothing is recorded or hidden.
     pub secret_prints: Option<SecretPrints>,
+    /// The space check before `deploy_app` asks the owner (`crate::space`). `None`: no check.
+    pub disk: Option<DiskCheck>,
 }
 
 impl AppSettings {
@@ -1445,7 +1448,18 @@ impl Tool for DeployApp {
     }
 
     fn check_args(&self, args: &Value) -> Result<(), ToolError> {
-        check_deploy_args(args, Mode::New)
+        check_deploy_args(args, Mode::New)?;
+        // Before anyone is asked: an install that would fill the system disk is refused.
+        // Without a spec (an uninstalled app brought back) its volumes are already there; its
+        // images may not be.
+        if let Some(disk) = &self.0.settings.disk {
+            let args = arg_object(args)?;
+            match spec_arg(args)? {
+                Some(spec) => disk.check(&app_arg(args)?, &spec)?,
+                None => disk.check_existing(&app_arg(args)?)?,
+            }
+        }
+        Ok(())
     }
 
     fn describe_call(&self, args: &Value) -> Option<String> {
@@ -1521,7 +1535,15 @@ impl Tool for UpdateApp {
     }
 
     fn check_args(&self, args: &Value) -> Result<(), ToolError> {
-        check_deploy_args(args, Mode::Update)
+        check_deploy_args(args, Mode::Update)?;
+        // Before anyone is asked: new volumes that would fill the system disk are refused.
+        if let Some(disk) = &self.0.settings.disk {
+            let args = arg_object(args)?;
+            if let Some(spec) = spec_arg(args)? {
+                disk.check_update(&app_arg(args)?, &spec)?;
+            }
+        }
+        Ok(())
     }
 
     fn describe_call(&self, args: &Value) -> Option<String> {

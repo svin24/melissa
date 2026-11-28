@@ -201,6 +201,7 @@ MEMBER_SCREENS = [
     ("ben", "app-details-member", "/cluster/apps/minecraft", None),
     ("cy", "apps-empty", "/cluster", None),
     ("ben", "usage-member", "/usage", None),
+    ("cy", "attention-member", "/attention", None),
     ("ben", "settings-about-member", "/settings/about", None),
 ]
 
@@ -271,6 +272,8 @@ def screens(helper, quiet):
         ("menu-device", "/", click("button[popovertarget=device-menu]")),
         ("model-picker", f"/agents/{helper}", click("button.model-chip")),
         ("approvals", "/approvals", None),
+        ("attention", "/attention", None),
+        ("attention-history", "/attention", click(".attention-page summary")),
         ("apps", "/cluster", None),
         ("apps-by-person", "/cluster", show_person("ben")),
         ("app-details", "/cluster/apps/minecraft", None),

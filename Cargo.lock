@@ -1369,6 +1369,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "melissa-push"
+version = "0.0.2"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "melissa-statefile",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "melissa-server"
 version = "0.0.2"
 dependencies = [
@@ -1384,6 +1403,7 @@ dependencies = [
  "melissa-auth",
  "melissa-backup",
  "melissa-cluster",
+ "melissa-push",
  "melissa-settings",
  "melissa-voice",
  "melissa-web",
@@ -1444,6 +1464,7 @@ name = "melissa-web"
 version = "0.0.2"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "futures",
  "http-body-util",
  "hyper",
@@ -1453,9 +1474,12 @@ dependencies = [
  "melissa-agent",
  "melissa-appspec",
  "melissa-auth",
+ "melissa-push",
  "melissa-settings",
+ "melissa-statefile",
  "melissa-voice",
  "pulldown-cmark",
+ "ring",
  "rust-embed",
  "serde",
  "serde_json",

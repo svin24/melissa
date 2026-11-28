@@ -182,6 +182,8 @@ pub struct AccountView<'a> {
     pub flash: Option<(&'a str, Tone)>,
     /// The Change password form shows (its button, or a change that was refused).
     pub password_open: bool,
+    /// The "This device" card's Notifications row, as the server sees it.
+    pub notifications: PushStart,
 }
 
 /// Where Account's Change password button leads: the page with the form open.
@@ -233,8 +235,115 @@ pub fn account_region(v: &AccountView<'_>) -> Markup {
                     None,
                 ))
             }))
+            (setting_card(Some("This device"), push_rows(v.notifications)))
         },
     )
+}
+
+// --- Notifications on this device (Penpot "Draft — Needs attention & alerts", board D) ----
+
+/// How the Notifications row starts before the browser is asked (the server can't see the
+/// browser's permission or subscription).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushStart {
+    /// Ready: melissa.js shows the browser's real state (off, on, blocked, needs HTTPS, ...).
+    /// `owner`: the viewer may open Settings → Tailscale.
+    Ready { owner: bool },
+    /// This Melissa has no Web Push (its keys couldn't be set up).
+    Unavailable,
+}
+
+/// DOM id of the Notifications row's group (melissa.js finds the states inside it).
+pub const PUSH_ID: &str = "push-device";
+const PUSH_TITLE: &str = "Notifications on this device";
+
+/// The row's states, all rendered here; melissa.js shows the one that is true for this
+/// browser (`data-push-state`) and runs Turn on, Turn off and Send a test. Without script the
+/// first state shows with its button disabled.
+fn push_rows(start: PushStart) -> Markup {
+    let (shown, owner, ready) = match start {
+        PushStart::Ready { owner } => ("off", owner, true),
+        PushStart::Unavailable => ("unavailable", false, false),
+    };
+    let off_button = html! {
+        button.(Btn::secondary().sm()) type="button" disabled data-push-action="on" { "Turn on" }
+    };
+    let disabled = html! {
+        button.(Btn::secondary().sm()) type="button" disabled { "Turn on" }
+    };
+    let state = |name: &str, row: Markup| {
+        html! { div data-push-state=(name) hidden[name != shown] { (row) } }
+    };
+    html! {
+        div #(PUSH_ID) data-push=[ready.then_some("ready")] {
+            (state("off", setting_row_with(
+                html! { (PUSH_TITLE) },
+                Some(html! { "Off. Melissa can tell this browser when something needs you, also when no Melissa tab is open." }),
+                off_button,
+                Some(html! {
+                    div data-push-note="failed" hidden {
+                        (notice("Couldn't turn notifications on. Try again.", Tone::Caution))
+                    }
+                    div data-push-note="other" hidden {
+                        (notice("Notifications on this browser are on for another person on this Melissa. They turn them off in Settings → Account here first.", Tone::Caution))
+                    }
+                }),
+            )))
+            (state("asking", setting_row(
+                PUSH_TITLE,
+                Some("Your browser is asking now. Choose Allow."),
+                super::busy_button(Btn::secondary().sm(), "Turning on…"),
+            )))
+            (state("on", setting_row_with(
+                html! { (PUSH_TITLE) },
+                Some(html! { "On. For a helper that needs you, a stopped app, an expired sign-in, low disk, a failed backup or update." }),
+                html! {
+                    button.(Btn::secondary().sm()) type="button" data-push-action="test" { "Send a test" }
+                    button.(Btn::link()) type="button" data-push-action="off" { "Turn off" }
+                },
+                Some(html! {
+                    div data-push-note="sent" hidden {
+                        (notice("Test sent. If nothing showed up, check the system's Do Not Disturb.", Tone::Ok))
+                    }
+                    div data-push-note="unsent" hidden {
+                        (notice("Couldn't send the test. Try again in a minute.", Tone::Caution))
+                    }
+                }),
+            )))
+            (state("blocked", setting_row_with(
+                html! { (PUSH_TITLE) },
+                Some(html! { "Blocked by this browser." }),
+                disabled.clone(),
+                Some(notice(
+                    "This browser blocks notifications from Melissa. Allow them in the browser's site settings (the icon left of the address), then reload this page.",
+                    Tone::Attention,
+                )),
+            )))
+            (state("https", setting_row_with(
+                html! { (PUSH_TITLE) },
+                Some(html! {
+                    @if owner {
+                        "Needs Melissa opened over HTTPS. Turn it on in "
+                        a href="/settings/tailscale" { "Settings → Tailscale" } "."
+                    } @else {
+                        "Needs Melissa opened over HTTPS. The owner can turn it on in Settings → Tailscale."
+                    }
+                }),
+                disabled.clone(),
+                None,
+            )))
+            (state("unsupported", setting_row(
+                PUSH_TITLE,
+                Some("This browser can't show notifications from Melissa."),
+                disabled.clone(),
+            )))
+            (state("unavailable", setting_row(
+                PUSH_TITLE,
+                Some("Not available on this Melissa right now."),
+                disabled,
+            )))
+        }
+    }
 }
 
 // --- Settings → People (owner) ------------------------------------------------------------
