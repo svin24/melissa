@@ -2352,3 +2352,22 @@ everywhere modern hardware is"); nothing else. Why: "modern Linux devices with m
   hosts), writing the policy to `/etc` before the pull (changes the host before anything is verified), a
   release asset (later, PLAN question 118 (a)). Upgrades through get.sh switch images with the host helper
   (snapshot, rollback) before install.sh runs.
+- **2026-11-28 — Versioned assets and stale tabs: an open page from an older build reloads.** Bug: after an
+  update an open tab kept the old melissa.css/melissa.js (htmx swaps never reload the page), so new markup
+  (Settings → Backups' drive list) rendered unstyled. Now the web crate has a build id (`build.rs`: the
+  first 16 hex digits of SHA-256 over the release version and every embedded asset, so development builds
+  with changed assets differ too). Pages link `/assets/<id>/<path>`, served `immutable` for a year (release builds; debug
+  builds read assets from disk as they are edited, so `no-cache` there); the plain
+  `/assets/<path>` and another build's id still serve the current bytes with `no-cache`. melissa.css loads
+  its fonts by relative URL so they follow the stylesheet's build. Each page carries the id
+  (`<meta name="melissa-build">`); melissa.js sends it as `X-Melissa-Build` on every htmx request; a request
+  with another id, or none (pages from before this), still runs and its answer gets `HX-Refresh: true` plus
+  the server's id. The chat streams send `event: build` first, so a tab that reconnects after an update
+  finds out too. Text not sent yet is never lost: when a field outside the form just sent has typed text
+  (a chat draft, a half-filled setting), melissa.js cancels the reload and the swap and shows the existing
+  notice component ("Melissa was updated. Reload to finish.", rendered hidden in every page) above the
+  composer or the settings group; its link reloads. Why: the id must change whenever the assets do, and a
+  reload is the only way an open page gets new styles. Alternatives: the release version alone as the id
+  (every dev build is `0.0.0-dev`), ETag revalidation only (fixes reloads, not open tabs), refusing
+  requests from old pages (would drop what the person just did), a reload on every stream reconnect
+  (loses scroll and drafts for nothing).

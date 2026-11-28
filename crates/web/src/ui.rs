@@ -755,6 +755,8 @@ struct StreamState {
     cursor: u64,
     view: View,
     reload: bool,
+    /// The build id went out (the stream's first event, see [`crate::build`]).
+    build_sent: bool,
     /// Wakes when the helpers change (see [`AgentRegistry::changes`]).
     ///
     /// [`AgentRegistry::changes`]: melissa_agent::lead::registry::AgentRegistry::changes
@@ -1124,6 +1126,7 @@ fn stream(
         cursor,
         view,
         reload,
+        build_sent: false,
         lead_log,
         lead_cursor,
         head,
@@ -1141,6 +1144,15 @@ fn stream(
 
 /// The stream's next event (None: it ends).
 async fn next_event(mut st: StreamState) -> Option<(Result<Event, Infallible>, StreamState)> {
+    // First the build: a page from another one (an update while it was open, then this
+    // reconnect) reloads (melissa.js; see `crate::build`).
+    if !st.build_sent {
+        st.build_sent = true;
+        let build = Event::default()
+            .event("build")
+            .data(crate::build::ID.as_str());
+        return Some((Ok(build), st));
+    }
     if st.reload {
         if st.cursor == u64::MAX {
             return None;

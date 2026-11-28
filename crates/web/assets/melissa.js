@@ -29,6 +29,90 @@
     if (token) {
       e.detail.headers["X-CSRF-Token"] = token;
     }
+    var build = buildId();
+    if (build) {
+      e.detail.headers["X-Melissa-Build"] = build;
+    }
+  });
+
+  // --- Updates (2026-11-28): the page names its build (<meta name="melissa-build">) and sends
+  // it with every htmx request. After an update the server answers a request from the older
+  // page with `HX-Refresh` (and its own build in `X-Melissa-Build`); the chat's stream names the
+  // build when it connects. Either way the page reloads, so new markup never meets old styles.
+  // Text not sent yet (a chat draft, a form being filled) is never thrown away: the update
+  // notice (server-rendered, hidden) shows next to it instead, and its link reloads.
+  function buildId() {
+    var meta = document.querySelector('meta[name="melissa-build"]');
+    return meta ? meta.getAttribute("content") : "";
+  }
+
+  var TYPED =
+    'textarea, input:not([type]), input[type="text"], input[type="search"], input[type="email"], ' +
+    'input[type="url"], input[type="password"], input[type="number"], input[type="tel"]';
+
+  // The first field with text typed into it and not sent, outside `except` (what was just sent).
+  function unsentField(except) {
+    var found = null;
+    each(document.querySelectorAll(TYPED), function (f) {
+      if (found || f.disabled || (except && except.contains(f))) {
+        return;
+      }
+      if (f.value !== "" && f.value !== f.defaultValue) {
+        found = f;
+      }
+    });
+    return found;
+  }
+
+  var updateNotice = null;
+
+  // Another build answered and reloading would lose the text in `field`: the notice shows
+  // next to it (moved out of its hidden holder, so it takes the place's notice styles).
+  function showUpdated(field) {
+    if (!updateNotice) {
+      var holder = document.getElementById("update-notice");
+      updateNotice = holder ? holder.querySelector(".notice") : null;
+      var link = updateNotice ? updateNotice.querySelector("a") : null;
+      if (link) {
+        // A plain reload of this address (not in-page navigation, which would ask again).
+        link.addEventListener("click", function (e) {
+          e.preventDefault();
+          e.stopPropagation();
+          window.location.reload();
+        });
+      }
+    }
+    if (!updateNotice) {
+      return;
+    }
+    // Next to the text: above the composer, else above its group of settings (or card), else
+    // before the form being filled.
+    var slot = field.closest("#composer") ? document.getElementById("composer-notice") : null;
+    var place = field.closest(".setting-group, .card") || field.form || field;
+    if (slot) {
+      slot.appendChild(updateNotice);
+    } else if (place.parentNode) {
+      place.parentNode.insertBefore(updateNotice, place);
+    }
+  }
+
+  document.addEventListener("htmx:beforeOnLoad", function (e) {
+    var xhr = e.detail && e.detail.xhr;
+    var theirs = xhr ? xhr.getResponseHeader("X-Melissa-Build") : null;
+    if (!theirs || theirs === buildId() || xhr.getResponseHeader("HX-Refresh") !== "true") {
+      return;
+    }
+    // The form just sent went with the request: its text isn't lost. (Only a form: the
+    // element that asked may be a region holding forms, or the whole body.)
+    var elt = e.detail.elt;
+    var sent = elt && elt.closest ? elt.closest("form") : null;
+    var field = unsentField(sent);
+    if (field) {
+      // Neither htmx's reload nor the answer (new markup, old styles).
+      e.preventDefault();
+      showUpdated(field);
+    }
+    // Otherwise htmx reloads the page (`HX-Refresh`).
   });
 
   document.addEventListener(
@@ -489,6 +573,20 @@
   document.addEventListener("htmx:sseBeforeMessage", function (e) {
     if (e.detail && e.detail.type === "reload") {
       window.location.reload();
+      return;
+    }
+    if (e.detail && e.detail.type === "build") {
+      // Nothing to swap. Another build: an update while the page was open.
+      e.preventDefault();
+      var build = buildId();
+      if (build && e.detail.data && e.detail.data !== build) {
+        var field = unsentField(null);
+        if (field) {
+          showUpdated(field);
+        } else {
+          window.location.reload();
+        }
+      }
       return;
     }
     stickToBottom = nearBottom();

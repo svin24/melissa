@@ -93,7 +93,10 @@ impl Action {
             b = b.header(header::CONTENT_TYPE, ct);
         }
         if self.htmx {
-            b = b.header("hx-request", "true");
+            // Its page asked again for the password, then reloaded: this build's.
+            b = b
+                .header("hx-request", "true")
+                .header(crate::build::HEADER, crate::build::ID.as_str());
         }
         if let Some(u) = self.current_url {
             b = b.header("hx-current-url", u);
