@@ -559,6 +559,7 @@ pub(crate) fn ui_routes() -> Router<Ui> {
         .route("/ui/settings/backups/drive", post(backups::choose_drive))
         .route("/ui/settings/backups/encryption", post(backups::encryption))
         .route("/ui/settings/backups/setup", post(backups::setup))
+        .route(backup_pages::RESTORE_ALL_URL, post(backups::restore_all))
         .route(backup_pages::KEY_URL, post(backups::recovery_key))
         .route(backup_pages::KEY_REVEAL_URL, post(backups::reveal_key))
         .route(backup_pages::WITHDRAW_URL, post(backups::withdraw))

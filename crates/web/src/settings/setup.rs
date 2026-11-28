@@ -34,15 +34,15 @@ use melissa_agent::lead::backends::BackendView;
 use serde::Deserialize;
 
 use super::{
+    backups::first_run,
     device,
     pages::{self, ProvidersView, Step as ProviderStep},
     providers, tailscale, voice,
 };
 use crate::{
     components::{
-        busy_button, disabled_fieldset, link_button, live_region, notice, notice_link,
-        provider_tiles, radio_list, select_field_at, setup_actions, setup_actions_with, setup_page,
-        setup_submit, text_field, Btn, Choice, PostAction, ProviderTile, RadioRow, SetupActions,
+        link_button, live_region, notice, notice_link, provider_tiles, radio_list, select_field_at,
+        setup_actions, setup_page, setup_submit, text_field, Btn, Choice, ProviderTile, RadioRow,
         TileLink, Tone,
     },
     feed::backend_label,
@@ -386,81 +386,6 @@ fn start_form() -> Markup {
     }
 }
 
-/// "Restore from a backup" (board 9b): the drive, the backup and the recovery key. Root has no
-/// request yet to adopt a drive's backups with a key and put a whole device back (PLAN Q113d),
-/// so the step is shown disabled with the reason, and "Start fresh instead" goes on.
-fn restore_page(ui: &Ui) -> Markup {
-    let drives = ui
-        .settings
-        .parts()
-        .backups
-        .as_ref()
-        .and_then(|env| melissa_hoststatus::read(&env.drives_file).ok().flatten());
-    let names: Vec<(String, String, String, bool)> = drives
-        .iter()
-        .flat_map(|d| d.drives.iter())
-        .filter(|d| d.usable || d.backup)
-        .map(|d| {
-            (
-                d.id.clone(),
-                super::backups::drive_name(d),
-                super::backups::size_words(d.size_bytes),
-                d.connected,
-            )
-        })
-        .collect();
-    let rows: Vec<RadioRow<'_>> = names
-        .iter()
-        .map(|(id, title, size, connected)| RadioRow {
-            value: id,
-            title,
-            badge: connected.then_some(("Connected", Tone::Ok)),
-            sub: size,
-            icon: Some(crate::components::Glyph::Server),
-            checked: false,
-            disabled: true,
-        })
-        .collect();
-    let backups: [Choice<'_>; 1] = [Choice {
-        value: "latest",
-        label: "The latest backup",
-        enabled: false,
-    }];
-    let fresh: &[(&str, &str)] = &[("start", "fresh")];
-    let back = SetupStep::Start.href();
-    let content = html! {
-        (disabled_fieldset(
-            "Restoring a whole device from here comes in a later version. Start fresh for now; once the backup drive is set up in Settings \u{2192} Backups, apps can be restored there one by one.",
-            html! {
-                @if rows.is_empty() {
-                    p.quiet { "No backup drive found. Plug it in first." }
-                } @else {
-                    (radio_list("drive", "Drive", true, &rows))
-                }
-                (select_field_at("backup", "Backup", &backups, Some("latest")))
-                (text_field("key", "Recovery key", "", "XXXX-XXXX-XXXX-…", "text",
-                    Some("Nine groups of four letters and digits.")))
-            },
-        ))
-        (setup_actions_with(&SetupActions {
-            primary: busy_button(Btn::primary(), "Restore"),
-            secondary: Some(PostAction {
-                action: START_URL,
-                label: "Start fresh instead",
-                fields: fresh,
-            }),
-            back: Some(&back),
-            ..SetupActions::default()
-        }))
-    };
-    setup_page(
-        &["Start", "Restore", "Check"],
-        1,
-        "Restore from a backup",
-        content,
-    )
-}
-
 fn later_url(step: SetupStep) -> String {
     format!("/ui/setup/{}/later", step.key())
 }
@@ -479,10 +404,14 @@ pub(super) struct StepQuery {
     /// Model step: how often the list was asked for again.
     #[serde(default)]
     n: Option<u32>,
+    /// Restore: a refusal's fixed code (see `backups::first_run`).
+    #[serde(default)]
+    e: Option<String>,
 }
 
 async fn step(
     State(ui): State<Ui>,
+    headers: HeaderMap,
     Path(key): Path<String>,
     Query(q): Query<StepQuery>,
 ) -> Response {
@@ -490,7 +419,7 @@ async fn step(
         return r;
     }
     if key == "restore" {
-        return restore_page(&ui).into_response();
+        return first_run::page(&ui, &headers, q.e.as_deref());
     }
     // Start isn't among the steps that can be put off (`from_key`), but has its page.
     let step = if key == SetupStep::Start.key() {
@@ -865,6 +794,11 @@ pub(super) fn routes() -> Router<Ui> {
         .route("/ui/setup/model", get(model_poll).post(save_model))
         .route("/ui/setup/{step}/later", post(later))
         .route(DISMISS_URL, post(dismiss))
+        .route(first_run::REGION_URL, get(first_run::poll))
+        .route(first_run::DRIVE_URL, post(first_run::drive))
+        .route(first_run::CANCEL_DRIVE_URL, post(first_run::cancel_drive))
+        .route(first_run::KEY_URL, post(first_run::key))
+        .route(first_run::START_URL, post(first_run::start))
 }
 
 #[cfg(test)]

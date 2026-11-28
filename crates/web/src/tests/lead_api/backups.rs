@@ -71,6 +71,28 @@ impl Box_ {
         std::fs::write(self.path("update/drives.json"), d.to_string()).unwrap();
     }
 
+    /// snapshots.json as root writes it: `runs` as given.
+    fn listed(&self, runs: Value) {
+        let s = json!({"format": 1, "updated": 2_000, "runs": runs});
+        std::fs::write(self.path("backup-status/snapshots.json"), s.to_string()).unwrap();
+    }
+
+    /// The list for [`backed_up`]: the run at 1000 (photos only when it worked) and an older
+    /// one at 500 that holds photos.
+    fn listed_backed_up(&self, ok_app: bool) {
+        let mut apps = vec![json!({"name": "notes", "bytes": 5})];
+        if ok_app {
+            apps.push(json!({"name": "photos", "bytes": 7}));
+        }
+        self.listed(json!([
+            {"time": 1_000, "melissa_version": "0.1.0", "complete": ok_app, "state": true,
+             "apps": apps, "bytes": 10_000_012},
+            {"time": 500, "melissa_version": "0.1.0", "complete": true, "state": true,
+             "apps": [{"name": "notes", "bytes": 4}, {"name": "photos", "bytes": 6}],
+             "bytes": 9_000_000},
+        ]));
+    }
+
     fn status(&self, s: Value) {
         let mut s = s;
         s["version"] = json!(1);
@@ -361,6 +383,7 @@ async fn setup_goes_drive_then_encryption_then_schedule() {
 
     // Step 3: weekly on Sunday at 03:00 by default, keep 4 weekly and 6 monthly.
     b.status(ready());
+    b.listed(json!([]));
     let (_, _, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
     assert!(page.contains("When to back up") && page.contains("Turn on backups"));
     assert!(page.contains("4 weekly and 6 monthly"), "{page}");
@@ -400,6 +423,7 @@ async fn the_status_names_a_failed_app_and_a_missing_drive() {
     let b = backups_box("backups-status");
     b.drives(Some((DATA, true)));
     b.status(backed_up(false));
+    b.listed_backed_up(false);
     let (_, _, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
     assert!(page.contains("photos"), "{page}");
     assert!(page.contains("Back up now"));
@@ -424,38 +448,229 @@ async fn restoring_an_app_takes_the_word_and_a_listed_app() {
     let b = backups_box("backups-restore");
     b.drives(Some((DATA, true)));
     b.status(backed_up(false));
+    // Before root's list is there: asked for, and the last run's apps are offered.
     let (_, _, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
+    assert_eq!(b.requests(), vec!["list".to_string()]);
     assert!(page.contains("Restore an app") && page.contains("Type <strong>RESTORE</strong>"));
+    b.clear();
+    b.listed_backed_up(false);
+    let (_, _, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
+    assert!(
+        b.requests().is_empty(),
+        "the list is there: not asked again"
+    );
     assert!(page.contains("7 days"), "the safety copy is said");
-    assert!(page.contains("Restore everything") && page.contains("comes in a later version"));
+    assert!(page.contains("Restore everything") && !page.contains("later version"));
+    assert!(
+        page.contains(r#"value="500""#),
+        "an older backup can be chosen: {page}"
+    );
+    let snapshot = "a string from snapshots, not a time";
     for (body, why) in [
-        ("app=notes&confirm=restore", "Type RESTORE to confirm."),
-        ("app=notes&confirm=", "Type RESTORE to confirm."),
-        // Not in the last backup (photos failed), not an app, a path.
-        ("app=photos&confirm=RESTORE", "Choose an app from the list."),
-        ("app=mail&confirm=RESTORE", "Choose an app from the list."),
         (
-            "app=..%2Fetc&confirm=RESTORE",
-            "Choose an app from the list.",
+            "app=notes&at=latest&confirm=restore",
+            "Type RESTORE to confirm.",
+        ),
+        ("app=notes&confirm=", "Type RESTORE to confirm."),
+        // Not in the latest backup (photos failed), not an app, a path.
+        ("app=photos&at=latest&confirm=RESTORE", "doesn"),
+        ("app=mail&at=500&confirm=RESTORE", "doesn"),
+        ("app=..%2Fetc&at=latest&confirm=RESTORE", "doesn"),
+        // A time root didn't list, or not a time at all.
+        (
+            "app=notes&at=999&confirm=RESTORE",
+            "Choose a backup from the list.",
+        ),
+        (
+            "app=notes&at=-500&confirm=RESTORE",
+            "Choose a backup from the list.",
+        ),
+        (
+            "app=notes&at=500%2F..&confirm=RESTORE",
+            "Choose a backup from the list.",
         ),
     ] {
         let (status, _, region) =
             send(&b.app, post(&b.owner, "/ui/settings/backups/restore", body)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(region.contains(why), "{body}: {region}");
+        assert!(!region.contains(snapshot));
     }
     assert!(b.requests().is_empty());
+    // photos from the older backup that holds it.
     let (_, _, region) = send(
         &b.app,
         post(
             &b.owner,
             "/ui/settings/backups/restore",
-            "app=notes&confirm=RESTORE",
+            "app=photos&at=500&confirm=RESTORE",
+        ),
+    )
+    .await;
+    assert_eq!(b.requests(), vec!["restore-photos@500".to_string()]);
+    assert!(region.contains("Restoring photos"), "{region}");
+    b.clear();
+    send(
+        &b.app,
+        post(
+            &b.owner,
+            "/ui/settings/backups/restore",
+            "app=notes&at=latest&confirm=RESTORE",
         ),
     )
     .await;
     assert_eq!(b.requests(), vec!["restore-notes".to_string()]);
-    assert!(region.contains("Restoring notes"), "{region}");
+}
+
+#[tokio::test]
+async fn restoring_everything_takes_the_word_a_listed_backup_and_no_newer_release() {
+    let b = backups_box("backups-restore-all");
+    b.drives(Some((DATA, true)));
+    b.status(backed_up(true));
+    b.listed(json!([
+        {"time": 3_000, "melissa_version": "999.0.0", "complete": true, "state": true,
+         "apps": [], "bytes": 1},
+        {"time": 2_000, "melissa_version": "0.0.1", "complete": true, "state": false,
+         "apps": [{"name": "notes", "bytes": 1}], "bytes": 1},
+        {"time": 1_000, "melissa_version": null, "complete": true, "state": true,
+         "apps": [{"name": "notes", "bytes": 1}], "bytes": 1},
+    ]));
+    let (_, _, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
+    assert!(page.contains("made by a newer Melissa"), "{page}");
+    // Apps aren't redeployed yet (PLAN Q113d): said before anything is asked.
+    assert!(page.contains("Install each again from Apps"), "{page}");
+    for (body, why) in [
+        ("at=1000&confirm=", "Type RESTORE to confirm."),
+        ("at=4000&confirm=RESTORE", "Choose a backup from the list."),
+        (
+            "at=3000&confirm=RESTORE",
+            "A newer Melissa made that backup",
+        ),
+        ("at=2000&confirm=RESTORE", "holds no copy of Melissa"),
+        // The latest is the newer release's.
+        (
+            "at=latest&confirm=RESTORE",
+            "A newer Melissa made that backup",
+        ),
+    ] {
+        let (status, _, region) = send(
+            &b.app,
+            post(&b.owner, "/ui/settings/backups/restore-all", body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(region.contains(why), "{body}: {region}");
+    }
+    assert!(b.requests().is_empty());
+    // Members can't.
+    let (status, _, _) = send(
+        &b.app,
+        post(
+            &b.member,
+            "/ui/settings/backups/restore-all",
+            "at=1000&confirm=RESTORE",
+        ),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+    assert!(b.requests().is_empty());
+    let (_, _, region) = send(
+        &b.app,
+        post(
+            &b.owner,
+            "/ui/settings/backups/restore-all",
+            "at=1000&confirm=RESTORE",
+        ),
+    )
+    .await;
+    assert_eq!(b.requests(), vec!["restore-all@1000".to_string()]);
+    assert!(region.contains("Restoring the whole device"), "{region}");
+    // While it waits, nothing else is taken.
+    send(&b.app, post(&b.owner, "/ui/settings/backups/run", "")).await;
+    assert_eq!(b.requests(), vec!["restore-all@1000".to_string()]);
+    b.clear();
+    // Root at work: its step in words; the server goes away on the way.
+    let mut s = backed_up(true);
+    s["running"] = json!({"action": "restore-all", "started": melissa_backup::now(),
+        "step": "restoring app notes"});
+    b.status(s);
+    let (_, _, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
+    assert!(page.contains("Restoring notes\u{2026}"), "{page}");
+    // Done: the result, and an app the fresh cluster lacks is named.
+    let now = melissa_backup::now();
+    let mut s = backed_up(true);
+    s["last_restore"] = json!({"trigger": "owner", "started": now - 60, "finished": now,
+    "ok": false, "error": null, "items": [
+        {"item": "item:state", "ok": true},
+        {"item": "app:notes", "ok": false, "message": "not installed"},
+        {"item": "app:<b>x</b>", "ok": false},
+    ]});
+    b.status(s);
+    let (_, _, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
+    assert!(page.contains("but not every app: notes."), "{page}");
+    assert!(
+        !page.contains("<b>x</b>") && !page.contains("&lt;b&gt;x"),
+        "{page}"
+    );
+}
+
+#[tokio::test]
+async fn a_malicious_backup_list_is_dropped_not_shown() {
+    let b = backups_box("backups-evil-list");
+    b.drives(Some((DATA, true)));
+    b.status(backed_up(true));
+    b.listed(json!([
+        {"time": 1_000, "melissa_version": "0.1.0", "complete": true, "state": true,
+         "apps": [{"name": "notes", "bytes": 1}], "bytes": 1},
+        // A bad app name, a bad release, no time, a repeated time: each run dropped.
+        {"time": 900, "melissa_version": "0.1.0", "complete": true, "state": true,
+         "apps": [{"name": "../../etc", "bytes": 1}], "bytes": 1},
+        {"time": 800, "melissa_version": "<script>alert(1)</script>", "complete": true,
+         "state": true, "apps": [], "bytes": 1},
+        {"time": -5, "melissa_version": null, "complete": true, "state": true,
+         "apps": [], "bytes": 1},
+        {"time": 1_000, "melissa_version": null, "complete": true, "state": true,
+         "apps": [{"name": "evil", "bytes": 1}], "bytes": 1},
+    ]));
+    let (status, _, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
+    assert_eq!(status, StatusCode::OK);
+    for bad in [
+        "../../etc",
+        "alert(1)",
+        "evil",
+        r#"value="900""#,
+        r#"value="800""#,
+        r#"value="-5""#,
+    ] {
+        assert!(!page.contains(bad), "{bad}");
+    }
+    for body in [
+        "app=..%2F..%2Fetc&at=900&confirm=RESTORE",
+        "app=evil&at=1000&confirm=RESTORE",
+    ] {
+        send(&b.app, post(&b.owner, "/ui/settings/backups/restore", body)).await;
+    }
+    send(
+        &b.app,
+        post(
+            &b.owner,
+            "/ui/settings/backups/restore-all",
+            "at=800&confirm=RESTORE",
+        ),
+    )
+    .await;
+    assert!(b.requests().is_empty());
+    // Not JSON at all, or far too big: no list (and asked again), never a crash.
+    std::fs::write(b.path("backup-status/snapshots.json"), "{not json").unwrap();
+    let (status, _, _) = send(&b.app, get(&b.owner, "/settings/backups")).await;
+    assert_eq!(status, StatusCode::OK);
+    let big = format!(
+        r#"{{"format":1,"runs":[],"pad":"{}"}}"#,
+        "x".repeat(5 * 1024 * 1024)
+    );
+    std::fs::write(b.path("backup-status/snapshots.json"), big).unwrap();
+    let (status, _, _) = send(&b.app, get(&b.owner, "/settings/backups")).await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 /// Make a request file look `secs` old.
@@ -470,6 +685,7 @@ async fn requests_nobody_answers_are_said_and_can_be_withdrawn() {
     let b = backups_box("backups-stale");
     b.drives(Some((DATA, true)));
     b.status(backed_up(true));
+    b.listed_backed_up(true);
     // Root's unit isn't running: "run" waits for good.
     send(&b.app, post(&b.owner, "/ui/settings/backups/run", "")).await;
     let (_, _, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
@@ -559,4 +775,237 @@ async fn an_unreadable_status_is_said_not_guessed() {
         "{page}"
     );
     assert!(!page.contains("Encrypt backups") && !page.contains("Turn on backups"));
+}
+
+/// A plain form post (the first-run restore's forms answer with a redirect).
+fn form(s: &NewSession, uri: &str, body: &str) -> axum::http::Request<Body> {
+    as_(s, "POST", uri)
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn location(h: &axum::http::HeaderMap) -> String {
+    h.get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+#[tokio::test]
+async fn first_run_restore_goes_drive_key_backup_restore_check() {
+    let b = backups_box("backups-first-run");
+    // Members never.
+    let (status, _, _) = send(
+        &b.app,
+        form(&b.member, "/ui/setup/restore/drive", "drive=x"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Drive: the drives Melissa may use, as radio rows.
+    b.drives(None);
+    let (status, h, page) = send(&b.app, get(&b.owner, "/setup/restore")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    assert!(
+        page.contains("Use this drive") && page.contains("Data"),
+        "{page}"
+    );
+    assert!(page.contains("aria-current=\"step\"><span class=\"step-n\" aria-hidden=\"true\">2"));
+    for id in [SYSTEM, "nope", "../x"] {
+        let (status, h, _) = send(
+            &b.app,
+            form(&b.owner, "/ui/setup/restore/drive", &format!("drive={id}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location(&h), "/setup/restore?e=drive", "{id}");
+    }
+    let (_, _, page) = send(&b.app, get(&b.owner, "/setup/restore?e=drive")).await;
+    assert!(page.contains("Choose one of the drives that can be used."));
+    let (_, _, page) = send(
+        &b.app,
+        get(&b.owner, "/setup/restore?e=%3Cb%3Ezqxj%3C%2Fb%3E"),
+    )
+    .await;
+    assert!(!page.contains("zqxj"), "only fixed codes are said");
+    assert!(b.host_requests().is_empty());
+    send(
+        &b.app,
+        form(
+            &b.owner,
+            "/ui/setup/restore/drive",
+            &format!("drive={DATA}"),
+        ),
+    )
+    .await;
+    assert_eq!(b.host_requests(), vec![format!("backup-drive-use-{DATA}")]);
+    let (_, _, page) = send(&b.app, get(&b.owner, "/setup/restore")).await;
+    assert!(
+        page.contains("Getting the drive ready") && page.contains("every 3s"),
+        "{page}"
+    );
+    // The poll: its region while the stage holds, a reload once it moved on.
+    let (_, h, region) = send(&b.app, get(&b.owner, "/ui/setup/restore?s=getting-drive")).await;
+    assert!(h.get("hx-redirect").is_none() && region.contains("Getting the drive ready"));
+    let (_, h, _) = send(&b.app, get(&b.owner, "/ui/setup/restore?s=drive")).await;
+    assert_eq!(h.get("hx-redirect").unwrap(), "/setup/restore");
+    // Cancel takes the request back.
+    send(&b.app, form(&b.owner, "/ui/setup/restore/cancel-drive", "")).await;
+    assert!(b.host_requests().is_empty());
+
+    // Key: the drive is ready; the typed key goes to root in a 0600 file, nowhere else.
+    b.drives(Some((DATA, true)));
+    let (_, _, page) = send(&b.app, get(&b.owner, "/setup/restore")).await;
+    assert!(
+        page.contains("Recovery key") && page.contains("Open the backups"),
+        "{page}"
+    );
+    assert!(crate::auth::sensitive(
+        &axum::http::Method::POST,
+        "/ui/setup/restore/key"
+    ));
+    let typed = "ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-2345-6789-ABCD";
+    let (status, h, _) = send(
+        &b.app,
+        form(&b.owner, "/ui/setup/restore/key", &format!("key={typed}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location(&h), "/setup/restore");
+    assert_eq!(b.requests(), vec!["adopt.json".to_string()]);
+    let path = b.path("backup-request/adopt.json");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let adopt: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(adopt["key"], json!(typed));
+    assert_eq!(
+        adopt["target"],
+        json!(format!("/run/melissa-backup/{DATA}"))
+    );
+    assert!(!b.fx.audit().contains(typed) && b.fx.audit().contains("use the backups on"));
+    let (_, _, page) = send(&b.app, get(&b.owner, "/setup/restore")).await;
+    assert!(
+        page.contains("Opening the backups") && !page.contains(typed),
+        "{page}"
+    );
+    b.clear();
+    // A wrong key: said in fixed words (never root's text), and tried again.
+    let now = melissa_backup::now();
+    let not_yet = |adopt: Value| {
+        let mut s = ready();
+        s["ready"] = json!(false);
+        s["target"] = json!(null);
+        s["last_adopt"] = adopt;
+        s
+    };
+    b.status(not_yet(
+        json!({"at": now, "ok": false, "error": "wrong_key",
+        "message": "/secret/path said no"}),
+    ));
+    let (_, _, page) = send(&b.app, get(&b.owner, "/setup/restore")).await;
+    assert!(
+        page.contains("open these backups. Check it for typos."),
+        "{page}"
+    );
+    assert!(!page.contains("/secret/path"));
+    // Too many: no new try until root's time.
+    b.status(not_yet(
+        json!({"at": now, "ok": false, "error": "rate_limited",
+        "retry_after": now + 600}),
+    ));
+    let (_, _, page) = send(&b.app, get(&b.owner, "/setup/restore")).await;
+    assert!(page.contains("Too many wrong recovery keys"), "{page}");
+    assert!(
+        !page.contains("form=\"setup-restore-key\""),
+        "the button is off"
+    );
+    let (_, h, _) = send(&b.app, form(&b.owner, "/ui/setup/restore/key", "key=x")).await;
+    assert_eq!(location(&h), "/setup/restore?e=limited");
+    assert!(b.requests().is_empty());
+
+    // Adopted: root's list is read (asked for when it isn't there yet).
+    let mut s = ready();
+    s["last_adopt"] = json!({"at": now, "ok": true});
+    b.status(s);
+    let (_, _, page) = send(&b.app, get(&b.owner, "/setup/restore")).await;
+    assert!(page.contains("Reading the list of backups"), "{page}");
+    assert_eq!(b.requests(), vec!["list".to_string()]);
+    b.clear();
+    b.listed(json!([
+        {"time": 3_000, "melissa_version": "999.0.0", "complete": true, "state": true,
+         "apps": [], "bytes": 1},
+        {"time": 2_000, "melissa_version": "0.0.1", "complete": true, "state": true,
+         "apps": [{"name": "notes", "bytes": 1}], "bytes": 2_000_000_000},
+        {"time": 1_000, "melissa_version": "0.0.1", "complete": false, "state": false,
+         "apps": [], "bytes": 1},
+    ]));
+    let (_, _, page) = send(&b.app, get(&b.owner, "/setup/restore")).await;
+    assert!(
+        page.contains("Newer Melissa") && page.contains("No settings"),
+        "{page}"
+    );
+    assert!(
+        page.contains(r#"value="2000" checked"#),
+        "the newest that can be: {page}"
+    );
+    assert!(page.contains("1 app"), "{page}");
+    for (body, code) in [
+        ("at=2000&confirm=", "confirm"),
+        ("at=latest&confirm=RESTORE", "choose"),
+        ("at=2500&confirm=RESTORE", "choose"),
+        ("at=3000&confirm=RESTORE", "newer"),
+        ("at=1000&confirm=RESTORE", "no-state"),
+    ] {
+        let (_, h, _) = send(&b.app, form(&b.owner, "/ui/setup/restore/start", body)).await;
+        assert_eq!(location(&h), format!("/setup/restore?e={code}"), "{body}");
+    }
+    assert!(b.requests().is_empty());
+    send(
+        &b.app,
+        form(
+            &b.owner,
+            "/ui/setup/restore/start",
+            "at=2000&confirm=RESTORE",
+        ),
+    )
+    .await;
+    assert_eq!(b.requests(), vec!["restore-all@2000".to_string()]);
+    let (_, _, page) = send(&b.app, get(&b.owner, "/setup/restore")).await;
+    assert!(
+        page.contains("Starting the restore") && page.contains("every 3s"),
+        "{page}"
+    );
+    b.clear();
+
+    // Root at work, then done: what came back, each part in words.
+    let mut s = ready();
+    s["running"] =
+        json!({"action": "restore-all", "started": now, "step": "starting a fresh cluster"});
+    b.status(s);
+    let (_, _, page) = send(&b.app, get(&b.owner, "/setup/restore")).await;
+    assert!(page.contains("Starting a fresh cluster"), "{page}");
+    let mut s = ready();
+    s["last_restore"] = json!({"trigger": "owner", "started": now - 60, "finished": now,
+    "ok": false, "error": null, "items": [
+        {"item": "item:state", "ok": true},
+        {"item": "cluster", "ok": true},
+        {"item": "start", "ok": true},
+        {"item": "app:notes", "ok": false, "message": melissa_backup::run::whole::NOT_INSTALLED},
+        {"item": "app:<i>x</i>", "ok": false},
+    ]});
+    b.status(s);
+    let (_, _, page) = send(&b.app, get(&b.owner, "/setup/restore")).await;
+    assert!(
+        page.contains("Settings, people and chats") && page.contains("Not installed yet"),
+        "{page}"
+    );
+    assert!(page.contains("Open Melissa"));
+    assert!(
+        !page.contains("<i>x</i>") && !page.contains("&lt;i&gt;"),
+        "{page}"
+    );
 }

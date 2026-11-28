@@ -1885,16 +1885,27 @@ Roadmap (rough, phases may overlap):
     and keep → `config.json` + `run`), the status (last backup, next, Back up now, each app's mode and
     result, drive away, waiting for the drive), the schedule, and Restore one app from the latest backup
     (typed word RESTORE, password again, the 7-day safety copy said). The key appears after root's `init`
-    (the board shows it at once). Not built, shown disabled with the reason: **Restore everything** and
-    **picking an older backup**. Root's side of both is built since 2026-11-28: the `list` request writes
+    (the board shows it at once). **Restore everything** and **picking an older backup** are built too
+    (2026-11-28): a Backup select ("The latest backup", then each run on root's list; one a newer Melissa
+    made can't be chosen) for both restores, the time checked against `snapshots.json` and the app against
+    that run; Restore everything takes RESTORE and the password, refuses a run without Melissa's state or
+    from a newer release, says that apps are not redeployed (below), and follows root's steps while
+    Melissa restarts. The page asks `list` when a device that has backed up has no list yet. Root's side of
+    both is built since 2026-11-28: the `list` request writes
     `snapshots.json` (runs newest first, with the release, complete or not, apps and sizes; also after
     every run and adoption; the server reads it with `load_snapshots`, which drops runs that fail its
     checks), and `restore-all[@t]` restores the whole device (design doc, "Restore flows"). Also open: the restore
     report doesn't name the app (the page says "the restore finished"), no progress in bytes (the
     progress bar is indeterminate), sizes are bytes added per run, not totals per app. (d) First-run
-    "restore this device": the setup's new first step (Start fresh / Restore from a backup) is built; the
-    Restore page (drive, backup, recovery key) is **shown disabled with the reason** and offers "Start
-    fresh instead". Root's side built 2026-11-28: `adopt.json` (target + the key as typed, written 0600,
+    "restore this device": the setup's new first step (Start fresh / Restore from a backup) is built, and
+    so is the Restore page (`/setup/restore`, `settings/backups/first_run.rs`, 2026-11-28): Drive (radio
+    rows, the host's `backup-drive-use-<uuid>`, Cancel), Key (typed into `adopt.json`; root's
+    `last_adopt` in fixed words, the button off while rate limited), Backup (radio rows from
+    `snapshots.json`, RESTORE typed), Restore (`restore-all@<t>`, root's steps; the poll reloads the page
+    on a new stage and meets the sign-in page once Melissa is back) and Check (each part of the report;
+    app names from the backup shown only when valid). Owner only, every POST needs the password again,
+    refusals travel as fixed codes. "Start fresh instead" stays offered until the restore starts. Root's
+    side built 2026-11-28: `adopt.json` (target + the key as typed, written 0600,
     removed as root reads it, never held; 5 wrong keys in 15 minutes and further tries wait; outcome in
     `status.json` `last_adopt`), `list`, and `restore-all[@t]` (stops Melissa, Tailscale and k3s as the
     factory reset does, `restore_state`, k3s's directory moved aside for 7 days, cluster and Tailscale

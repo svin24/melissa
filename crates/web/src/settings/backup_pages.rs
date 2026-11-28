@@ -9,10 +9,10 @@ use crate::{
         actions, announce_oob, announcer, busy_button, check_box, danger_confirm, disclosure,
         facts, inline_form, inline_select_with, key_block, link_button, live_region, narrow_only,
         notice, plain_action, post_button, progress_bar, radio_list, reload_on_back, section_steps,
-        select_field, setting_card, setting_card_with, setting_row, setting_row_with,
-        settings_head, settings_head_busy, settings_tools_oob, setup_submit, status_badge, toggle,
-        wide_only, Btn, Choice, DangerConfirm, Glyph, KeyBlock, Mark, RadioRow, SettingsHead,
-        Toggle, Tone,
+        select_field, select_field_at, setting_card, setting_card_with, setting_row,
+        setting_row_with, settings_head, settings_head_busy, settings_tools_oob, setup_submit,
+        status_badge, toggle, wide_only, Btn, Choice, DangerConfirm, Glyph, KeyBlock, Mark,
+        RadioRow, SettingsHead, Toggle, Tone,
     },
     pages::Frame,
 };
@@ -38,6 +38,7 @@ const RUN_URL: &str = "/ui/settings/backups/run";
 const WHEN_URL: &str = "/ui/settings/backups/when";
 const KEEP_URL: &str = "/ui/settings/backups/keep";
 const RESTORE_URL: &str = "/ui/settings/backups/restore";
+pub const RESTORE_ALL_URL: &str = "/ui/settings/backups/restore-all";
 /// The setup steps (the existing stepper).
 const STEPS: [&str; 3] = ["Drive", "Encryption", "Schedule"];
 
@@ -151,9 +152,15 @@ pub struct AppRowView {
     pub badge: (&'static str, Tone, bool),
 }
 
+/// One backup to restore from: (`latest` or its Unix time, "Today at 03:00 · complete",
+/// can be chosen).
+pub type RunChoice = (String, String, bool);
+
 pub struct RestoreCard {
-    /// Apps the last backup holds.
+    /// Apps the backups hold (each backup is checked again when the form is sent).
     pub apps: Vec<String>,
+    /// The backups, newest first ("The latest backup" first).
+    pub runs: Vec<RunChoice>,
     /// When the latest backup was made.
     pub latest: Option<String>,
     /// Why nothing can be restored now.
@@ -162,6 +169,8 @@ pub struct RestoreCard {
     pub result: Option<(String, Tone)>,
     /// The restore form was refused: why.
     pub error: Option<String>,
+    /// The Restore everything form was refused: why.
+    pub whole_error: Option<String>,
 }
 
 pub struct NormalView {
@@ -179,6 +188,8 @@ pub struct RestoringView {
     pub app: String,
     pub started: String,
     pub step: String,
+    /// The whole device (Melissa stops and starts on the way).
+    pub whole: bool,
 }
 
 pub enum BackupsBody {
@@ -521,13 +532,17 @@ fn restoring(r: &RestoringView) -> Markup {
         Some("Restore"),
         None,
         setting_row_with(
-            html! { "Restoring " (r.app) },
+            html! { @if r.whole { "Restoring the whole device" } @else { "Restoring " (r.app) } },
             Some(html! { (r.started) }),
             wide_only(status_badge("Restoring", Tone::Attention, Mark::Spin)),
             Some(html! {
                 (narrow_only(status_badge("Restoring", Tone::Attention, Mark::Spin)))
                 (progress_bar(&r.step, "", 0, 0))
-                p.quiet { (r.app) " is stopped until this finishes. Other apps keep running. You can close this page." }
+                @if r.whole {
+                    p.quiet { "Melissa stops and starts again on the way: this page goes away for a few minutes and comes back by itself. Then sign in with your password from the backup." }
+                } @else {
+                    p.quiet { (r.app) " is stopped until this finishes. Other apps keep running. You can close this page." }
+                }
             }),
         ),
     )
@@ -596,9 +611,12 @@ fn normal(n: &NormalView) -> Markup {
 
 fn restore_card(r: &RestoreCard) -> Markup {
     const LABEL: &str = "Restore an app";
+    const WHOLE: &str = "Restore everything";
     let latest = r.latest.as_deref().unwrap_or("the latest backup");
-    let replaced = format!("The app\u{2019}s data, with the copy from {latest}");
-    let lost = format!("Changes in the app since {latest}");
+    let replaced = format!(
+        "The app\u{2019}s data, with the copy from the backup you choose (the latest is from {latest})"
+    );
+    let lost = "Changes in the app since that backup";
     let app_choices: Vec<Choice<'_>> = r
         .apps
         .iter()
@@ -608,13 +626,25 @@ fn restore_card(r: &RestoreCard) -> Markup {
             enabled: true,
         })
         .collect();
+    let run_choices: Vec<Choice<'_>> = r
+        .runs
+        .iter()
+        .map(|(value, label, enabled)| Choice {
+            value,
+            label,
+            enabled: *enabled,
+        })
+        .collect();
+    let backup_field = html! {
+        (select_field_at("at", "Backup", &run_choices, Some("latest")))
+    };
     setting_card_with(
         Some("Restore"),
         None,
         html! {
             (setting_row_with(
                 html! { (LABEL) },
-                Some(html! { "Put one app\u{2019}s data back as it was in the latest backup." }),
+                Some(html! { "Put one app\u{2019}s data back as it was in a backup." }),
                 html! {
                     @if r.blocked.is_some() { (busy_button(Btn::secondary().sm(), LABEL)) }
                 },
@@ -627,13 +657,13 @@ fn restore_card(r: &RestoreCard) -> Markup {
                             label: LABEL,
                             facts: &[
                                 ("Replaced", &replaced),
-                                ("Lost", &lost),
+                                ("Lost", lost),
                                 ("Meanwhile", "The app is stopped while its data is copied back"),
                                 ("Kept", "A safety copy of the data it replaces, for 7 days"),
                             ],
                             fields: Some(html! {
                                 (select_field("app", "App", &app_choices))
-                                p.quiet { "From the latest backup (" (latest) "). Picking an older one comes later." }
+                                (backup_field)
                             }),
                             word: super::backups::RESTORE_WORD,
                             action: RESTORE_URL,
@@ -644,10 +674,33 @@ fn restore_card(r: &RestoreCard) -> Markup {
                 }),
             ))
             (setting_row_with(
-                html! { "Restore everything" },
-                Some(html! { "Settings, chats and every app, as they were in a backup." }),
-                busy_button(Btn::danger_quiet(), "Restore everything"),
-                Some(html! { p.quiet { "Not available yet: restoring the whole device from here comes in a later version." } }),
+                html! { (WHOLE) },
+                Some(html! { "Melissa\u{2019}s settings, people and chats, as they were in a backup." }),
+                html! {
+                    @if r.blocked.is_some() { (busy_button(Btn::danger_quiet().sm(), WHOLE)) }
+                },
+                Some(html! {
+                    @if let Some(b) = &r.blocked {
+                        p.quiet { (b) }
+                    } @else {
+                        (danger_confirm(&DangerConfirm {
+                            label: WHOLE,
+                            facts: &[
+                                ("Replaced", "Melissa\u{2019}s settings, people and chats, with the copies from that backup"),
+                                ("Apps", "The cluster starts fresh, without apps. Install each again from Apps, then restore its data here"),
+                                ("Lost", "Everything changed since that backup"),
+                                ("Meanwhile", "Melissa stops and starts again: this page goes away for a few minutes. Sign in afterwards with the password from then"),
+                                ("Kept", "A safety copy of Melissa\u{2019}s settings and of the old cluster with its apps, for 7 days"),
+                                ("Tailscale", "Needs signing in again"),
+                            ],
+                            fields: Some(backup_field.clone()),
+                            word: super::backups::RESTORE_WORD,
+                            action: RESTORE_ALL_URL,
+                            target: BACKUPS_ID,
+                            error: r.whole_error.as_deref(),
+                        }))
+                    }
+                }),
             ))
         },
     )

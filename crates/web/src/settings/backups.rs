@@ -47,6 +47,7 @@ use melissa_agent::AuditLog;
 use melissa_backup::{
     config::{ConfigRequest, Day, Retention, Schedule, MAX_CONFIG_BYTES},
     request::{Request, Requester, CONFIG_REQUEST},
+    snapshots::{compare_versions, load_snapshots, RunInfo, Snapshots},
     status::{Report, Status},
 };
 use melissa_hoststatus::{Drive, DriveRequest, Drives, Reason};
@@ -56,8 +57,8 @@ use serde::Deserialize;
 use super::{
     backup_pages::{
         self as bp, AppRowView, BackupsBody, BackupsView, DriveRowView, DriveStep, EncryptionStep,
-        HeadState, KeepView, LastCard, NormalView, RestoreCard, RestoringView, ScheduleStep,
-        WhenView,
+        HeadState, KeepView, LastCard, NormalView, RestoreCard, RestoringView, RunChoice,
+        ScheduleStep, WhenView,
     },
     pages::Flash,
     updates::{local_now, moment_words, utc_offset, when_words, zoned},
@@ -247,10 +248,13 @@ fn names(dir: &FsPath, age: Age) -> Vec<String> {
     out
 }
 
+pub(crate) mod first_run;
+
 // --- What is known now -----------------------------------------------------------------------
 
-/// Everything the page is made from, read once per request.
-struct Facts {
+/// Everything the page is made from, read once per request (Settings and the first-run
+/// restore page).
+pub(crate) struct Facts {
     status: Status,
     status_error: Option<String>,
     drives: Option<Drives>,
@@ -264,6 +268,9 @@ struct Facts {
     key_waiting: bool,
     /// Requests nobody took for [`PENDING_STALE_SECS`].
     stale: Vec<(PathBuf, String)>,
+    /// Root's list of the backups on the drive (`snapshots.json`, checked on reading: runs
+    /// that fail a check are dropped).
+    snapshots: Option<Snapshots>,
 }
 
 impl Facts {
@@ -289,7 +296,15 @@ impl Facts {
             && std::fs::symlink_metadata(env.status_dir.join(melissa_backup::status::KEY_FILE))
                 .is_ok_and(|m| m.is_file());
         let waiting = env.waiting();
+        let snapshots = match load_snapshots(&env.status_dir) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("backup list: {e}");
+                None
+            }
+        };
         Self {
+            snapshots,
             status,
             status_error,
             drives,
@@ -347,6 +362,34 @@ impl Facts {
             || self.asked("run")
     }
 
+    /// A whole-device restore runs or was asked for: from the run of that time (`None`: the
+    /// latest).
+    fn restoring_all(&self) -> Option<Option<i64>> {
+        if self
+            .status
+            .running
+            .as_ref()
+            .is_some_and(|r| r.action == melissa_backup::run::whole::ACTION)
+        {
+            return Some(None);
+        }
+        self.waiting
+            .iter()
+            .find_map(|n| match Request::from_name(n) {
+                Some(Request::RestoreAll { at }) => Some(at),
+                _ => None,
+            })
+    }
+
+    /// The run of `at` (latest: `None`) in root's list.
+    fn run(&self, at: Option<i64>) -> Option<&RunInfo> {
+        let runs = &self.snapshots.as_ref()?.runs;
+        match at {
+            None => runs.first(),
+            Some(t) => runs.iter().find(|r| r.time == t),
+        }
+    }
+
     /// The app being restored (running or asked for).
     fn restoring(&self) -> Option<String> {
         if let Some(app) = self
@@ -377,6 +420,8 @@ enum Stage {
     Key,
     Schedule,
     Restoring(String),
+    /// The whole device is being put back (Melissa stops and starts on the way).
+    RestoringAll,
     Normal,
 }
 
@@ -396,6 +441,9 @@ fn stage(f: &Facts, change_drive: bool) -> Stage {
     }
     if let Some(id) = &f.drive_waiting {
         return Stage::GettingDrive(id.clone());
+    }
+    if f.restoring_all().is_some() {
+        return Stage::RestoringAll;
     }
     if let Some(app) = f.restoring() {
         return Stage::Restoring(app);
@@ -586,6 +634,26 @@ fn backup_step_words(step: &str, apps: &[String]) -> String {
     }
 }
 
+/// Root's whole-device restore steps (`melissa_backup::run::whole`), in words.
+pub(crate) fn restore_all_step_words(step: &str) -> String {
+    use melissa_backup::run::whole as w;
+    match step {
+        w::STEP_STOPPING => "Stopping Melissa\u{2026}".into(),
+        w::STEP_STATE => "Putting back Melissa's settings, people and chats\u{2026}".into(),
+        w::STEP_CLUSTER => "Starting a fresh cluster\u{2026}".into(),
+        w::STEP_STARTING => "Starting Melissa\u{2026}".into(),
+        w::STEP_DONE => "Finishing\u{2026}".into(),
+        s => match s
+            .strip_prefix(w::STEP_APP)
+            .map(str::trim)
+            .filter(|a| melissa_appspec::valid_app_name(a))
+        {
+            Some(app) => format!("Restoring {app}\u{2026}"),
+            None => "Restoring\u{2026}".into(),
+        },
+    }
+}
+
 fn restore_step_words(step: &str, app: &str) -> String {
     match step {
         "reading the backup" => "Reading the backup\u{2026}".into(),
@@ -766,6 +834,26 @@ fn keep_view(f: &Facts, locked: bool) -> KeepView {
     }
 }
 
+/// The whole-device restore in progress (Settings and the first-run page).
+pub(crate) fn whole_restoring(f: &Facts, now: &Zoned, hours: Hours) -> RestoringView {
+    let running = f
+        .status
+        .running
+        .as_ref()
+        .filter(|r| r.action == melissa_backup::run::whole::ACTION);
+    RestoringView {
+        app: "Melissa".into(),
+        started: running
+            .map(|r| format!("Started {}", lower_first(&moment(r.started, now, hours))))
+            .unwrap_or_else(|| "Starting\u{2026}".into()),
+        step: running.map_or_else(
+            || "Starting the restore\u{2026}".into(),
+            |r| restore_all_step_words(&r.step),
+        ),
+        whole: true,
+    }
+}
+
 /// Requests nobody took: who didn't answer (root's unit or the host's helper).
 fn stale_words(f: &Facts) -> Option<String> {
     if f.stale.is_empty() {
@@ -780,7 +868,7 @@ fn stale_words(f: &Facts) -> Option<String> {
     })
 }
 
-fn view(ui: &Ui, headers: &HeaderMap, change_drive: bool, opts: ViewOpts) -> BackupsView {
+fn view(ui: &Ui, headers: &HeaderMap, change_drive: bool, mut opts: ViewOpts) -> BackupsView {
     let Some(env) = ui.settings.parts().backups.as_ref() else {
         return BackupsView::unavailable("Backups work on the container install only.");
     };
@@ -792,7 +880,7 @@ fn view(ui: &Ui, headers: &HeaderMap, change_drive: bool, opts: ViewOpts) -> Bac
     }
     let st = stage(&f, change_drive);
     let mut v = BackupsView {
-        flash: opts.flash,
+        flash: opts.flash.take(),
         change_drive: change_drive && st == Stage::Drive,
         // Root may be writing it right now: look again.
         live: f.status_error.is_some(),
@@ -877,17 +965,24 @@ fn view(ui: &Ui, headers: &HeaderMap, change_drive: bool, opts: ViewOpts) -> Bac
             v.head = HeadState::Disabled(String::new());
             v.body = BackupsBody::Restoring(RestoringView {
                 started: running
-                    .map(|r| format!("Started {}", moment(r.started, &now, hours)))
+                    .map(|r| format!("Started {}", lower_first(&moment(r.started, &now, hours))))
                     .unwrap_or_else(|| "Starting\u{2026}".into()),
                 step: running.map_or_else(
                     || format!("Restoring {app}\u{2026}"),
                     |r| restore_step_words(&r.step, &app),
                 ),
                 app,
+                whole: false,
             });
         }
+        Stage::RestoringAll => {
+            v.live = true;
+            v.head = HeadState::Disabled(String::new());
+            v.body = BackupsBody::Restoring(whole_restoring(&f, &now, hours));
+        }
         Stage::Normal => {
-            let (body, head, live) = normal(&f, drive, &name, &now, hours, opts.restore_error);
+            let release = ui.settings.parts().release.version.clone();
+            let (body, head, live) = normal(&f, drive, &name, &now, hours, opts, &release);
             v.body = BackupsBody::Normal(Box::new(body));
             v.head = head;
             v.live = live;
@@ -906,6 +1001,65 @@ struct ViewOpts {
     error: Option<String>,
     /// The restore form was refused: why (it opens again).
     restore_error: Option<String>,
+    /// The Restore everything form was refused: why (it opens again).
+    whole_error: Option<String>,
+}
+
+/// Why a backup can't be restored as a whole device here, if it can't.
+pub(crate) fn whole_refusal(run: &RunInfo, release: &str) -> Option<WholeRefused> {
+    if !run.state {
+        return Some(WholeRefused::NoState);
+    }
+    run.melissa_version
+        .as_deref()
+        .and_then(|v| compare_versions(v, release))
+        .is_some_and(|o| o == std::cmp::Ordering::Greater)
+        .then_some(WholeRefused::Newer)
+}
+
+/// "3 apps · 1.2 GB".
+pub(crate) fn run_facts(r: &RunInfo) -> String {
+    let apps = r.apps.len();
+    format!(
+        "{apps} app{} · {}",
+        if apps == 1 { "" } else { "s" },
+        size_words(r.bytes)
+    )
+}
+
+/// The backup choices: "The latest backup", then every backup on root's list ("Today at 03:00 ·
+/// 3 apps", "… · not complete"); a backup a newer Melissa made can't be chosen.
+pub(crate) fn run_choices(f: &Facts, now: &Zoned, hours: Hours, release: &str) -> Vec<RunChoice> {
+    let mut out = vec![("latest".to_string(), "The latest backup".to_string(), true)];
+    let Some(s) = &f.snapshots else {
+        return out;
+    };
+    for r in &s.runs {
+        let mut label = format!("{} · {}", moment(r.time, now, hours), run_facts(r));
+        if !r.complete {
+            label.push_str(" · not complete");
+        }
+        let newer = whole_refusal(r, release) == Some(WholeRefused::Newer);
+        if newer {
+            label.push_str(" · made by a newer Melissa");
+        }
+        out.push((r.time.to_string(), label, !newer));
+    }
+    out
+}
+
+/// A backup choice from a form: `latest` or the Unix time of a backup on root's list (exactly,
+/// digits only). `Err`: neither.
+pub(crate) fn parse_at(f: &Facts, at: &str) -> Result<Option<i64>, ()> {
+    let at = at.trim();
+    if at.is_empty() || at == "latest" {
+        return Ok(None);
+    }
+    if !at.bytes().all(|b| b.is_ascii_digit()) || at.len() > 12 {
+        return Err(());
+    }
+    let t: i64 = at.parse().map_err(|_| ())?;
+    f.run(Some(t)).map(|_| Some(t)).ok_or(())
 }
 
 fn normal(
@@ -914,7 +1068,8 @@ fn normal(
     name: &str,
     now: &Zoned,
     hours: Hours,
-    restore_error: Option<String>,
+    opts: ViewOpts,
+    release: &str,
 ) -> (NormalView, HeadState, bool) {
     let st = &f.status;
     let connected = drive.is_some_and(|d| d.connected);
@@ -1087,16 +1242,26 @@ fn normal(
         }
     }
 
-    // Restore.
-    let restorable: Vec<String> = last
-        .map(|r| {
-            r.items
-                .iter()
-                .filter(|i| i.ok && !i.snapshots.is_empty())
-                .filter_map(|i| i.item.strip_prefix("app:").map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    // Restore: the apps of every backup on root's list (or of the last run before the list
+    // is there); each choice is checked against the chosen backup when the form is sent.
+    let mut restorable: Vec<String> = match &f.snapshots {
+        Some(s) => s
+            .runs
+            .iter()
+            .flat_map(|r| r.apps.iter().map(|a| a.name.clone()))
+            .collect(),
+        None => last
+            .map(|r| {
+                r.items
+                    .iter()
+                    .filter(|i| i.ok && !i.snapshots.is_empty())
+                    .filter_map(|i| i.item.strip_prefix("app:").map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+    restorable.sort();
+    restorable.dedup();
     let restore_blocked = if busy {
         Some("You can restore when the backup is done.".to_string())
     } else if !connected {
@@ -1112,13 +1277,48 @@ fn normal(
         .filter(|r| melissa_backup::now() - r.finished.max(r.started) < RESTORE_SHOWN_SECS)
         .map(|r| {
             let at = moment(r.finished.max(r.started), now, hours);
-            if r.ok {
+            let whole = r
+                .items
+                .iter()
+                .any(|i| i.item == melissa_backup::run::STATE_TAG);
+            if r.ok && whole {
+                (
+                    format!(
+                        "The whole device was restored {}. The settings and data it replaced are kept for 7 days.",
+                        lower_first(&at)
+                    ),
+                    Tone::Ok,
+                )
+            } else if r.ok {
                 (
                     format!(
                         "The restore finished {}. The app runs again. The data it replaced is kept for 7 days.",
                         lower_first(&at)
                     ),
                     Tone::Ok,
+                )
+            } else if whole {
+                let failed: Vec<&str> = r
+                    .items
+                    .iter()
+                    .filter(|i| !i.ok)
+                    .filter_map(|i| i.item.strip_prefix("app:"))
+                    .filter(|a| melissa_appspec::valid_app_name(a))
+                    .collect();
+                (
+                    if failed.is_empty() {
+                        format!(
+                            "The whole device restore didn't finish ({}). History has the reason.",
+                            lower_first(&at)
+                        )
+                    } else {
+                        format!(
+                            "The device was restored {}, but not every app: {}. Install a missing one again from Apps, then restore it below.",
+                            lower_first(&at),
+                            failed.join(", ")
+                        )
+                    },
+                    Tone::Caution,
                 )
             } else {
                 (
@@ -1179,7 +1379,9 @@ fn normal(
             latest,
             blocked: restore_blocked,
             result,
-            error: restore_error,
+            runs: run_choices(f, now, hours, release),
+            error: opts.restore_error,
+            whole_error: opts.whole_error,
         },
     };
     (view, head, busy)
@@ -1276,6 +1478,7 @@ pub(super) async fn page(
     headers: HeaderMap,
 ) -> Response {
     rescan_if_old(&ui);
+    list_if_missing(&ui, false);
     let v = view(&ui, &headers, q.change(), ViewOpts::default());
     full_page(&ui, v).await
 }
@@ -1291,6 +1494,26 @@ pub(super) async fn region(
         v.announce = Some(bp::announcement(&v));
     }
     reply(&v)
+}
+
+/// Ask root for its list of the backups (`list`) when the drive is set up and there is none
+/// yet (root writes it after every run and adopt; this covers older installs). `always`: also
+/// before this device made a backup (the first-run restore, after an adopt).
+pub(crate) fn list_if_missing(ui: &Ui, always: bool) {
+    let Some(env) = ui.settings.parts().backups.as_ref() else {
+        return;
+    };
+    let f = Facts::read(env);
+    if f.set_up()
+        && (always || f.status.last_backup.is_some())
+        && f.snapshots.is_none()
+        && !f.asked("list")
+        && f.stale.is_empty()
+    {
+        if let Err(e) = env.requester().ask(&Request::List, "ui") {
+            tracing::warn!("backup list request: {e}");
+        }
+    }
 }
 
 fn rescan_if_old(ui: &Ui) {
@@ -1437,6 +1660,48 @@ pub(super) struct DriveForm {
 
 /// `POST /ui/settings/backups/drive` (`drive` = a filesystem UUID from the list): ask the host
 /// helper to use it. Only an id the helper listed as usable and connected becomes a request.
+/// Why a drive wasn't asked for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DriveRefused {
+    /// Not exactly one usable, connected, non-system drive with this id.
+    NotListed,
+    /// The request couldn't be written.
+    Failed,
+}
+
+/// Ask the host helper to make drive `id` the backup drive (Settings and the first-run restore
+/// page). Exactly one listed filesystem with this id (a copied drive is refused, as the helper
+/// does); a drive that already is Melissa's needs nothing.
+pub(crate) fn use_drive(ui: &Ui, env: &BackupEnv, f: &Facts, id: &str) -> Result<(), DriveRefused> {
+    let id = id.trim();
+    let listed = f.drives.as_ref().and_then(|d| {
+        (d.drives_shared && copies(d, id) == 1)
+            .then(|| d.drives.iter().find(|x| x.id == id))
+            .flatten()
+    });
+    let drive = listed
+        .filter(|d| melissa_hoststatus::valid_id(&d.id) && d.usable && d.connected && !d.system)
+        .ok_or(DriveRefused::NotListed)?;
+    if drive.backup && drive.target().is_some() {
+        return Ok(());
+    }
+    match env.ask_host(&DriveRequest::Use(drive.id.clone())) {
+        Ok(()) => {
+            ui.settings.audit(
+                "settings.backup",
+                "ui",
+                &format!("backup drive requested: {}", drive.id),
+                None,
+            );
+            Ok(())
+        }
+        Err(e) => {
+            tracing::warn!("backup drive request: {e}");
+            Err(DriveRefused::Failed)
+        }
+    }
+}
+
 pub(super) async fn choose_drive(
     State(ui): State<Ui>,
     headers: HeaderMap,
@@ -1468,45 +1733,21 @@ pub(super) async fn choose_drive(
         )
         .await;
     }
-    let id = form.drive.trim();
-    // Exactly one listed filesystem with this id (a copied drive is refused, as the helper does).
-    let listed = f.drives.as_ref().and_then(|d| {
-        (d.drives_shared && copies(d, id) == 1)
-            .then(|| d.drives.iter().find(|x| x.id == id))
-            .flatten()
-    });
-    let Some(drive) = listed
-        .filter(|d| melissa_hoststatus::valid_id(&d.id) && d.usable && d.connected && !d.system)
-    else {
-        return answer(
-            &ui,
-            &headers,
-            true,
-            ViewOpts {
-                error: Some("Choose one of the drives that can be used.".into()),
-                ..ViewOpts::default()
-            },
-        )
-        .await;
-    };
-    if drive.backup && drive.target().is_some() {
-        // Already Melissa's drive: nothing to ask.
-        return answer(&ui, &headers, false, ViewOpts::default()).await;
-    }
-    let flash = match env.ask_host(&DriveRequest::Use(drive.id.clone())) {
-        Ok(()) => {
-            ui.settings.audit(
-                "settings.backup",
-                "ui",
-                &format!("backup drive requested: {}", drive.id),
-                None,
-            );
-            None
+    let flash = match use_drive(&ui, env, &f, &form.drive) {
+        Ok(()) => None,
+        Err(DriveRefused::NotListed) => {
+            return answer(
+                &ui,
+                &headers,
+                true,
+                ViewOpts {
+                    error: Some("Choose one of the drives that can be used.".into()),
+                    ..ViewOpts::default()
+                },
+            )
+            .await;
         }
-        Err(e) => {
-            tracing::warn!("backup drive request: {e}");
-            failed_flash()
-        }
+        Err(DriveRefused::Failed) => failed_flash(),
     };
     answer(
         &ui,
@@ -1857,8 +2098,12 @@ fn pick_flash() -> Option<Flash> {
 
 /// Why settings can't change now (a backup or restore runs).
 fn busy_flash(f: &Facts) -> Option<Flash> {
-    let busy =
-        f.status.running.is_some() || f.backing_up() || f.restoring().is_some() || f.asked("init");
+    let busy = f.status.running.is_some()
+        || f.backing_up()
+        || f.restoring().is_some()
+        || f.restoring_all().is_some()
+        || f.asked("init")
+        || f.asked(melissa_backup::request::ADOPT_REQUEST);
     busy.then(|| Flash {
         text: "Melissa is backing up or restoring. Try again when it's done.".into(),
         tone: Tone::Attention,
@@ -2059,13 +2304,17 @@ pub(super) async fn keep(
 pub(super) struct RestoreForm {
     #[serde(default)]
     app: String,
+    /// `latest` or a backup's Unix time from root's list.
+    #[serde(default)]
+    at: String,
     #[serde(default)]
     confirm: String,
 }
 
-/// `POST /ui/settings/backups/restore` (`app`, `confirm` = RESTORE): restore one app from its
-/// latest backup. The app must be one the last backup holds; root checks the name again and
-/// keeps the data it replaces for 7 days.
+/// `POST /ui/settings/backups/restore` (`app`, `at`, `confirm` = RESTORE): restore one app
+/// from a backup. The backup must be on root's list and hold the app (before the list is
+/// there: the latest backup, from the last run's report); root checks again and keeps the data
+/// it replaces for 7 days.
 pub(super) async fn restore(
     State(ui): State<Ui>,
     headers: HeaderMap,
@@ -2085,13 +2334,22 @@ pub(super) async fn restore(
     };
     let f = Facts::read(env);
     let app = form.app.trim();
-    let known = f.status.last_backup.as_ref().is_some_and(|r| {
-        r.items
-            .iter()
-            .any(|i| i.ok && !i.snapshots.is_empty() && i.item.strip_prefix("app:") == Some(app))
-    });
-    let refused = if !melissa_appspec::valid_app_name(app) || !known {
-        Some("Choose an app from the list.")
+    let at = parse_at(&f, &form.at);
+    let known = match (&at, &f.snapshots) {
+        (Err(()), _) => false,
+        (Ok(at), Some(_)) => f
+            .run(*at)
+            .is_some_and(|r| r.apps.iter().any(|a| a.name == app)),
+        (Ok(_), None) => f.status.last_backup.as_ref().is_some_and(|r| {
+            r.items.iter().any(|i| {
+                i.ok && !i.snapshots.is_empty() && i.item.strip_prefix("app:") == Some(app)
+            })
+        }),
+    };
+    let refused = if at.is_err() {
+        Some("Choose a backup from the list.")
+    } else if !melissa_appspec::valid_app_name(app) || !known {
+        Some("That backup doesn't hold this app. Choose another app or backup.")
     } else if form.confirm.trim() != RESTORE_WORD {
         Some("Type RESTORE to confirm.")
     } else if busy_flash(&f).is_some() {
@@ -2117,11 +2375,149 @@ pub(super) async fn restore(
         &ui,
         &[Request::RestoreApp {
             app: app.to_string(),
-            at: None,
+            at: at.ok().flatten(),
         }],
     )
     .err()
     .and_then(|()| failed_flash());
+    answer(
+        &ui,
+        &headers,
+        false,
+        ViewOpts {
+            flash,
+            ..ViewOpts::default()
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct RestoreAllForm {
+    #[serde(default)]
+    at: String,
+    #[serde(default)]
+    confirm: String,
+}
+
+/// Why a whole-device restore wasn't asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WholeRefused {
+    Confirm,
+    Choose,
+    Listing,
+    NoState,
+    Newer,
+    Busy,
+    Plug,
+}
+
+impl WholeRefused {
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Confirm,
+        Self::Choose,
+        Self::Listing,
+        Self::NoState,
+        Self::Newer,
+        Self::Busy,
+        Self::Plug,
+    ];
+
+    pub(crate) fn words(self) -> &'static str {
+        match self {
+            Self::Confirm => "Type RESTORE to confirm.",
+            Self::Choose => "Choose a backup from the list.",
+            Self::Listing => "Melissa is still reading the list of backups. Try again in a minute.",
+            Self::NoState => {
+                "That backup holds no copy of Melissa's settings, so it can't restore the whole device. Choose another."
+            }
+            Self::Newer => {
+                "A newer Melissa made that backup. Update this one first, or choose an older backup."
+            }
+            Self::Busy => "Melissa is backing up or restoring. Try again when it's done.",
+            Self::Plug => "Plug in the backup drive first.",
+        }
+    }
+
+    /// Its short name in a redirect (`?e=`): fixed words only, never what was typed.
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Confirm => "confirm",
+            Self::Choose => "choose",
+            Self::Listing => "listing",
+            Self::NoState => "no-state",
+            Self::Newer => "newer",
+            Self::Busy => "busy",
+            Self::Plug => "plug",
+        }
+    }
+}
+
+/// Why a whole-device restore can't be asked for now (Settings and the first-run page), or the
+/// backup to restore (`None`: the latest).
+pub(crate) fn check_restore_all(
+    f: &Facts,
+    confirm: &str,
+    at: &str,
+    release: &str,
+) -> Result<Option<i64>, WholeRefused> {
+    if confirm.trim() != RESTORE_WORD {
+        return Err(WholeRefused::Confirm);
+    }
+    let at = parse_at(f, at).map_err(|()| WholeRefused::Choose)?;
+    let run = f.run(at).ok_or(WholeRefused::Listing)?;
+    if let Some(why) = whole_refusal(run, release) {
+        return Err(why);
+    }
+    if busy_flash(f).is_some() {
+        return Err(WholeRefused::Busy);
+    }
+    if !f.backup_drive().is_some_and(|d| d.connected) || !f.set_up() {
+        return Err(WholeRefused::Plug);
+    }
+    Ok(at)
+}
+
+/// `POST /ui/settings/backups/restore-all` (`at`, `confirm` = RESTORE; password again): put the
+/// whole device back as it was in a backup on root's list. Root stops Melissa, keeps a 7-day
+/// safety copy, restores her settings, starts a fresh cluster and restores every app.
+pub(super) async fn restore_all(
+    State(ui): State<Ui>,
+    headers: HeaderMap,
+    Form(form): Form<RestoreAllForm>,
+) -> Response {
+    let Some(env) = ui.settings.parts().backups.as_ref() else {
+        return answer(
+            &ui,
+            &headers,
+            false,
+            ViewOpts {
+                flash: not_here(),
+                ..ViewOpts::default()
+            },
+        )
+        .await;
+    };
+    let f = Facts::read(env);
+    let release = ui.settings.parts().release.version.clone();
+    let at = match check_restore_all(&f, &form.confirm, &form.at, &release) {
+        Ok(at) => at,
+        Err(why) => {
+            return answer(
+                &ui,
+                &headers,
+                false,
+                ViewOpts {
+                    whole_error: Some(why.words().into()),
+                    ..ViewOpts::default()
+                },
+            )
+            .await;
+        }
+    };
+    let flash = ask(&ui, &[Request::RestoreAll { at }])
+        .err()
+        .and_then(|()| failed_flash());
     answer(
         &ui,
         &headers,
@@ -2287,6 +2683,7 @@ mod tests {
             scanning: false,
             key_waiting: false,
             stale: Vec::new(),
+            snapshots: None,
         }
     }
 

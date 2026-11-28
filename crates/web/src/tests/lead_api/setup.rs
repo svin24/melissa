@@ -70,19 +70,16 @@ async fn the_owner_goes_through_setup_and_members_never_see_it() {
     // A member can't choose.
     let (status, _, _) = go(&b, &b.member, "/ui/setup/start", "start=fresh").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    // Restore: shown, but not available yet (no backend to put a whole device back): every
-    // field disabled, the reason said, Start fresh offered.
+    // Restore: its page (here, not on the container install: said, Start fresh offered; the
+    // steps themselves are in `backups::first_run_restore_*`).
     let (status, h, _) = go(&b, &b.owner, "/ui/setup/start", "start=restore").await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(location(&h), "/setup/restore");
     let (status, _, page) = send(&b.app, as_get(&b.owner, "/setup/restore")).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        page.contains("fieldset class=\"plain-fieldset\" disabled"),
-        "{page}"
-    );
-    assert!(page.contains("comes in a later version") && page.contains("Start fresh instead"));
-    assert!(!page.contains("action=\"/ui/setup/restore\""));
+    assert!(page.contains("container install only"), "{page}");
+    assert!(page.contains("Start fresh instead"));
+    assert!(!page.contains("action=\"/ui/setup/restore/"));
     // Start fresh: on to Device, and Start isn't asked again.
     let (status, h, _) = go(&b, &b.owner, "/ui/setup/start", "start=fresh").await;
     assert_eq!(status, StatusCode::SEE_OTHER);
