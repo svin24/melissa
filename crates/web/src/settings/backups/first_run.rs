@@ -33,7 +33,8 @@ use serde::Deserialize;
 use super::{
     ask, check_restore_all, drive_name, list_if_missing, moment, rescan_if_old, run_facts,
     size_words, use_drive, whole_refusal, whole_restoring, BackupEnv, DriveRefused, Facts,
-    WholeRefused, PLAIN_FIELD, PLAIN_TICK, RESTORE_SHOWN_SECS, RESTORE_WORD,
+    WholeRefused, PLAIN_COMES_BACK, PLAIN_FIELD, PLAIN_FRESH, PLAIN_TICK, RESTORE_SHOWN_SECS,
+    RESTORE_WORD,
 };
 use crate::{
     components::{
@@ -351,32 +352,41 @@ fn backup_step(
         })
         .collect();
     let plain = !f.status.encrypted;
-    let what: [(&str, Markup); 5] = [
-        (
-            "Comes back",
-            html! { "Melissa\u{2019}s settings, people and chats, as they were then" },
-        ),
-        (
-            "Apps",
-            html! { "Afterwards: Melissa lists them and, once you say yes, installs each again with its data" },
-        ),
-        if plain {
+    let apps = (
+        "Apps",
+        html! { "Afterwards: Melissa lists them and, once you say yes, installs each again with its data" },
+    );
+    let tailscale = ("Tailscale", html! { "Needs signing in again" });
+    let what: Vec<(&str, Markup)> = if plain {
+        vec![
+            ("Comes back", html! { (PLAIN_COMES_BACK) }),
+            ("Starts fresh", html! { (PLAIN_FRESH) }),
+            apps,
+            ("Sign in", html! { "With the account you just made" }),
+            tailscale,
             (
-                "Sign in",
-                html! { "With the account you just made: from a backup that isn\u{2019}t encrypted, Melissa keeps this device\u{2019}s people, passwords and AI provider settings" },
-            )
-        } else {
+                "Kept",
+                html! { "A safety copy of this device\u{2019}s chats and files as they are now, for 7 days" },
+            ),
+        ]
+    } else {
+        vec![
+            (
+                "Comes back",
+                html! { "Melissa\u{2019}s settings, people and chats, as they were then" },
+            ),
+            apps,
             (
                 "Sign in",
                 html! { "With the owner password from then: the backup\u{2019}s accounts replace the one you just made" },
-            )
-        },
-        ("Tailscale", html! { "Needs signing in again" }),
-        (
-            "Kept",
-            html! { "A safety copy of this device\u{2019}s settings as they are now, for 7 days" },
-        ),
-    ];
+            ),
+            tailscale,
+            (
+                "Kept",
+                html! { "A safety copy of this device\u{2019}s settings as they are now, for 7 days" },
+            ),
+        ]
+    };
     html! {
         @if let Some(e) = error { (notice(e, Tone::Caution)) }
         @if rows.is_empty() {

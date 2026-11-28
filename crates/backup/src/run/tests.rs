@@ -739,6 +739,21 @@ fn backed_up<'a>(
     backed_up_with(root, engine, cluster, host, true)
 }
 
+/// State files of [`backed_up_with`] (below `/var/lib/melissa`): the first four are chats and
+/// files (an unencrypted restore brings them back), the rest start fresh.
+const PLAIN_FIXTURE: &[&str] = &[
+    "lead/transcript.jsonl",
+    "agents/d-1.a2/transcript.jsonl",
+    "threads/a__b.jsonl",
+    "files/boxes/box1/notes.txt",
+    "lead/backend.json",
+    "agents/registry.json",
+    "permissions.json",
+    "schedules.json",
+    "agent-users.json",
+    "work/lead/CLAUDE.md",
+];
+
 fn backed_up_with<'a>(
     root: &Path,
     engine: &'a FakeEngine,
@@ -747,9 +762,17 @@ fn backed_up_with<'a>(
     encrypted: bool,
 ) -> Device<'a> {
     device_fixture(root);
-    write(&root.join("var/lib/melissa/auth/users.json"), "people then");
     let etc = root.join("var/lib/melissa-container/etc-melissa");
-    write(&etc.join("providers.toml"), "[providers then]");
+    let changing = |when: &str| {
+        let state = root.join("var/lib/melissa");
+        write(&state.join("auth/users.json"), &format!("people {when}"));
+        write(&etc.join("providers.toml"), &format!("[providers {when}]"));
+        write(&etc.join("ui.toml"), &format!("[ui {when}]"));
+        for f in PLAIN_FIXTURE {
+            write(&state.join(f), &format!("{f} {when}"));
+        }
+    };
+    changing("then");
     for app in ["notes", "wiki"] {
         write(
             &volume_path(root, app).join("data.txt"),
@@ -779,8 +802,7 @@ fn backed_up_with<'a>(
     }
     d.handle(&Request::Run).unwrap();
     // Afterwards: the device changes, and one app is not on the (fresh) cluster.
-    write(&root.join("var/lib/melissa/auth/users.json"), "people now");
-    write(&etc.join("providers.toml"), "[providers now]");
+    changing("now");
     write(&root.join("var/lib/melissa/device.json"), "dev-2");
     write(&volume_path(root, "notes").join("data.txt"), "notes v2");
     cluster.apps.borrow_mut().remove("wiki");
@@ -925,15 +947,46 @@ fn an_unencrypted_backup_needs_a_yes_and_never_brings_sign_ins() {
     assert!(report.items[0]
         .message
         .as_deref()
-        .is_some_and(|m| m.contains("kept its people")));
-    // The rest of the state is the backup's; the sign-ins and providers are this device's.
-    assert_eq!(read(&root.join("var/lib/melissa/device.json")), "dev-1");
-    assert_eq!(
-        read(&root.join("var/lib/melissa/auth/users.json")),
-        "people now"
-    );
+        .is_some_and(|m| m.contains("only the chats and files")));
+    // Only chats and files are the backup's (PLAN Q113 (e)); everything else is this
+    // device's: sign-ins, providers, permissions, schedules, agents, device settings.
+    let state = root.join("var/lib/melissa");
+    for (i, f) in PLAIN_FIXTURE.iter().enumerate() {
+        let want = if i < 4 { "then" } else { "now" };
+        assert_eq!(read(&state.join(f)), format!("{f} {want}"), "{f}");
+    }
+    assert_eq!(read(&state.join("device.json")), "dev-2");
+    assert_eq!(read(&state.join("auth/users.json")), "people now");
     let etc = root.join("var/lib/melissa-container/etc-melissa");
     assert_eq!(read(&etc.join("providers.toml")), "[providers now]");
+    assert_eq!(read(&etc.join("ui.toml")), "[ui now]");
+    // Every conversation whose chat came back counts as tainted.
+    for conv in ["lead", "agents/d-1.a2"] {
+        assert!(
+            state.join(conv).join(super::TAINT_MARKER).is_file(),
+            "{conv}"
+        );
+    }
+    // What it replaced is kept as a safety copy (the chats as they were on this device).
+    let copies: Vec<PathBuf> = std::fs::read_dir(state.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().contains("melissa.pre-restore-"))
+        .collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(
+        read(&copies[0].join("lead/transcript.jsonl")),
+        "lead/transcript.jsonl now"
+    );
+    // etc-melissa is untouched: no safety copy of it.
+    assert!(!std::fs::read_dir(etc.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .any(|e| e
+            .file_name()
+            .to_string_lossy()
+            .contains("etc-melissa.pre-restore-")));
     // The list for re-installing says the backups aren't encrypted.
     let list = crate::reinstall::load_reinstall(&d.status_dir())
         .unwrap()
@@ -944,10 +997,12 @@ fn an_unencrypted_backup_needs_a_yes_and_never_brings_sign_ins() {
     let (root, engine, cluster, host) = harness("restore-all-sealed");
     let d = backed_up(&root, &engine, &cluster, &host);
     assert!(d.restore_all(None, false, "owner").error.is_none());
-    assert_eq!(
-        read(&root.join("var/lib/melissa/auth/users.json")),
-        "people then"
-    );
+    let state = root.join("var/lib/melissa");
+    assert_eq!(read(&state.join("auth/users.json")), "people then");
+    for f in PLAIN_FIXTURE {
+        assert_eq!(read(&state.join(f)), format!("{f} then"), "{f}");
+    }
+    assert!(!state.join("lead").join(super::TAINT_MARKER).exists());
 }
 
 /// The state is downloaded and checked before anything stops: a backup whose state holds a

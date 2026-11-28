@@ -1945,14 +1945,19 @@ Roadmap (rough, phases may overlap):
     Melissa's settings in the clear: said in the Encryption step's warning (2026-11-28). Restore
     review fixes (2026-11-28, built): adopt never lowers encryption from the drive's marker (a typed
     key with an "unencrypted" marker, or an unencrypted drive on an encrypted device, is refused; the
-    key file is never deleted); a whole restore from unencrypted backups needs an explicit tick and
-    leaves out `auth/` and `providers.toml` (the owner keeps their sign-in); the state is staged,
-    checked (no symlinks or special files) and normalised (owners, modes, no setuid/setgid) before
-    anything stops; Tailscale is logged out only once the state is in; a failed second directory
-    swap rolls the first back; `snapshots.json` names its repository and "latest" is one rule on
-    both sides. Open: whether an unencrypted whole restore should also leave out other state an
-    attacker could plant (agents' settings, schedules); today only sign-ins and provider settings
-    are left out, as asked. (f) A periodic `restic check` and telling
+    key file is never deleted); a whole restore from unencrypted backups needs an explicit tick;
+    the state is staged, checked (no symlinks or special files) and normalised (owners, modes, no
+    setuid/setgid) before anything stops; Tailscale is logged out only once the state is in; a
+    failed second directory swap rolls the first back; `snapshots.json` names its repository and
+    "latest" is one rule on both sides. **Decided 2026-11-28 (owner), built:** a whole restore
+    from an unencrypted backup brings back only chats, files and app data (an allowlist,
+    `inventory::PLAIN_RESTORED`; app data per app through the confirmed re-install). Agent
+    permissions, schedules, agent settings and the registry's grants, agent-users, device settings
+    (`server.toml`, `ui.toml`, `tailscale.toml`, `app-access.toml`, the cluster setting), sign-ins
+    and providers start fresh (this device's stay); nothing from the drive may grant an agent new
+    powers. Restored conversations are marked tainted. Open: helpers' chats come back under their
+    agent ids, but the helpers themselves don't (the registry starts fresh), so on a new device
+    those chats aren't reachable from the UI until a way to adopt them is designed. (f) A periodic `restic check` and telling
     the owner when backups fail or are overdue. (g) Nix packaging of the root unit (container only
     today). (h) Offsite (M4): a second repository on a VPS (rest-server or sftp) with the same engine.
     (i) Q112 (d): whether backups should keep rotated transcript files. (j) From

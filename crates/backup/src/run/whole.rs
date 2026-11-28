@@ -23,8 +23,10 @@
 //!    offer re-installing (`reinstall.json`).
 //! 8. [`STEP_DONE`].
 //!
-//! From backups that aren't encrypted, the people, passwords and sessions and the AI provider
-//! settings are left out ([`crate::inventory::PLAIN_LEFT_OUT`]): this device keeps its own.
+//! From backups that aren't encrypted only the chats and files come back
+//! ([`crate::inventory::PLAIN_RESTORED`], an allowlist; owner decision 2026-11-28, PLAN Q113
+//! (e)): everything else is this device's, and nothing from the drive gives an agent new
+//! powers.
 //!
 //! A run killed in the middle leaves [`MARKER_FILE`]: the next start of the unit starts
 //! Melissa again and records the restore as cut short.
@@ -227,8 +229,9 @@ impl Device<'_> {
             .collect();
         if !config.encrypted {
             notes.push(
-                "the backups aren't encrypted: this device kept its people, passwords and \
-                 AI provider settings"
+                "the backups aren't encrypted: only the chats and files came back; sign-ins, \
+                 providers, agents, permissions, schedules and device settings are this \
+                 device's"
                     .into(),
             );
         }

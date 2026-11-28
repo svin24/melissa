@@ -2442,7 +2442,11 @@ pub(super) struct RestoreAllForm {
 /// The tick a whole restore from backups that aren't encrypted needs.
 pub(crate) const PLAIN_FIELD: &str = "unencrypted";
 /// Its words.
-pub(crate) const PLAIN_TICK: &str = "This backup isn\u{2019}t encrypted, so anyone who had the drive could have changed it. Restore it anyway. Melissa keeps the people, passwords and sign-ins she has now, and her AI provider settings.";
+pub(crate) const PLAIN_TICK: &str = "This backup isn\u{2019}t encrypted, so anyone who had the drive could have changed it. Restore only its chats and files.";
+/// What a whole restore from backups that aren't encrypted brings back (PLAN Q113 (e)).
+pub(crate) const PLAIN_COMES_BACK: &str = "Chats and files, as they were in that backup. Each app\u{2019}s data comes back when you install it again";
+/// What starts fresh instead (stays as it is on this device).
+pub(crate) const PLAIN_FRESH: &str = "Sign-ins, AI providers, agents and their permissions, schedules and device settings. Melissa keeps this device\u{2019}s, because anyone who had the drive could have changed them";
 
 /// Why a whole-device restore wasn't asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

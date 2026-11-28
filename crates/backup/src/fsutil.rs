@@ -265,7 +265,8 @@ pub(crate) fn is_mount_point(path: &Path) -> Result<bool, BackupError> {
 
 /// Put the restored `src` in place of `dst`, keeping what was there as a safety copy
 /// ([`pre_restore_path`] with `stamp`; never removing an older one). Returns the safety copy,
-/// when there was something to keep. `keep`: names directly inside `dst` that stay as they are
+/// when there was something to keep. `keep`: paths inside `dst` (names, or `a/b` relative
+/// paths) that stay as they are
 /// on this device (moved over into the restored copy first, when it has none). Both on one
 /// file system: a rename, never a copy.
 pub(crate) fn swap_in(
@@ -319,7 +320,13 @@ pub(crate) fn swap_in_tracked(
             for k in keep {
                 let (from, to) = (dst.join(k), src.join(k));
                 if from.symlink_metadata().is_ok() && to.symlink_metadata().is_err() {
-                    if let Err(e) = std::fs::rename(&from, &to) {
+                    // A kept path may be deeper than a name (an unencrypted restore keeps
+                    // `lead/backend.json` beside the restored chats): its directories first.
+                    let made = match to.parent() {
+                        Some(p) => std::fs::create_dir_all(p),
+                        None => Ok(()),
+                    };
+                    if let Err(e) = made.and_then(|()| std::fs::rename(&from, &to)) {
                         put_back(&moved);
                         return Err(io(format!("keeping {}", from.display()))(e));
                     }
@@ -556,6 +563,32 @@ mod tests {
         let s = swap_in_tracked(&src, &fresh, &[], "x").unwrap();
         swap_back(&fresh, &s).unwrap();
         assert!(!fresh.exists());
+    }
+
+    /// An unencrypted restore keeps deeper paths (`lead/backend.json` beside restored chats),
+    /// and undoing it puts them back too.
+    #[test]
+    fn deeper_kept_paths_move_over_and_back() {
+        let d = scratch("swap-deep");
+        let (src, dst) = (d.join("restored"), d.join("live"));
+        std::fs::create_dir_all(src.join("lead")).unwrap();
+        std::fs::create_dir_all(dst.join("lead")).unwrap();
+        std::fs::create_dir_all(dst.join("agents/a1")).unwrap();
+        std::fs::write(src.join("lead/transcript.jsonl"), "backup").unwrap();
+        std::fs::write(dst.join("lead/transcript.jsonl"), "live").unwrap();
+        std::fs::write(dst.join("lead/backend.json"), "mine").unwrap();
+        std::fs::write(dst.join("agents/a1/session.json"), "s").unwrap();
+        let keep = ["lead/backend.json", "agents/a1/session.json"];
+        let s = swap_in_tracked(&src, &dst, &keep, &stamp(1_795_835_400)).unwrap();
+        assert_eq!(s.moved, keep);
+        let read = |p: &str| std::fs::read_to_string(dst.join(p)).unwrap();
+        assert_eq!(read("lead/transcript.jsonl"), "backup");
+        assert_eq!(read("lead/backend.json"), "mine");
+        assert_eq!(read("agents/a1/session.json"), "s");
+        swap_back(&dst, &s).unwrap();
+        assert_eq!(read("lead/transcript.jsonl"), "live");
+        assert_eq!(read("lead/backend.json"), "mine");
+        assert_eq!(read("agents/a1/session.json"), "s");
     }
 
     #[test]

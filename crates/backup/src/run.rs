@@ -43,6 +43,9 @@ pub const STATE_TAG: &str = "item:state";
 pub const K3S_TAG: &str = "item:k3s";
 pub const FILES_TAG: &str = "part:files";
 pub const DUMP_TAG: &str = "part:dump";
+/// The agent's mark of a tainted conversation (`melissa_agent`'s `TAINT_MARKER`, beside its
+/// `session.json`): any content; only a fresh start removes it.
+pub const TAINT_MARKER: &str = "tainted";
 /// Adopt's refusals that keep encryption on (the drive's marker is never trusted to turn it
 /// off).
 pub const UNENCRYPTED_WITH_KEY: &str = "a recovery key was entered, but the backups on this \
@@ -1072,8 +1075,9 @@ impl<'a> Device<'a> {
     /// anything on the device changes (the snapshot is untrusted): every part a directory
     /// inside the staging area, normalised ([`fsutil::normalise_tree`]: owned as the live
     /// directory under `into` is, no setuid/setgid, no symlinks or devices inside). `plain`:
-    /// the backups aren't encrypted, so the sign-ins and AI provider settings
-    /// ([`inventory::PLAIN_LEFT_OUT`]) are left out of it: this device keeps its own.
+    /// the backups aren't encrypted, so only the chats and files are taken
+    /// ([`inventory::PLAIN_RESTORED`]; their conversations marked tainted) and a state
+    /// directory with none of them isn't staged at all: everything else stays this device's.
     pub(crate) fn stage_state(
         &self,
         at_time: Option<i64>,
@@ -1089,6 +1093,10 @@ impl<'a> Device<'a> {
             self.engine.restore(&repo, &snap.id, &staging)?;
             let mut parts = Vec::new();
             for dir in inventory::BACKUP_STATE {
+                if plain && !inventory::plain_restores_any(dir) {
+                    // Nothing in it comes from an unencrypted backup: left as it is.
+                    continue;
+                }
                 let src = at(&staging, at(&self.root, dir));
                 match src.symlink_metadata() {
                     Err(_) => continue,
@@ -1101,8 +1109,14 @@ impl<'a> Device<'a> {
                 }
                 fsutil::inside(&staging, &src)?;
                 if plain {
-                    for name in inventory::plain_left_out(dir) {
-                        fsutil::remove_any(&src.join(name))?;
+                    // Only the allowlist (chats and files) stays; each conversation whose
+                    // chat comes back is marked tainted (the drive could have been changed).
+                    let failed = |e: std::io::Error| {
+                        BackupError::Invalid(format!("reading the restored {dir}: {e}"))
+                    };
+                    inventory::plain_prune(dir, &src).map_err(failed)?;
+                    for conv in inventory::plain_conversations(dir, &src).map_err(failed)? {
+                        fsutil::write_atomic(&conv.join(TAINT_MARKER), b"", 0o600, false)?;
                     }
                 }
                 let (uid, gid) = expected_owner(&at(into, dir));
@@ -1136,21 +1150,33 @@ impl<'a> Device<'a> {
         let mut done: Vec<(PathBuf, fsutil::Swapped)> = Vec::new();
         for (src, dir) in &staged.parts {
             let dst = at(into, dir);
-            let mut keep = inventory::kept_names(dir);
+            let mut keep: Vec<String> = inventory::kept_names(dir)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
             if staged.plain {
-                keep.extend(inventory::plain_left_out(dir));
+                // Everything but the chats and files stays this device's.
+                let kept = inventory::plain_kept(dir, &dst)
+                    .map_err(|e| BackupError::Invalid(format!("reading {}: {e}", dst.display())));
+                match kept {
+                    Ok(k) => {
+                        for k in k {
+                            if !keep.contains(&k) {
+                                keep.push(k);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        undo_swaps(&done);
+                        return Err(e);
+                    }
+                }
             }
+            let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
             match fsutil::swap_in_tracked(src, &dst, &keep, &stamp) {
                 Ok(s) => done.push((dst, s)),
                 Err(e) => {
-                    for (dst, s) in done.iter().rev() {
-                        if let Err(r) = fsutil::swap_back(dst, s) {
-                            tracing::error!(
-                                "backup: {} not put back after a failed restore: {r}",
-                                dst.display()
-                            );
-                        }
-                    }
+                    undo_swaps(&done);
                     return Err(e);
                 }
             }
@@ -1326,6 +1352,18 @@ impl StagedState {
     pub(crate) fn clean(&self) {
         if let Err(e) = fsutil::remove_any(&self.staging) {
             tracing::warn!("backup: {e}");
+        }
+    }
+}
+
+/// Undo the state swaps of a restore that failed part way (newest first).
+fn undo_swaps(done: &[(PathBuf, fsutil::Swapped)]) {
+    for (dst, s) in done.iter().rev() {
+        if let Err(r) = fsutil::swap_back(dst, s) {
+            tracing::error!(
+                "backup: {} not put back after a failed restore: {r}",
+                dst.display()
+            );
         }
     }
 }
