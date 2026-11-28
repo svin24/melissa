@@ -82,6 +82,9 @@ noticeable: history, counters, logins to providers), **cache** (rebuilt or re-fe
 | `work/lead/task-<n>/mcp.json` | per-task MCP config with a session token | server | the agent CLI | no | written once per task | — | no |
 | `acp-registry.json` | cached public ACP registry | server (Settings → Providers → Add) | server | no | atomic | — | cache |
 | `egress/`, `tmp/` | sockets, scratch (only when there is no `$XDG_RUNTIME_DIR`) | server | server | — | — | — | no |
+| `attention.json` | JSON: open Needs attention items, dismissals, what was notified, resolved history, providers seen signed in | server (the watcher, about once a minute; Dismiss) | server, UI (/attention, the status item) | yes (key) | atomic | not saved over (read if it can be, else starts empty); items still computed and shown, dismissals last until a restart | should (dismissals and history; rebuilt by the next check) |
+| `push/vapid.pk8` | this Melissa's VAPID P-256 key (PKCS#8, 0600, made at first use) | server | server (Web Push) | no (raw key) | atomic | read | no (a new key means each browser turns notifications on again) |
+| `push/subscriptions.json` | JSON: the browsers that turned notifications on, per person | server (Settings → Account) | server (Web Push) | yes (key) | atomic | read-only: notifications still sent, turning on or off fails | should |
 | `comb.json`, `bees/`, `queen/` | old names, moved once at start (`melissa_agent::migrate`) | — | migration | — | — | — | must while they exist |
 
 ### `<data>`

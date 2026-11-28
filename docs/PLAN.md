@@ -703,6 +703,18 @@ Kept separate from the container-first text above on purpose (two tracks, two au
   service no longer knows (404/410) is forgotten; a removed person's browsers too. Crypto is `ring` (already in the
   build through rustls). Web Push needs a secure context: over plain HTTP from another device the row says to turn
   on HTTPS (Settings → Tailscale).
+- **Needs attention (owner-approved design 2026-11-28, Penpot "Draft — Needs attention & alerts"; built,
+  `crates/web/src/attention.rs`):** the section bar's first item is a status dot (grey: nothing open; honey with
+  the count: warnings; red: something broken) linking to `/attention`. Each item is one plain sentence and one
+  action; only past events (a failed backup, a failed update, an install refused for space) can be dismissed,
+  ongoing problems leave when fixed. Approvals waiting are listed there too and open their chat. A watcher in the
+  server checks about once a minute: providers seen signed in that lost their sign-in (red; their agents show
+  "Sign-in expired" in the sidebar), failing apps, the system disk (honey under 15 % or 20 GiB free, red under 5 %
+  or 5 GiB, the smaller of each pair; binary units like the rest of Melissa), backups (failed, more than 8 days
+  overdue, drive not connected, recovery key not confirmed), updates (held after a failed start, a failed update,
+  `datastore_error`) and installs `deploy_app` refused for space (Q36). State in `<state>/attention.json`. Items are
+  the owner's: members see approvals only and a grey dot. New items (and still-open ones every six hours) go to the
+  owners' browsers through Web Push above. Open items: Q115.
 
 ## 6b. Clients (later)
 
@@ -1877,3 +1889,13 @@ Roadmap (rough, phases may overlap):
     field choosing it, what happens when the drive is unplugged (the app stops; Needs attention says
     "<app> stopped: <drive> isn't connected"), backups of data on that drive, and moving an existing
     app's data later ("smart placement", post-MVP).
+115. Needs attention, open items (2026-11-28; section 6 "Needs attention"). (a) "Open Backups" links to
+    `/settings/backups`, which isn't built (Q113 (c)). (b) The design says GB; Melissa shows binary units,
+    so the thresholds are 20 GiB and 5 GiB: owner to confirm. (c) "Sign-in expired" means the provider CLI's
+    sign-in is gone (no login file) after Melissa saw it signed in once; an expired token that still has its
+    file isn't detected yet. (d) `update_app` doesn't check disk space yet (only `deploy_app`).
+    (e) On phones Dismiss is the close icon (with its words for screen readers), not the word. (f) Approval
+    rows read "<agent> asks: <action>" (the existing approval words), not "<agent> wants to ...". (g)
+    `/approvals` stays as the full card list (links from Apps and the resolve redirects go there);
+    whether to fold it into `/attention` later. (h) Chat events (a finished turn, an approval waiting) are
+    not pushed yet (Q83).
