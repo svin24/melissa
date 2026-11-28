@@ -11,6 +11,8 @@ melissa-agent = { workspace = true }
 melissa-appspec = { workspace = true }
 melissa-cluster = { workspace = true }
 melissa-settings = { workspace = true }
+# A backup's release against this one (YY.MM.N, -beta.K, -edge.C: SemVer precedence).
+melissa-version = { workspace = true }
 # Secret values in the app export (base64, as Kubernetes stores them). Already in the build.
 base64 = { workspace = true }
 # Times of runs and the schedule in the device's zone. Already in the build (scheduled jobs).
@@ -22,6 +24,11 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+# Tests capture the journal output to check the recovery key never appears in it. Already in the
+# build (the server's logging).
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

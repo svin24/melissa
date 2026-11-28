@@ -1899,17 +1899,84 @@ Roadmap (rough, phases may overlap):
     the host's own data disks are `in_use`; uninstall `--purge` stops while a drive is mounted. Still to verify on
     real hardware: the automount triggered from inside the container, udisks's eject beside Melissa's
     mount, exFAT/NTFS with restic. Open: whether a copied drive plugged in beside the backup drive
-    (same UUID) needs more than the refusal at adoption; a page-side "safely remove". (c) Settings UI: set up (encryption on by
-    default, the recovery key shown once with "I have written it down" → `ack-key`), schedule, retention,
-    last run per item, restore one app (pick a run). (d) First-run "restore this device": enter the key,
-    `adopt`, `restore_state`, redeploy each app from its backed-up spec, restore it; whether to offer the
-    raw k3s rollback there. (e) Unencrypted backups still hold k3s's keys (the raw snapshot) and
-    Melissa's settings in the clear: say so plainly in the UI. (f) A periodic `restic check` and telling
+    (same UUID) needs more than the refusal at adoption; a page-side "safely remove". (c) ~~Settings UI~~ Built 2026-11-28 (Settings → Backups, owner design "Draft — Backups"): the
+    3-step setup (drive from `drives.json` → `backup-drive-use-<uuid>`; encryption on by default, `config.json`
+    + `init`, the key shown once with Copy and Download, "I saved the recovery key" → `ack-key`; schedule
+    and keep → `config.json` + `run`), the status (last backup, next, Back up now, each app's mode and
+    result, drive away, waiting for the drive), the schedule, and Restore one app from the latest backup
+    (typed word RESTORE, password again, the 7-day safety copy said). The key appears after root's `init`
+    (the board shows it at once). **Restore everything** and **picking an older backup** are built too
+    (2026-11-28): a Backup select ("The latest backup", then each run on root's list; one a newer Melissa
+    made can't be chosen) for both restores, the time checked against `snapshots.json` and the app against
+    that run; Restore everything takes RESTORE and the password, refuses a run without Melissa's state or
+    from a newer release, says that apps come back after one more confirmation (below), and follows root's steps while
+    Melissa restarts. The page asks `list` when a device that has backed up has no list yet. Root's side of
+    both is built since 2026-11-28: the `list` request writes
+    `snapshots.json` (runs newest first, with the release, complete or not, apps and sizes; also after
+    every run and adoption; the server reads it with `load_snapshots`, which drops runs that fail its
+    checks), and `restore-all[@t]` restores the whole device (design doc, "Restore flows"). Also open: the restore
+    report doesn't name the app (the page says "the restore finished"), no progress in bytes (the
+    progress bar is indeterminate), sizes are bytes added per run, not totals per app. (d) First-run
+    "restore this device": the setup's new first step (Start fresh / Restore from a backup) is built, and
+    so is the Restore page (`/setup/restore`, `settings/backups/first_run.rs`, 2026-11-28): Drive (radio
+    rows, the host's `backup-drive-use-<uuid>`, Cancel), Key (typed into `adopt.json`; root's
+    `last_adopt` in fixed words, the button off while rate limited), Backup (radio rows from
+    `snapshots.json`, RESTORE typed), Restore (`restore-all@<t>`, root's steps; the poll reloads the page
+    on a new stage and meets the sign-in page once Melissa is back) and Check (each part of the report;
+    app names from the backup shown only when valid). Owner only, every POST needs the password again,
+    refusals travel as fixed codes. "Start fresh instead" stays offered until the restore starts. Root's
+    side built 2026-11-28: `adopt.json` (target + the key as typed, written 0600,
+    removed as root reads it, never held; 5 wrong keys in 15 minutes and further tries wait; outcome in
+    `status.json` `last_adopt`), `list`, and `restore-all[@t]` (stops Melissa, Tailscale and k3s as the
+    factory reset does, `restore_state`, k3s's directory moved aside for 7 days, cluster and Tailscale
+    identity removed, k3s and the server started again whatever failed, then each app of the run).
+    **Redeploying the apps: decided 2026-11-28 (owner), Option A, built.** (1) Root checks each
+    backed-up app it finds missing on the fresh cluster: only that app's `app.json` is read from the run
+    (`BackupEngine::read_file`, at most 1 MiB), then the same checks as `AppExport::parse` (strict parse,
+    names and paths) plus the spec's own parse (`melissa_backup::reinstall::entry_of`). (2) Root writes
+    the checked list to the status directory (`reinstall.json`, 0640: name, spec, agent, the person it
+    was installed for; apps that fail a check are listed as left out, never offered). (3) The server
+    shows ONE confirmation for the whole list ("Re-install these N apps: …?", Settings → Backups and
+    the first-run Check step; `POST /ui/settings/backups/reinstall?list=<created>`, owner, the password
+    again, RESTORE typed), with each app's spec in a deploy confirmation's words (isolation, network
+    grants, the restore command). From backups that aren't encrypted, each app with isolation
+    `standard` needs its own tick or is left out. (4) On yes each app goes through the normal deploy
+    path (`melissa_cluster::Reinstaller`: `deploy_app`'s `Deployer`, always as the owner who confirmed,
+    with the spec's checks, isolation/gVisor, ports and the disk check); the agent and the person from
+    the backup are kept only when they exist after the state restore, otherwise the workspace is the
+    owner's and it is installed for the owner. The person only sets the ownership annotation, never
+    who deploys. (5) Once the app's
+    volumes are bound the server asks `restore-<app>@<t>` and waits for root's report. (6) One app after
+    another, each row with its progress and outcome in fixed words; a failure on one app never stops
+    the others. The list is offered for 7 days. Open: the job state is in memory (a server restart
+    mid-list shows the list again for the apps still missing), and the wait for bound volumes is 10
+    minutes. Also open: an app named `all` can't be restored by request (`restore-all` is
+    the whole device; root by hand can); whole-device restore checked with fakes and real restic, not yet
+    in the container (systemctl from the backup unit, unmounts, k3s coming up fresh); the 7-day safety
+    copies outside k3s (`/var/lib/melissa.pre-restore-*`, `etc-melissa.pre-restore-*`,
+    `/var/lib/rancher/k3s.pre-restore-*`) survive a factory reset until they expire. Whether to offer the
+    raw k3s rollback there is open. Security when it is built: it sits after the claim today (the setup code was
+    proven at /claim); if it moves before the claim it must take the setup code as well as the key, and
+    every name from the backup (apps, paths) is checked before use (PAIRING research source #11, Home
+    Assistant's backup path traversal). (e) Unencrypted backups still hold k3s's keys (the raw snapshot) and
+    Melissa's settings in the clear: said in the Encryption step's warning (2026-11-28). Restore
+    review fixes (2026-11-28, built): adopt never lowers encryption from the drive's marker (a typed
+    key with an "unencrypted" marker, or an unencrypted drive on an encrypted device, is refused; the
+    key file is never deleted); a whole restore from unencrypted backups needs an explicit tick and
+    leaves out `auth/` and `providers.toml` (the owner keeps their sign-in); the state is staged,
+    checked (no symlinks or special files) and normalised (owners, modes, no setuid/setgid) before
+    anything stops; Tailscale is logged out only once the state is in; a failed second directory
+    swap rolls the first back; `snapshots.json` names its repository and "latest" is one rule on
+    both sides. Open: whether an unencrypted whole restore should also leave out other state an
+    attacker could plant (agents' settings, schedules); today only sign-ins and provider settings
+    are left out, as asked. (f) A periodic `restic check` and telling
     the owner when backups fail or are overdue. (g) Nix packaging of the root unit (container only
     today). (h) Offsite (M4): a second repository on a VPS (rest-server or sftp) with the same engine.
     (i) Q112 (d): whether backups should keep rotated transcript files. (j) From
-    `docs/design/STATE-INVENTORY-2026-11-28.md` "For the backup feature", not done yet: record the Melissa
-    release with the state snapshot and refuse a restore into an older image; and the state copy is taken
+    `docs/design/STATE-INVENTORY-2026-11-28.md` "For the backup feature": ~~record the Melissa release with
+    the state snapshot and refuse a restore into an older image~~ done 2026-11-28 (tag
+    `melissa-version:<release>` on every snapshot of a run, the release the Updates page shows;
+    `restore-all` refuses a newer one, allows an unknown one and says so); not done yet: the state copy is taken
     while the server runs (every store writes whole files atomically, so files may be of different moments,
     never half written): stop the server or hold its store locks for the copy?
 114. Install on another drive (owner approved the design 2026-11-28: Penpot "Draft — Disk space"; not built).
@@ -1950,8 +2017,8 @@ Roadmap (rough, phases may overlap):
     StrictForwardPorts fix instead. ufw is reported as "can't tell" (whether its routed policy drops
     podman's ports isn't worked out). (c) Members' "Ask <owner>" action (a request to the owner) isn't built:
     their remote topic says to ask, with no button. (d) No Needs attention item links to Help yet (each keeps
-    its one action); `help_topic_href` is there for when one should. (e) "Open Backups" goes to
-    `/settings/backups`, not built yet (Q115a). (f) Decided after review (2026-11-28): the log part is an
+    its one action); `help_topic_href` is there for when one should. (e) Done: "Open Backups" goes to
+    `/settings/backups`, which exists now (tested from Help's backup topic). (f) Decided after review (2026-11-28): the log part is an
     allowlist, not a filter. Only WARN and ERROR, built from the event's fields (a tracing layer), never
     its text; field values only for safe kinds (status, count, elapsed, port, state, ...) and only numbers,
     durations or one short lower-case word; the message only for Melissa's own events whose text ships in

@@ -35,7 +35,7 @@ pub struct Section {
 }
 
 /// The Settings sections, in order and grouped. Add new ones here (and a route in `mod.rs`).
-pub const SECTIONS: [Section; 15] = [
+pub const SECTIONS: [Section; 16] = [
     Section {
         href: "/settings/providers",
         label: "Providers",
@@ -84,6 +84,13 @@ pub const SECTIONS: [Section; 15] = [
         group: "System",
         icon: Glyph::Hexagon,
         keywords: "Apps open to This device Tailnet Home network",
+    },
+    Section {
+        href: super::backup_pages::BACKUPS_URL,
+        label: "Backups",
+        group: "System",
+        icon: Glyph::History,
+        keywords: "Backups back up now drive encryption recovery key schedule keep restore",
     },
     Section {
         href: TAILSCALE_URL,
@@ -1990,8 +1997,11 @@ pub fn reset_region(v: &ResetView) -> Markup {
                     html! {},
                     Some(danger_confirm(&DangerConfirm {
                         label: LABEL,
-                        erased: melissa_settings::factory_reset::ERASED,
-                        kept: melissa_settings::factory_reset::KEPT,
+                        facts: &[
+                            ("Erased", melissa_settings::factory_reset::ERASED),
+                            ("Kept", melissa_settings::factory_reset::KEPT),
+                        ],
+                        fields: None,
                         word: &v.word,
                         action: "/ui/settings/reset",
                         target: RESET_ID,

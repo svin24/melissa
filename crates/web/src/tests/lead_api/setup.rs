@@ -56,13 +56,35 @@ fn location(h: &HeaderMap) -> &str {
 async fn the_owner_goes_through_setup_and_members_never_see_it() {
     let b = setup_box("setup-flow", true, false);
 
-    // Nothing done: the owner's home and chat go to the first step.
+    // Nothing done: the owner's home and chat go to Start (fresh or from a backup).
     for uri in ["/", "/chat", "/chat?draft=hi"] {
         let (status, h, _) = send(&b.app, as_get(&b.owner, uri)).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{uri}");
-        assert_eq!(location(&h), "/setup/device", "{uri}");
+        assert_eq!(location(&h), "/setup/start", "{uri}");
     }
     let (_, h, _) = send(&b.app, as_get(&b.owner, "/setup")).await;
+    assert_eq!(location(&h), "/setup/start");
+    let (status, _, page) = send(&b.app, as_get(&b.owner, "/setup/start")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Start fresh") && page.contains("Restore from a backup"));
+    // A member can't choose.
+    let (status, _, _) = go(&b, &b.member, "/ui/setup/start", "start=fresh").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Restore: its page (here, not on the container install: said, Start fresh offered; the
+    // steps themselves are in `backups::first_run_restore_*`).
+    let (status, h, _) = go(&b, &b.owner, "/ui/setup/start", "start=restore").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location(&h), "/setup/restore");
+    let (status, _, page) = send(&b.app, as_get(&b.owner, "/setup/restore")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("container install only"), "{page}");
+    assert!(page.contains("Start fresh instead"));
+    assert!(!page.contains("action=\"/ui/setup/restore/"));
+    // Start fresh: on to Device, and Start isn't asked again.
+    let (status, h, _) = go(&b, &b.owner, "/ui/setup/start", "start=fresh").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location(&h), "/setup/device");
+    let (_, h, _) = send(&b.app, as_get(&b.owner, "/chat")).await;
     assert_eq!(location(&h), "/setup/device");
 
     // A member goes straight to the chat and can't use setup.

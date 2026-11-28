@@ -59,7 +59,13 @@ pub use front::{serve, Front};
 /// Where a page (a Needs attention item, an agent's answer) links for help with one of Settings →
 /// Help's topics: `/settings/help?topic=<id>#help-<id>`.
 pub use settings::help::{topic_href as help_topic_href, TOPICS as HELP_TOPICS};
-pub use settings::{Catalog, CheckFn, ProbeFn, ProbeRequest, Settings, SettingsParts};
+pub use settings::{
+    backups::{
+        reinstall::{AppReinstall, ReinstallFuture, ReinstallTiming, Reinstalls},
+        BackupEnv,
+    },
+    Catalog, CheckFn, ProbeFn, ProbeRequest, Settings, SettingsParts,
+};
 pub use setup_password::{RevealedPassword, SetupError, SetupPasswords, SetupState};
 
 use components::Tone;
@@ -666,6 +672,7 @@ mod tests {
         mod apps;
         mod attention;
         mod auth;
+        mod backups;
         mod details;
         mod help;
         mod mobile;
@@ -1023,6 +1030,10 @@ mod tests {
             tailscale: Option<melissa_settings::tailscale::TailscaleControl>,
             /// First-run setup on (its own tests; the others open the chat directly).
             onboarding: bool,
+            /// Settings → Backups with its directories under `dir` (its own tests).
+            backups: bool,
+            /// Re-installing a whole restore's apps (Backups' tests; shared with the test).
+            reinstalls: crate::Reinstalls,
             /// Needs attention (in memory; its tests give it sources).
             attention: crate::attention::Attention,
             /// Web Push (the Account row's tests).
@@ -1049,6 +1060,8 @@ mod tests {
                     setup: None,
                     tailscale: None,
                     onboarding: false,
+                    backups: false,
+                    reinstalls: crate::Reinstalls::default(),
                     attention: crate::attention::Attention::in_memory(
                         crate::attention::Sources::none(),
                     ),
@@ -1180,6 +1193,14 @@ mod tests {
                         self.dir.join("reset"),
                         Some(melissa_agent::AuditLog::new(self.dir.join("audit.jsonl"))),
                     )),
+                    backups: self.backups.then(|| BackupEnv {
+                        request_dir: self.dir.join("backup-request"),
+                        status_dir: self.dir.join("backup-status"),
+                        drives_file: self.dir.join("update/drives.json"),
+                        host_request_dir: self.dir.join("update-request"),
+                        audit: Some(melissa_agent::AuditLog::new(self.dir.join("audit.jsonl"))),
+                        reinstalls: self.reinstalls.clone(),
+                    }),
                     onboarding: self.onboarding,
                     attention: self.attention.clone(),
                     push: self.push.clone(),

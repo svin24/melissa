@@ -873,6 +873,15 @@
     });
   });
 
+  // A page marked `data-reload-on-back` (Settings → Backups) is loaded again when the browser
+  // brings it back from its back/forward cache: its state may have changed, and a revealed
+  // recovery key must not come back from memory.
+  window.addEventListener("pageshow", function (e) {
+    if (e.persisted && document.querySelector("[data-reload-on-back]")) {
+      window.location.reload();
+    }
+  });
+
   // Copy on a setup password card: the value comes from the server (POST, same origin,
   // no-store) straight into the clipboard; it never goes into the page. Safari wants the
   // clipboard write started inside the click, so a ClipboardItem takes the pending fetch.

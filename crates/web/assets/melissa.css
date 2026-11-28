@@ -5570,6 +5570,134 @@ main:empty {
   border-radius: var(--radius-md);
 }
 
+/* Backups (owner design "Draft — Backups", 2026-11-28). Setup steps inside a section: the
+   stepper, the step's heading, its content, its buttons. */
+.section-steps {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+}
+
+.section-steps > .setting-heading,
+.section-steps > .setting-lead {
+  margin: 0;
+}
+
+.section-steps > .setting-heading {
+  margin-top: var(--space-1);
+}
+
+/* A radio list (COMPONENT-SPEC 2.3): rows in a card, each a label holding a native radio, the
+   whole row the hit area; a disabled row keeps its place and says why. */
+.radio-list,
+.plain-fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.radio-list {
+  background: var(--color-bg-surface);
+  border: var(--border-width-hairline) solid var(--color-border-default);
+  border-radius: var(--radius-lg);
+}
+
+.plain-fieldset {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.radio-legend {
+  float: left;
+  width: 100%;
+  padding: var(--space-2) var(--space-4) 0;
+  font-weight: var(--font-weight-strong);
+}
+
+.radio-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: var(--size-row-lg);
+  padding: var(--space-2) var(--space-4);
+  cursor: pointer;
+}
+
+.radio-legend + .radio-row,
+.radio-row + .radio-row {
+  border-top: var(--border-width-hairline) solid var(--color-border-default);
+}
+
+.radio-legend + .radio-row {
+  clear: both;
+  border-top: 0;
+}
+
+.radio-row:has(input:disabled) {
+  color: var(--color-text-disabled);
+  cursor: not-allowed;
+}
+
+.radio-icon {
+  display: inline-flex;
+  color: var(--color-text-muted);
+}
+
+.radio-row:has(input:disabled) .radio-icon {
+  color: var(--color-text-disabled);
+}
+
+.radio-text {
+  display: grid;
+  min-width: 0;
+}
+
+.radio-title {
+  font-weight: var(--font-weight-strong);
+  overflow-wrap: anywhere;
+}
+
+.radio-sub {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+  line-height: var(--line-height-control);
+}
+
+.radio-row:has(input:disabled) .radio-sub {
+  color: var(--color-text-disabled);
+}
+
+/* The masked key's Show and Copy, top right like a code block's Copy; Copy needs the
+   clipboard (`can-copy`). */
+.key-block .key-actions {
+  position: absolute;
+  top: var(--space-1);
+  right: var(--space-1);
+  display: flex;
+  gap: var(--space-1);
+}
+
+.key-block .key-actions .copy-secret {
+  display: none;
+}
+
+.can-copy .key-block .key-actions .copy-secret {
+  display: inline-flex;
+}
+
+/* Room for two buttons (the code block's room for one, twice). */
+.key-block:has(.key-actions) pre {
+  padding-right: calc(4.75rem * 2);
+}
+
+/* The recovery key, shown once: larger monospaced text that wraps between its groups. */
+.key-block pre code {
+  font-size: var(--font-size-lg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .setting-extra > :first-child {
   margin-top: 0;
 }

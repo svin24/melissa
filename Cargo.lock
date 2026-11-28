@@ -1331,12 +1331,14 @@ dependencies = [
  "melissa-appspec",
  "melissa-cluster",
  "melissa-settings",
+ "melissa-version",
  "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1484,6 +1486,7 @@ dependencies = [
  "melissa-agent",
  "melissa-appspec",
  "melissa-auth",
+ "melissa-backup",
  "melissa-hoststatus",
  "melissa-push",
  "melissa-settings",

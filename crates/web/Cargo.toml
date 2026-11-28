@@ -10,6 +10,9 @@ description = "Melissa web UI: axum + maud, fixed component library, embedded ht
 melissa-agent = { workspace = true }
 melissa-appspec = { workspace = true }
 melissa-auth = { workspace = true }
+# Settings → Backups: the request files and status of the root backup unit, and the host's
+# drive list (both workspace crates, already in the server).
+melissa-backup = { workspace = true }
 # Settings → Help reads the host helper's network.json (firewall facts only root can read).
 melissa-hoststatus = { workspace = true }
 # Web Push for alerts (Settings → Account, Notifications on this device).
