@@ -5247,10 +5247,13 @@ main:empty {
   margin-top: var(--space-4);
 }
 
+/* One column for the glyph and an agent's avatar alike. */
 .attention-mark {
   flex: none;
   display: inline-flex;
+  justify-content: center;
   align-self: center;
+  width: var(--size-icon-md);
 }
 
 .attention-mark .glyph {
@@ -5285,11 +5288,11 @@ main:empty {
   }
 
   .attention-row .setting-text {
-    flex-basis: calc(100% - var(--size-icon-sm) - var(--space-3));
+    flex-basis: calc(100% - var(--size-icon-md) - var(--space-3));
   }
 
   .attention-row .setting-control {
-    margin-left: calc(var(--size-icon-sm) + var(--space-3));
+    margin-left: calc(var(--size-icon-md) + var(--space-3));
     justify-content: flex-start;
   }
 }

@@ -1034,7 +1034,16 @@ async fn page(axum::extract::State(ui): axum::extract::State<crate::ui::Ui>) -> 
         .iter()
         .map(|r| {
             let verb = if r.dismissed { "Dismissed" } else { "Fixed" };
-            format!("{verb} {}", clock.date_time(r.at).to_lowercase())
+            // "Fixed today, 03:12", "Fixed 18 Nov, 10:00": only the day word is lowercased.
+            let at = clock.date_time(r.at);
+            let at = ["Today", "Yesterday"]
+                .iter()
+                .find_map(|d| {
+                    at.strip_prefix(d)
+                        .map(|rest| format!("{}{rest}", d.to_lowercase()))
+                })
+                .unwrap_or(at);
+            format!("{verb} {at}")
         })
         .collect();
     let resolved_rows: Vec<ResolvedRow<'_>> = resolved
