@@ -89,7 +89,8 @@ pub struct Drive {
     pub transport: String,
     pub removable: bool,
     pub connected: bool,
-    /// On the disk with the host's `/`, `/var` or Melissa's volume: never a backup target.
+    /// On the disk with the host's `/`, `/var` or Melissa's volume (every device of such a
+    /// multi-device btrfs), or the host's own mount ([`Reason::InUse`]): never a backup target.
     pub system: bool,
     /// The drive Melissa backs up to.
     pub backup: bool,
@@ -115,6 +116,9 @@ pub struct Drive {
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
     System,
+    /// Mounted by the host somewhere of its own (the owner's data disk at `/home`, `/srv`, ...;
+    /// not the desktop's `/run/media`): `system` is true as well.
+    InUse,
     TooSmall,
     UnsupportedFs,
     NotConnected,
@@ -133,6 +137,10 @@ pub struct DriveAction {
     pub at: u64,
     pub id: Option<String>,
     pub message: String,
+    /// Refused because something was busy (a backup running, another drive action): try again
+    /// later.
+    #[serde(default)]
+    pub busy: bool,
 }
 
 impl Drives {

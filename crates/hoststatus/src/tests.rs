@@ -13,7 +13,7 @@ fn the_helpers_output_parses() {
     let d = parse(FIXTURE).unwrap();
     assert_eq!(d.format, 1);
     assert_eq!(d.updated, 1_764_400_000);
-    assert_eq!(d.drives.len(), 11);
+    assert_eq!(d.drives.len(), 14);
     assert!(!d.drives_shared);
     assert_eq!(d.system_size_bytes, Some(998_000_000_000));
     assert_eq!(d.system_free_bytes, Some(200_000_000_000));
@@ -46,6 +46,19 @@ fn the_helpers_output_parses() {
     assert_eq!(desktop.mounted_at, ["/run/media/owner/Data"]);
     assert_eq!(desktop.free_bytes, Some(429_468_819_456));
     assert_eq!(desktop.free_at, Some(1_764_400_000));
+    let srv = drive(&d, "abababab-abab-4bab-8bab-abababababab");
+    assert!(srv.system && !srv.usable);
+    assert_eq!(srv.reason, Some(Reason::InUse));
+    // Both devices of the system's btrfs are system.
+    let root_devices: Vec<_> = d
+        .drives
+        .iter()
+        .filter(|x| x.id == "22222222-2222-4222-8222-222222222222")
+        .collect();
+    assert_eq!(root_devices.len(), 2);
+    assert!(root_devices
+        .iter()
+        .all(|x| x.system && x.reason == Some(Reason::System)));
 
     let ids: Vec<_> = d.candidates().map(|x| x.id.as_str()).collect();
     assert!(ids.contains(&"33333333-3333-4333-8333-333333333333"));
@@ -63,8 +76,15 @@ fn the_unplugged_backup_drive_and_its_target() {
         b.target().unwrap(),
         Path::new("/run/melissa-backup/33333333-3333-4333-8333-333333333333")
     );
-    assert!(d.last.as_ref().unwrap().ok);
+    let last = d.last.as_ref().unwrap();
+    assert!(last.ok && !last.busy, "busy defaults to false");
     assert!(d.drives_shared);
+    let busy = parse(&text.replace(
+        r#""message":"backups go to this drive""#,
+        r#""message":"busy: try again later","busy":true"#,
+    ))
+    .unwrap();
+    assert!(busy.last.unwrap().busy);
     assert_eq!(d.candidates().count(), 0);
 }
 
@@ -112,7 +132,7 @@ fn reading_a_missing_or_huge_file() {
     assert!(read(&dir.join("none.json")).unwrap().is_none());
     let f = dir.join("drives.json");
     std::fs::write(&f, FIXTURE).unwrap();
-    assert_eq!(read(&f).unwrap().unwrap().drives.len(), 11);
+    assert_eq!(read(&f).unwrap().unwrap().drives.len(), 14);
     std::fs::write(&f, " ".repeat((MAX_BYTES + 1) as usize)).unwrap();
     assert!(matches!(read(&f), Err(HostStatusError::TooLarge)));
     std::fs::remove_dir_all(&dir).unwrap();

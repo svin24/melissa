@@ -426,13 +426,16 @@ The container never touches the host's devices; `melissa-host-update` (root on t
   the server's `drives-scan` request.
 - `... drive-use <filesystem UUID>` (the server's `backup-drive-use-<UUID>`): writes a mount and an
   automount unit for that filesystem at `/var/lib/melissa-container/backup-drives/<UUID>` (by UUID;
-  `nosuid,nodev,noexec`; unmounted after 10 idle minutes so a disk can sleep; `DRIVE_AUTOMOUNT=no` in
-  `install.env`: mounted whenever plugged in). Inside the container it is
-  `/run/melissa-backup/<UUID>`, the backup target. Never formats; refuses the system disk, vfat, a
-  read-only or a too small (< 8 GiB) filesystem and an ntfs-3g (FUSE) mount. A drive the desktop has
-  mounted under `/run/media` is mounted a second time at Melissa's place (`mounted_at` lists the other).
+  `nosuid,nodev,noexec`; unmounted after 10 idle minutes so a disk can sleep; `DRIVE_AUTOMOUNT=no`
+  for install.sh, kept in `install.env`: mounted whenever plugged in). Inside the container it is
+  `/run/melissa-backup/<UUID>`, the backup target. Never formats; refuses the system disk (every
+  device of a multi-device btrfs), a disk the host mounted itself (`/home`, `/srv`, ...: reason
+  `in_use`), vfat, a read-only or a too small (< 8 GiB) filesystem and an ntfs-3g (FUSE) mount. A
+  drive the desktop has mounted under `/run/media` or `/media` is mounted a second time at Melissa's
+  place (`mounted_at` lists the other).
 - `... drive-forget` (`backup-drive-forget`): unmounts it and removes the units; its backups stay.
-  uninstall.sh does this first.
+  Refused (`busy`) while a backup runs. uninstall.sh does this first; `--purge` stops while a drive
+  is still mounted and in use.
 - Installs from before 2026-11-28 lack the Quadlet line that shares the drives
   (`Volume=...backup-drives:/run/melissa-backup:rslave`; `drives_shared` is false): re-run install.sh.
 

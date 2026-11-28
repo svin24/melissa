@@ -53,6 +53,9 @@
 #                                   prints them (README, "Docker on the same host")
 #   NET_CHECK=yes                   after the start, check that the container can look up
 #                                   NET_CHECK_HOST=example.com (a DNS lookup; no: skip it)
+#   DRIVE_AUTOMOUNT=yes             the backup drive (Settings → Backups) is mounted when a backup
+#                                   uses it and unmounted after 10 idle minutes (a disk can sleep);
+#                                   no: mounted whenever it is plugged in (melissa-host-update)
 #
 # AppArmor (Ubuntu): install.sh installs and loads Melissa's own profile for its container
 # (/etc/apparmor.d/melissa-container, apparmor.sh) and runs the container under it, so Ubuntu's
@@ -93,7 +96,7 @@ keep() {
 if [ -z "${IMAGE:-}" ]; then keep IMAGE AUTO_UPDATE; fi
 # SCHEDULE is also changed by Settings → Updates (it writes install.env).
 keep SCHEDULE VERIFY UI_PORT UI_BIND APP_PORT_BASE BIND APP_ADDRESSES ALLOW_ADDRESS_MISMATCH \
-    SET_SYSCTLS HOST_TAILSCALE TAILSCALE_NAME DOCKER_FORWARD NET_CHECK NET_CHECK_HOST
+    SET_SYSCTLS HOST_TAILSCALE TAILSCALE_NAME DOCKER_FORWARD NET_CHECK NET_CHECK_HOST DRIVE_AUTOMOUNT
 SCHEDULE=${SCHEDULE:-daily-03}
 [[ $SCHEDULE =~ ^(daily|mon|tue|wed|thu|fri|sat|sun)-([01][0-9]|2[0-3])$ ]] \
     || { echo "melissa-install: SCHEDULE must be daily-HH or mon..sun-HH (HH 00..23)" >&2; exit 2; }
@@ -109,6 +112,8 @@ HOST_TAILSCALE=${HOST_TAILSCALE:-auto}
 DOCKER_FORWARD=${DOCKER_FORWARD:-auto}
 NET_CHECK=${NET_CHECK:-yes}
 NET_CHECK_HOST=${NET_CHECK_HOST:-example.com}
+DRIVE_AUTOMOUNT=${DRIVE_AUTOMOUNT:-yes}
+case "$DRIVE_AUTOMOUNT" in yes | no) ;; *) echo "melissa-install: DRIVE_AUTOMOUNT must be yes or no" >&2; exit 2 ;; esac
 SYS_NET=${SYS_NET:-/sys/class/net}
 case "$IMAGE" in localhost/*) AUTO_UPDATE=${AUTO_UPDATE:-local} ;; *) AUTO_UPDATE=${AUTO_UPDATE:-registry} ;; esac
 case "$AUTO_UPDATE" in registry | local | off) ;; *) echo "melissa-install: AUTO_UPDATE must be registry, local or off" >&2; exit 2 ;; esac
@@ -579,6 +584,7 @@ TAILSCALE_NAME="${TAILSCALE_NAME:-}"
 DOCKER_FORWARD=$DOCKER_FORWARD
 NET_CHECK=$NET_CHECK
 NET_CHECK_HOST=$NET_CHECK_HOST
+DRIVE_AUTOMOUNT=$DRIVE_AUTOMOUNT
 TIMER_OURS=${timer_ours:-no}
 DOCKER_FORWARD_SUBNETS="$docker_subnets"
 EOF
@@ -955,7 +961,7 @@ wait_for() { # seconds, description, command...
 case "${1:-}" in
 --preflight) preflight; exit $? ;;
 "") ;;
-*) sed -n '2,62p' "$0"; exit 2 ;;
+*) sed -n '2,65p' "$0"; exit 2 ;;
 esac
 
 [ -z "$KEPT" ] || say "kept from the previous install (install.env; an environment variable overrides):$KEPT"

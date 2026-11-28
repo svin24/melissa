@@ -1826,7 +1826,9 @@ Roadmap (rough, phases may overlap):
     against lsblk) and `backup-drive-forget`, refuses the system disk, mounts by UUID with an automount
     (10 min idle) at `/var/lib/melissa-container/backup-drives/<uuid>` = `/run/melissa-backup/<uuid>`
     inside (Quadlet volume, rslave; older installs re-run install.sh, `drives_shared`). A drive the desktop
-    mounted is mounted a second time, not bound or refused (design doc, "Drives"). Still to verify on
+    mounted is mounted a second time, not bound or refused (design doc, "Drives"). After review: letting
+    go stops the mount before the automount (whose stop detaches lazily) under the backup job's lock;
+    the host's own data disks are `in_use`; uninstall `--purge` stops while a drive is mounted. Still to verify on
     real hardware: the automount triggered from inside the container, udisks's eject beside Melissa's
     mount, exFAT/NTFS with restic. Open: whether a copied drive plugged in beside the backup drive
     (same UUID) needs more than the refusal at adoption; a page-side "safely remove". (c) Settings UI: set up (encryption on by

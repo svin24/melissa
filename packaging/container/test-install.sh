@@ -1221,6 +1221,11 @@ NAME="sdh" PATH="/dev/sdh" PKNAME="" TYPE="disk" UUID="" LABEL="" MODEL="Copy A"
 NAME="sdh1" PATH="/dev/sdh1" PKNAME="sdh" TYPE="part" UUID="55555555-5555-4555-8555-555555555555" LABEL="twin" MODEL="" SIZE="63999000000" FSTYPE="ext4" TRAN="" RM="0" HOTPLUG="1" RO="0" FSAVAIL="" MOUNTPOINTS=""
 NAME="sdi" PATH="/dev/sdi" PKNAME="" TYPE="disk" UUID="" LABEL="" MODEL="Copy B" SIZE="64000000000" FSTYPE="" TRAN="usb" RM="0" HOTPLUG="1" RO="0" FSAVAIL="" MOUNTPOINTS=""
 NAME="sdi1" PATH="/dev/sdi1" PKNAME="sdi" TYPE="part" UUID="55555555-5555-4555-8555-555555555555" LABEL="twin" MODEL="" SIZE="63999000000" FSTYPE="ext4" TRAN="" RM="0" HOTPLUG="1" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sdj" PATH="/dev/sdj" PKNAME="" TYPE="disk" UUID="" LABEL="" MODEL="Second System Disk" SIZE="500107862016" FSTYPE="" TRAN="sata" RM="0" HOTPLUG="0" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sdj1" PATH="/dev/sdj1" PKNAME="sdj" TYPE="part" UUID="22222222-2222-4222-8222-222222222222" LABEL="fedora" MODEL="" SIZE="400000000000" FSTYPE="btrfs" TRAN="" RM="0" HOTPLUG="0" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sdj2" PATH="/dev/sdj2" PKNAME="sdj" TYPE="part" UUID="99999999-9999-4999-8999-999999999999" LABEL="spare" MODEL="" SIZE="100000000000" FSTYPE="ext4" TRAN="" RM="0" HOTPLUG="0" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sdk" PATH="/dev/sdk" PKNAME="" TYPE="disk" UUID="" LABEL="" MODEL="Data Disk" SIZE="2000398934016" FSTYPE="" TRAN="sata" RM="0" HOTPLUG="0" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sdk1" PATH="/dev/sdk1" PKNAME="sdk" TYPE="part" UUID="abababab-abab-4bab-8bab-abababababab" LABEL="srv" MODEL="" SIZE="2000397795328" FSTYPE="ext4" TRAN="" RM="0" HOTPLUG="0" RO="0" FSAVAIL="1000000000000" MOUNTPOINTS="/srv/data"
 NAME="zram0" PATH="/dev/zram0" PKNAME="" TYPE="disk" UUID="77777777-7777-4777-8777-777777777777" LABEL="zram0" MODEL="" SIZE="8589934592" FSTYPE="swap" TRAN="" RM="0" HOTPLUG="0" RO="0" FSAVAIL="" MOUNTPOINTS="[SWAP]"
 NAME="loop0" PATH="/dev/loop0" PKNAME="" TYPE="loop" UUID="88888888-8888-4888-8888-888888888888" LABEL="" MODEL="" SIZE="100000000000" FSTYPE="ext4" TRAN="" RM="0" HOTPLUG="0" RO="0" FSAVAIL="" MOUNTPOINTS=""
 EOF
@@ -1230,7 +1235,8 @@ EOF
         case "$*" in
         "-n -o SOURCE --target /"|"-n -o SOURCE --target /var") echo "/dev/mapper/luks-root[/root]" ;;
         "-rn -o FSTYPE -S "*) [ "${FAKE_FUSE:-}" != "${*: -1}" ] || echo fuseblk ;;
-        "-rn --mountpoint "*) [ "${FAKE_BUSY:-no}" = yes ] && echo "${*: -1} /dev/sda1 xfs" ;;
+        # The automount's autofs is always there; the drive itself while busy.
+        "-rn -o FSTYPE --mountpoint "*) echo autofs; [ "${FAKE_BUSY:-no}" != yes ] || echo xfs ;;
         *) return 1 ;;
         esac
     }
@@ -1265,10 +1271,14 @@ EOF
     eq "drives.json is valid JSON" yes "$(yes_no dj pass)"
     eq "drives.json matches the Rust reader's fixture (crates/hoststatus)" "$(cat "$fixture")" "$(cat "$STATUS/drives.json")"
     eq "drives: every filesystem, without swap, LVM members, loop and zram devices" \
-        "AAAA-0001 11111111-1111-4111-8111-111111111111 22222222-2222-4222-8222-222222222222 $U BBBB-0002 44444444-4444-4444-8444-444444444444 CCCC-0003 0123456789ABCDEF FEDCBA9876543210 55555555-5555-4555-8555-555555555555 55555555-5555-4555-8555-555555555555" \
+        "AAAA-0001 11111111-1111-4111-8111-111111111111 22222222-2222-4222-8222-222222222222 $U BBBB-0002 44444444-4444-4444-8444-444444444444 CCCC-0003 0123456789ABCDEF FEDCBA9876543210 55555555-5555-4555-8555-555555555555 55555555-5555-4555-8555-555555555555 22222222-2222-4222-8222-222222222222 99999999-9999-4999-8999-999999999999 abababab-abab-4bab-8bab-abababababab" \
         "$(dj "print(' '.join(x['id'] for x in d['drives']))")"
+    eq "drives: the system btrfs's second device is system, and so is the rest of its disk" "true system | true false system" \
+        "$(dj "print(' '.join(str(x[k]).lower() for x in d['drives'] if x['id']=='22222222-2222-4222-8222-222222222222' and x['model']=='Second System Disk' for k in ('system','reason')))") | $(drive 99999999-9999-4999-8999-999999999999 "system usable reason")"
+    eq "drives: the owner's data disk at /srv is in use, never usable" "true false in_use ['/srv/data']" \
+        "$(drive abababab-abab-4bab-8bab-abababababab "system usable reason mounted_at")"
     eq "drives: a LUKS container is listed, not usable" "crypto_luks false system" "$(drive 11111111-1111-4111-8111-111111111111 "fstype usable reason")"
-    eq "drives: the system disk (under the LUKS container too) is system, never usable" "true false system true false system" \
+    eq "drives: the system disk (under the LUKS container too, both btrfs devices) is system, never usable" "true false system true false system true false system" \
         "$(drive 22222222-2222-4222-8222-222222222222 "system usable reason") $(drive AAAA-0001 "system usable reason")"
     eq "drives: the USB disk is usable, removable, its disk's model and transport" "true none usb true example usb hdd" \
         "$(drive "$U" "usable reason transport removable model")"
@@ -1286,7 +1296,7 @@ EOF
         "$(dj "print(d['system_size_bytes'], d['system_free_bytes'])")"
 
     # Use requests: never a path, only an id lsblk lists exactly once, and only a usable drive.
-    for bad in "../x" "33333333-3333-4333-8333-33333333333x" "BBBB-0002" "AAAA-0001" "CCCC-0003" "55555555-5555-4555-8555-555555555555"; do
+    for bad in "../x" "33333333-3333-4333-8333-33333333333x" "BBBB-0002" "AAAA-0001" "abababab-abab-4bab-8bab-abababababab" "99999999-9999-4999-8999-999999999999" "CCCC-0003" "55555555-5555-4555-8555-555555555555"; do
         : > "$calls"
         drive_use "$bad" > /dev/null
         eq "use '$bad': refused, nothing written" "false no" \
@@ -1332,13 +1342,41 @@ EOF
     drives_scan
     eq "drives_shared: a private bind would never see the drive" False "$(dj "print(d['drives_shared'])")"
 
-    # Forget while a backup runs: refused, the units stay (and the automount is back).
+    # Forget while the drive is in use: the mount's plain unmount fails; the automount is never
+    # stopped (that would detach the drive lazily under the backup); nothing changes.
     FAKE_BUSY=yes; : > "$calls"
     touch "$REQUESTS/backup-drive-forget"
     requests > /dev/null
-    eq "forget while busy: refused, units kept" "false yes yes" \
-        "$(dj "print(str(d['last']['ok']).lower())") $(yes_no test -e "$UNITDIR/$mount_unit") $(yes_no grep -qxF "systemctl enable -q --now $auto_unit" "$calls")"
+    eq "forget while busy: refused as busy, units kept" "false true yes" \
+        "$(dj "print(str(d['last']['ok']).lower(), str(d['last']['busy']).lower())") $(yes_no test -e "$UNITDIR/$mount_unit")"
+    eq "forget while busy: the mount was asked to stop, the automount never" "yes no" \
+        "$(yes_no grep -qxF "systemctl stop $mount_unit" "$calls") $(yes_no grep -qF "$auto_unit" "$calls")"
     FAKE_BUSY=no
+    # A backup holding the backup job's lock (crates/backup: flock on its config directory's lock).
+    vol="$hu_t/vol"; mkdir -p "$vol/lib/melissa-container/backup"
+    podman() {
+        case "$*" in
+        "volume inspect melissa-var --format {{.Mountpoint}}") echo "$vol" ;;
+        "container inspect melissa --format "*Mounts*) echo "$FAKE_MOUNTS" ;;
+        *) return 1 ;;
+        esac
+    }
+    flock "$vol/lib/melissa-container/backup/lock" sleep 1 &
+    holder=$!
+    sleep 0.3; : > "$calls"
+    drive_forget > /dev/null
+    eq "forget while a backup holds its lock: busy, nothing stopped" "false true no yes" \
+        "$(sed -n 's/.*"ok":\([a-z]*\).*"busy":\([a-z]*\).*/\1 \2/p' "$STATE/drives-last.json") $(yes_no grep -q 'systemctl stop' "$calls") $(yes_no test -e "$UNITDIR/$mount_unit")"
+    wait "$holder"
+    # Another drive action holds the drives lock for too long: busy.
+    exec 8>&-; DRIVES_LOCKED=no
+    flock "$STATE/drives.lock" sleep 1 &
+    holder=$!
+    sleep 0.3
+    ( DRIVES_LOCK_WAIT=0; drive_forget > /dev/null )
+    eq "the drives lock is busy: last says busy" "false true" \
+        "$(sed -n 's/.*"ok":\([a-z]*\).*"busy":\([a-z]*\).*/\1 \2/p' "$STATE/drives-last.json")"
+    wait "$holder"
     touch "$REQUESTS/backup-drive-forget"
     requests > /dev/null
     eq "forget: units, drop-in and record gone" "no no no no" \
@@ -1366,6 +1404,41 @@ eq "uninstall.sh lets go of the backup drive before removing anything" yes \
     "$(yes_if '[ "$(grep -n "drive-forget" "$here/uninstall.sh" | head -n 1 | cut -d: -f1)" -lt "$(grep -n "rm -rf" "$here/uninstall.sh" | head -n 1 | cut -d: -f1)" ]')"
 eq "uninstall.sh --purge never removes files on another filesystem (a mounted drive)" "no yes" \
     "$(yes_no grep -qE '^[^#]*rm -rf "\$STATE"' "$here/uninstall.sh") $(yes_no grep -qF 'rm -rf --one-file-system "$STATE"' "$here/uninstall.sh")"
+eq "uninstall.sh --purge stops while a drive is still mounted" yes \
+    "$(yes_if 'grep -A3 "if ! remove_drive_units; then" "$here/uninstall.sh" | grep -q "PURGE\" = yes"')"
+eq "the start-time drive scan runs in the background" yes \
+    "$(yes_if 'grep -A4 "^status)" "$hu" | grep -q drives_scan_later && grep -q "systemd-run --no-block" "$hu"')"
+eq "the drive queries give up after 20 s" "|2" \
+    "$(grep -E '^[^#]*(lsblk|findmnt) -' "$hu" | grep -v 't20 ')|$(grep -c 't20 podman' "$hu")"
+# uninstall.sh lets go of the backup drive's units by name, also when the helper could not.
+(
+    set +e
+    fails=0
+    # shellcheck source=packaging/container/uninstall.sh
+    . "$here/uninstall.sh"
+    STATE=/var/lib/melissa-container UNITDIR="$hu_t/uunits"; mkdir -p "$UNITDIR"
+    calls="$hu_t/ucalls"; : > "$calls"
+    systemctl() { echo "systemctl $*" >> "$calls"; }
+    findmnt() { printf '%s\n' "/ btrfs" "$STATE/backup-drives/x autofs"; [ "${FAKE_BUSY:-no}" = no ] || echo "$STATE/backup-drives/x xfs"; }
+    m='var-lib-melissa\x2dcontainer-backup\x2ddrives-1234\x2dABCD'
+    dd='dev-disk-by\x2duuid-1234\x2dABCD.device.d'
+    touch "$UNITDIR/$m.mount" "$UNITDIR/$m.automount" "$UNITDIR/other.mount"
+    mkdir -p "$UNITDIR/$dd"; touch "$UNITDIR/$dd/50-melissa-backup.conf"
+    FAKE_BUSY=yes
+    eq "uninstall: a busy drive: refused, units kept, its automount untouched" "no yes no" \
+        "$(yes_no remove_drive_units) $(yes_no test -e "$UNITDIR/$m.automount") $(yes_no grep -qF "$m.automount" "$calls")"
+    FAKE_BUSY=no
+    eq "uninstall: idle: removed (mount stopped before the automount)" "yes no no no yes" \
+        "$(yes_no remove_drive_units) $(yes_no test -e "$UNITDIR/$m.mount") $(yes_no test -e "$UNITDIR/$m.automount") $(yes_no test -e "$UNITDIR/$dd") $(yes_no test -e "$UNITDIR/other.mount")"
+    eq "uninstall: the mount is stopped before the automount" yes \
+        "$(yes_if '[ "$(grep -nxF "systemctl stop $m.mount" "$calls" | tail -n 1 | cut -d: -f1)" -lt "$(grep -nF "$m.automount" "$calls" | head -n 1 | cut -d: -f1)" ]')"
+    exit "$fails"
+) || fails=$((fails + $?))
+eq "DRIVE_AUTOMOUNT: default yes" yes "$(unset DRIVE_AUTOMOUNT; INSTALL_ENV=/nonexistent; . "$here/install.sh"; echo "$DRIVE_AUTOMOUNT")"
+eq "DRIVE_AUTOMOUNT: refused when unknown" no "$(yes_if '(export INSTALL_ENV=/nonexistent DRIVE_AUTOMOUNT=maybe; . "$here/install.sh")')"
+printf 'IMAGE=x\nDRIVE_AUTOMOUNT=no\n' > "$hu_t/denv"
+eq "DRIVE_AUTOMOUNT: a reinstall keeps the owner's" no "$(unset DRIVE_AUTOMOUNT; INSTALL_ENV="$hu_t/denv"; . "$here/install.sh"; echo "$DRIVE_AUTOMOUNT")"
+eq "DRIVE_AUTOMOUNT: written to install.env" yes "$(yes_no grep -qx 'DRIVE_AUTOMOUNT=$DRIVE_AUTOMOUNT' "$here/install.sh")"
 # k3s-encryption-hold: an older datastore stays unencrypted until the host helper snapshots.
 (
     set +e
