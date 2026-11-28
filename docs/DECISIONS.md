@@ -2212,3 +2212,34 @@ everywhere modern hardware is"); nothing else. Why: "modern Linux devices with m
   bind of the desktop's `/run/media` mount (becomes an empty mount point on `/run` when the desktop unmounts,
   which the backup's check can't tell from the drive), refusing desktop-mounted drives (GNOME mounts every
   drive at plug-in). Design: `docs/design/BACKUPS-2026-11-28.md`, "Drives".
+- **2026-11-28 — Release versions: YY.MM.N, dated like Ubuntu (owner: "date based versioning like ubuntu
+  actually. YY.MM.patch for stable with -beta and -edge for beta and edge").** Supersedes 2026-11-24
+  "Versioning starts" for release numbers (crate versions in `Cargo.toml` stay as they are and are not
+  release versions any more). **Stable** `YY.MM.N` (`26.12.0`, `27.01.2`; two-digit year and month, patch
+  from 0) from a git tag `vYY.MM.N`; **beta** `YY.MM.N-beta.K` (K from 1) from a tag `vYY.MM.N-beta.K`;
+  **edge** `YY.MM.N-edge.C+g<sha>` (`26.12.1-edge.1532+g9e2b5f1`) for every master build, where C is the
+  number of commits in the build's history (`git rev-list --count HEAD`) and YY.MM.N the stable it leads
+  to: the later of the newest release tag in its history moved on (a stable `vA.B.N` gives `A.B.(N+1)`, a
+  beta `vA.B.N-beta.K` gives `A.B.N`) and the commit's own month (`YY.MM.0`, UTC). Ordering is SemVer
+  precedence: `beta` < `edge` < release, so an edge build sorts after every beta and stable it contains and
+  before the next stable, and every master build after the one before (C only grows, and the base only
+  moves up). `+g<sha>` is build metadata, ignored for order except as a tie-break. Local cargo builds are
+  `0.0.0-dev`; versions from before (`0.0.2`) still parse and sort first. Rust: `crates/version` (parse,
+  Display, Ord, channel; `BUILD` is `option_env!("MELISSA_VERSION")`). Shell: `scripts/version.sh` (edge;
+  `--tag` checks a release tag: the form, newer than every release tag, on master). **Where it goes:** CI
+  computes it (full clone) and passes it as `MELISSA_VERSION` to the image build: compiled into the binaries,
+  `/usr/lib/melissa/release`, label `org.opencontainers.image.version` (what the host helper and Settings
+  show). **Image tags:** master publishes the version (with `_` for `+`, which tags can't hold) then
+  `:edge` (replaces `:sha-<rev>`); a beta tag publishes `:YY.MM.N-beta.K` then `:beta`; a stable tag
+  `:YY.MM.N`, then `:YY.MM` and `:stable`. Beta and stable tags publish from the `stable` environment.
+  **Channels on devices:** install.sh and get.sh take `CHANNEL=edge|beta|stable` (given on a reinstall it
+  switches; no release yet: stop with "no releases on the ... channel yet"); the host helper's check
+  records which channel tags exist (`channels` in status.json) and treats a missing tag of the followed
+  channel as `no_release` (ok), not a failed check; Settings → Updates keeps Beta and Stable disabled, with
+  the reason ("no releases yet", or "switching comes later" once one exists: switching from Settings is
+  PLAN 101c). Why edge counts all commits and not "commits since the last tag": a count that restarts at
+  each beta tag or each month would let a later master build sort before an earlier one. Why the leading
+  zero in the month: Ubuntu's form, as the owner asked; strict SemVer parsers refuse `27.01.0` (Melissa's own
+  code compares the numbers). Alternatives: `YY.M.N` (strict SemVer, not Ubuntu's look), an edge date-time
+  instead of a count (depends on commit clocks), rewriting `Cargo.toml` per release (more churn, no gain).
+  Nothing is tagged or released by this; the first beta is the owner's call. Open items: PLAN question 114.

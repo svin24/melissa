@@ -1,10 +1,17 @@
 # Container image: build, release gate, publish, sign, verify.
 # Docs: packaging/container/README.md, "Published images and CI" and "Release gate".
 #
-#   push to master      build, gate, publish ghcr.io/svin24/melissa:sha-<rev>, then :edge
-#                       (not for docs-only pushes: see paths-ignore)
-#   push tag vX.Y.Z     build, gate, publish :X.Y.Z, then :X.Y and :stable
-#   workflow_dispatch   build and gate only; never publishes
+#   push to master            build, gate, publish ghcr.io/svin24/melissa:<edge version>, then :edge
+#                             (not for docs-only pushes: see paths-ignore)
+#   push tag vYY.MM.N-beta.K  build, gate, publish :YY.MM.N-beta.K, then :beta
+#   push tag vYY.MM.N         build, gate, publish :YY.MM.N, then :YY.MM and :stable
+#   workflow_dispatch         build and gate only; never publishes
+#
+# Versions (DECISIONS "Release versions: YY.MM.N"): a tag is its own version (scripts/version.sh --tag
+# checks its form, that it is newer than every release tag and that it is on master); a master build is
+# YY.MM.N-edge.C+g<sha> (scripts/version.sh), published as the tag YY.MM.N-edge.C_g<sha> (tags can't hold
+# +). The version goes into the binaries (MELISSA_VERSION), /usr/lib/melissa/release and the label
+# org.opencontainers.image.version. Creating a tag is the owner's decision; nothing here creates one.
 #
 # Build cache: the Containerfile's cache mounts (cargo registry and target, cargo-about, whisper.cpp) are
 # kept between runs with actions/cache. Only pushes to master save it; other refs may read master's but never
@@ -21,7 +28,8 @@ name: container
 on:
   push:
     branches: [master]
-    tags: ["v*.*.*"]
+    # vYY.MM.N and vYY.MM.N-beta.K; anything else that matches is refused by scripts/version.sh --tag.
+    tags: ["v[0-9][0-9].[0-9][0-9].*"]
     # A push to master that changes only these builds nothing: the image would be the same, so :edge
     # stays on the last image built and that commit gets no sha-<rev>. Nothing listed here may end up in
     # the image (ACKNOWLEDGMENTS.md and LICENSE do; the Containerfile COPYs no docs). Tag pushes ignore
@@ -52,13 +60,21 @@ jobs:
     outputs:
       image_id: ${{ steps.gate.outputs.image_id }}
     steps:
+      # The full history and the tags: the edge version counts commits and finds the newest release tag.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
-      - name: Version matches the tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: scripts/release-check.sh "$GITHUB_REF_NAME"
+      - name: Version
+        id: version
+        run: |
+          case "$GITHUB_REF" in
+          refs/tags/*) version=$(scripts/version.sh --tag "$GITHUB_REF_NAME") ;;
+          *) version=$(scripts/version.sh) ;;
+          esac
+          echo "version $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       # The runner has about 80 GB free and the build needs about 25 GB; deleting the preinstalled SDKs
       # took 60 to 90 seconds, so it happens only when space is short.
@@ -133,8 +149,9 @@ jobs:
       # As `just container-build`: rootless, --layers, --network=host, SOURCE_DATE_EPOCH = last commit time.
       - name: Build localhost/melissa:dev
         id: build
+        env:
+          version: ${{ steps.version.outputs.version }}
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/server/Cargo.toml | head -n 1)
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) podman build --layers --network=host \
             -f packaging/container/Containerfile \
             --build-arg MELISSA_VERSION="$version" --build-arg MELISSA_REVISION="$(git rev-parse --short HEAD)" \
@@ -249,7 +266,8 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    # GitHub environments (created by the owner) hold COSIGN_PRIVATE_KEY and COSIGN_PASSWORD.
+    # GitHub environments (created by the owner) hold COSIGN_PRIVATE_KEY and COSIGN_PASSWORD. Every
+    # release tag, beta or stable, publishes from `stable` (its approval and secrets); master from `edge`.
     environment:
       name: ${{ startsWith(github.ref, 'refs/tags/v') && 'stable' || 'edge' }}
     permissions:
@@ -295,6 +313,7 @@ jobs:
             exit 1
           fi
 
+      # From the image's own version label (the build step set it from scripts/version.sh).
       - name: Tags
         id: tags
         run: |
@@ -307,10 +326,19 @@ jobs:
               echo "::error::image version label $version is not the tag $v"
               exit 1
             fi
-            immutable=$v; moving="${v%.*} stable"; moving_tag=stable ;;
+            case "$v" in
+            *-beta.*) immutable=$v; moving=beta; moving_tag=beta ;;
+            *-*) echo "::error::no channel for $v"; exit 1 ;;
+            *) immutable=$v; moving="${v%.*} stable"; moving_tag=stable ;;
+            esac ;;
           refs/heads/master)
             [ -n "$rev" ] || { echo "::error::image has no revision label"; exit 1; }
-            immutable=sha-$rev; moving=edge; moving_tag=edge ;;
+            case "$version" in
+            *-edge.*+g"$rev") ;;
+            *) echo "::error::image version label '$version' is not an edge version of $rev"; exit 1 ;;
+            esac
+            # Tags can't hold +: 26.12.1-edge.1532+g9e2b5f1 is published as 26.12.1-edge.1532_g9e2b5f1.
+            immutable=${version/+/_}; moving=edge; moving_tag=edge ;;
           *) echo "::error::no publish for $GITHUB_REF"; exit 1 ;;
           esac
           { echo "immutable=$immutable"; echo "moving=$moving"; echo "moving_tag=$moving_tag"; } >> "$GITHUB_OUTPUT"

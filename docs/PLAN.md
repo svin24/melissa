@@ -80,7 +80,7 @@ form one k3s cluster. Design and runbook: `docs/design/INTERCONNECT-2026-11-27.m
   from the image at every start. `uninstall.sh` keeps the volume unless `--purge`.
   One-line install (owner, 2026-11-27): `get.sh` at the repo root (`curl ... | sudo sh`) checks the host,
   downloads the source tarball from codeload.github.com (master; `CHANNEL=stable`: the latest `v*` release
-  tag) into a temporary directory and runs install.sh from it. install.sh keeps `uninstall.sh`, `trust.sh` and
+  tag; `CHANNEL=beta`: the newest beta tag) into a temporary directory and runs install.sh from it. install.sh keeps `uninstall.sh`, `trust.sh` and
   `apparmor.sh` in `/usr/local/libexec/melissa/`, so uninstall works without a checkout.
 - **Network:** podman's default bridge. UI: host `127.0.0.1:8080` → container `:8081` → lead agent on its own
   loopback, nftables-filtered so pods can't reach it. Apps: NodePorts 30000–30079 published on `BIND`
@@ -115,8 +115,10 @@ form one k3s cluster. Design and runbook: `docs/design/INTERCONNECT-2026-11-27.m
   tested). `scripts/container-run.sh` keeps it for experiments and is the dev/test driver (`build`, `smoke`).
 - **Update distribution (owner, 2026-11-27; DECISIONS):** GitHub Actions publishes to `ghcr.io/svin24/melissa`
   (public package). Channels: `:edge` (every master commit that passes the gate; the install default for now,
-  pre-alpha), `:stable` (`vX.Y.Z` tags; becomes the default at the first release), plus `:X.Y.Z`, `:X.Y` and
-  `:sha-<rev>`; no `:latest`. Signed with a cosign key pair (private key in GitHub environment secrets, public key
+  pre-alpha), `:beta` (`vYY.MM.N-beta.K` tags) and `:stable` (`vYY.MM.N` tags; becomes the default at the
+  first release), plus the immutable version tags (`:26.12.1-edge.1532_g9e2b5f1`, `:26.12.0-beta.1`,
+  `:26.12.0`) and `:YY.MM` for stable; no `:latest`. Versions are dated (2026-11-28, DECISIONS "Release
+  versions: YY.MM.N"; Q114). Signed with a cosign key pair (private key in GitHub environment secrets, public key
   in the repo; legacy signature format, because podman can't check GitHub keyless certificates or read cosign 3
   bundles); keyless provenance (`actions/attest`) is published too. Revisit keyless when containers/image supports
   URI identities. CI: a check workflow (fmt, clippy, nextest with pinned Rust) and a container workflow on
@@ -1649,7 +1651,8 @@ Roadmap (rough, phases may overlap):
     (host files shipped inside the image, install.sh fetched or extracted from it), not started; (b) helper-driven
     updates instead of `podman-auto-update`: done 2026-11-28 (pull, compare, apply, health wait, roll back,
     skip; signature checks stay podman's `policy.json`); (c) a channel switch (`:edge`/`:stable`) in Settings:
-    the Channel row is there (Edge only; Beta and Stable "not available yet"), switching is not built; (d)
+    the Channel row is there (only the followed channel can be picked; the others say "no releases yet" or
+    "switching comes later" from the daily check, Q114), switching from Settings is not built; (d)
     richer Updates page states: done 2026-11-28 (owner's Penpot design); (e) the gVisor test
     is a hard gate: done 2026-11-28 (passed all 10 CI runs it had run in; publish waits for it; the test pre-pulls
     its busybox image with retries so a Docker Hub hiccup is not a failure). Still open: (f) key rotation and what a device does when the key in
@@ -1844,3 +1847,14 @@ Roadmap (rough, phases may overlap):
     release with the state snapshot and refuse a restore into an older image; and the state copy is taken
     while the server runs (every store writes whole files atomically, so files may be of different moments,
     never half written): stop the server or hold its store locks for the copy?
+114. Release versions, open items (2026-11-28; DECISIONS "Release versions: YY.MM.N"; built: `crates/version`,
+    `scripts/version.sh`, CI tags, install.sh/get.sh `CHANNEL=beta`, the helper's `channels` and
+    `no_release`). Nothing is tagged yet. Open: (a) should a stable tag also move `:beta`, so beta devices
+    never sit on an older beta after its stable is out (today `:beta` moves only on beta tags)? (b) Switching
+    the channel from Settings (101c) needs a safe downgrade path first: edge to beta or stable usually goes
+    back to an older image and k3s datastore (the update path only restores snapshots on a rollback). (c)
+    The Nix package still names its version from `crates/server/Cargo.toml` (0.0.2); give it the flake's
+    date and revision, or `0.0.0-dev`? (d) `get.sh CHANNEL=stable` uses GitHub's releases/latest, so a
+    stable release needs a GitHub Release (not only the tag), and a beta must not be published as a full
+    GitHub Release (mark it pre-release, or make none). (e) Old `:sha-<rev>` tags stay in the registry;
+    no retention yet (101h).

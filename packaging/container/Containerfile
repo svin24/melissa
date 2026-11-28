@@ -27,6 +27,9 @@ WORKDIR /src
 # LICENSE and ACKNOWLEDGMENTS.md are built into the binary (Settings → About).
 COPY Cargo.toml Cargo.lock clippy.toml about.toml about.hbs LICENSE ACKNOWLEDGMENTS.md ./
 COPY crates ./crates
+# The release version (scripts/version.sh; CI passes it), compiled in through option_env!
+# (crates/version): the agents' client and MCP server name it. A build arg is in RUN's environment.
+ARG MELISSA_VERSION=0.0.0-dev
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/src/target,id=melissa-target \
     # The target cache is shared between builds and cargo trusts file times: a build from an
@@ -241,7 +244,9 @@ RUN set -eu; \
 # Small, frequently changing layer last: binaries, their license report and version.
 COPY --from=build /out/bin/ /usr/bin/
 COPY --from=build /out/licenses/ /usr/share/licenses/melissa/
-ARG MELISSA_VERSION=dev
+# The same version as the binaries (scripts/version.sh); also the label org.opencontainers.image.version,
+# which the host's melissa-host-update reads.
+ARG MELISSA_VERSION=0.0.0-dev
 ARG MELISSA_REVISION=
 RUN printf 'MELISSA_VERSION=%s\nMELISSA_REVISION=%s\nMELISSA_RUNTIME=container\n' \
         "$MELISSA_VERSION" "$MELISSA_REVISION" > /usr/lib/melissa/release
