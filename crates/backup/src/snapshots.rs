@@ -92,9 +92,20 @@ pub fn version_tag(v: &str) -> Option<String> {
     valid_version(v).then(|| format!("{VERSION_TAG}{v}"))
 }
 
-/// Compare two releases (`1.2.3`, `v0.4`, `0.3.1-rc1`: numbers before any `-`/`+`). `None`
-/// when either isn't such a version (a revision hash, say).
+/// Compare two releases: Melissa's versions (`26.12.0`, `26.12.0-beta.2`,
+/// `26.12.1-edge.1532+g9e2b5f1`, `0.0.0-dev`) by their SemVer precedence
+/// ([`melissa_version::Version`]), so a later edge build of the same base is newer. Anything
+/// else (`v0.4`, `0.3.1-rc1`) by the numbers before any `-`/`+`. `None` when either is neither
+/// (a revision hash, say).
 pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
+    let release = |v: &str| {
+        v.strip_prefix(['v', 'V'])
+            .unwrap_or(v)
+            .parse::<melissa_version::Version>()
+    };
+    if let (Ok(x), Ok(y)) = (release(a), release(b)) {
+        return Some(x.cmp(&y));
+    }
     fn parts(v: &str) -> Option<Vec<u64>> {
         let v = v.strip_prefix(['v', 'V']).unwrap_or(v);
         let core = v.split(['-', '+']).next()?;
@@ -307,6 +318,20 @@ mod tests {
         assert_eq!(compare_versions("0.3.0", "0.3.1"), Some(Ordering::Less));
         assert_eq!(compare_versions("abc123", "0.3.1"), None);
         assert_eq!(compare_versions("1..2", "1"), None);
+        // Melissa's releases (YY.MM.N): SemVer precedence, so edge builds of one base order.
+        let newer = |a: &str, b: &str| compare_versions(a, b) == Some(Ordering::Greater);
+        assert!(newer(
+            "26.12.1-edge.20+gabc1234",
+            "26.12.1-edge.10+gdef5678"
+        ));
+        assert!(newer("26.12.1", "26.12.1-edge.20+gabc1234"));
+        assert!(newer("26.12.0", "26.12.0-beta.2"));
+        assert!(newer("27.01.0", "26.12.9"));
+        assert!(newer("26.12.0", melissa_version::DEV));
+        assert_eq!(
+            compare_versions("26.12.0-beta.2", "26.12.0-beta.2"),
+            Some(Ordering::Equal)
+        );
         assert!(valid_version("0.3.1+abc.1") && !valid_version("0.3,1") && !valid_version(""));
         assert_eq!(version_tag("a b"), None);
     }

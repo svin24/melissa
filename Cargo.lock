@@ -1331,6 +1331,7 @@ dependencies = [
  "melissa-appspec",
  "melissa-cluster",
  "melissa-settings",
+ "melissa-version",
  "rustix",
  "serde",
  "serde_json",
