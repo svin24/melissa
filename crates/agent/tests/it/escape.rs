@@ -934,8 +934,13 @@ async fn seccomp_off_backend_is_reported_not_passed() {
     assert!(!rows.is_empty());
     for (probe, outcome) in &rows {
         match outcome {
+            // Without the probe helper the kernel probes cannot run at all: a skip that says so
+            // (a failure under MELISSA_ESCAPE_REQUIRED, from `sandbox_available`).
             Outcome::Skip(why) => assert!(
-                why.starts_with("seccomp off") || why.starts_with("tool missing"),
+                why.starts_with("seccomp off")
+                    || why.starts_with("tool missing")
+                    || (scene.ctx.probe_helper.is_none()
+                        && why.starts_with("probe helper missing")),
                 "{}: skipped without saying why: {why}",
                 probe.name
             ),
