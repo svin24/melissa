@@ -1,0 +1,393 @@
+//! The `restore-all[@t]` request: restore the whole device from one backup run, as root.
+//!
+//! The device keeps its name and settings and gets a fresh cluster and Tailscale identity
+//! (owner decision 2026-11-28, PLAN Q113a). In order, each step written to `status.json`
+//! (`running.step`) before it starts, so the page can follow while the server is down:
+//!
+//! 1. Checks, before anything stops: the run exists and has `item:state`; it was not made by a
+//!    newer Melissa than this one (an unknown release is allowed and noted in the report).
+//! 2. [`STEP_STOPPING`]: Tailscale logged out, the server, Tailscale and k3s stopped and k3s's
+//!    leftovers killed, as the factory reset does ([`melissa_settings::factory_reset`]).
+//! 3. [`STEP_STATE`]: [`Device::restore_state`] (replaced directories kept 7 days).
+//! 4. [`STEP_CLUSTER`]: k3s's directory moved aside as a 7-day safety copy, the cluster and
+//!    Tailscale identity removed ([`FRESH_CLUSTER_WIPE`]), k3s started.
+//! 5. [`STEP_STARTING`]: the server started (and Tailscale, if it ran). Whatever failed after
+//!    the server was stopped, this step always runs.
+//! 6. `restoring app <name>` for each app of the run: restored from that run when it is
+//!    deployed again; an app that isn't (the fresh cluster has none) is reported as such.
+//! 7. [`STEP_DONE`].
+//!
+//! A run killed in the middle leaves [`MARKER_FILE`]: the next start of the unit starts
+//! Melissa again and records the restore as cut short.
+
+use std::path::PathBuf;
+
+use melissa_appspec::valid_app_name;
+use melissa_settings::factory_reset::{
+    clear_targets, kill_leftovers, unmount_below, Host, CLUSTER_START, FRESH_CLUSTER_EMPTY,
+    FRESH_CLUSTER_WIPE, RESTORE_STOP, SERVER_UNIT,
+};
+use serde::{Deserialize, Serialize};
+
+use super::{app_tag, fail, Device, STATE_TAG};
+use crate::{
+    apps::Cluster,
+    at, fsutil,
+    snapshots::{compare_versions, runs_of},
+    status::{ItemResult, Report},
+    BackupError,
+};
+
+/// k3s's whole directory (datastore, volumes, TLS): moved aside, never restored.
+pub const K3S_DIR: &str = "/var/lib/rancher/k3s";
+/// `running.action` while it runs.
+pub const ACTION: &str = "restore-all";
+/// `running.step` values, in order (the page words them).
+pub const STEP_STOPPING: &str = "stopping Melissa";
+pub const STEP_STATE: &str = "restoring Melissa's settings and data";
+pub const STEP_CLUSTER: &str = "starting a fresh cluster";
+pub const STEP_STARTING: &str = "starting Melissa";
+/// Followed by a space and the app's name.
+pub const STEP_APP: &str = "restoring app";
+pub const STEP_DONE: &str = "done";
+/// In the config directory while the device is taken apart (root 0600).
+pub const MARKER_FILE: &str = "restore-all.json";
+const TAILSCALE_UNIT: &str = "melissa-tailscaled.service";
+/// The report's words for an app the fresh cluster doesn't have yet.
+pub const NOT_INSTALLED: &str = "not installed on the fresh cluster: deploy it again from \
+                                 its spec in the backup, then restore it from this backup";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Marker {
+    started: i64,
+    time: i64,
+}
+
+/// What the checks found.
+struct Plan {
+    time: i64,
+    apps: Vec<String>,
+    notes: Vec<String>,
+}
+
+impl Device<'_> {
+    /// Restore the whole device from the run at `at_time` (the latest with Melissa's state
+    /// when `None`). The report has one item per part (`item:state`, `cluster`, `start`,
+    /// `app:<name>`).
+    pub fn restore_all(&self, at_time: Option<i64>, trigger: &str) -> Report {
+        let started = crate::now();
+        let mut report = Report {
+            trigger: trigger.into(),
+            started,
+            ..Report::default()
+        };
+        let Some(host) = self.host else {
+            return fail(
+                report,
+                BackupError::Failed("this device's services can't be reached from here".into()),
+            );
+        };
+        let plan = match self.plan_restore_all(at_time) {
+            Ok(p) => p,
+            Err(e) => return fail(report, e),
+        };
+        if let Err(e) = self.write_marker(started, plan.time) {
+            return fail(report, e);
+        }
+        let say = |step: &str| {
+            tracing::info!("backup: restore of the whole device: {step}");
+            self.running(ACTION, started, step);
+        };
+        let tailscale_ran = host.unit_active(TAILSCALE_UNIT);
+
+        say(STEP_STOPPING);
+        let offline = self.restore_offline(host, &plan, &say, &mut report.items);
+
+        // Whatever happened: Melissa runs again.
+        say(STEP_STARTING);
+        let mut units: Vec<&str> = Vec::new();
+        if offline.is_err() {
+            units.extend_from_slice(CLUSTER_START);
+        }
+        units.push(SERVER_UNIT);
+        if tailscale_ran {
+            units.push(TAILSCALE_UNIT);
+        }
+        let start = host.start_units(&units);
+        if let Err(e) = fsutil::remove_any(&self.config_dir().join(MARKER_FILE)) {
+            tracing::warn!("backup: {e}");
+        }
+        report.items.push(match &start {
+            Ok(()) => ItemResult::ok("start"),
+            Err(e) => ItemResult::failed("start", format!("starting Melissa: {e}")),
+        });
+        if let Err(e) = offline {
+            return fail(report, e);
+        }
+        if let Err(e) = start {
+            return fail(
+                report,
+                BackupError::Failed(format!("starting Melissa: {e}")),
+            );
+        }
+
+        self.restore_apps(&plan, &say, &mut report.items);
+        say(STEP_DONE);
+        report.finished = crate::now();
+        report.ok = report.items.iter().all(|i| i.ok);
+        report
+    }
+
+    fn plan_restore_all(&self, at_time: Option<i64>) -> Result<Plan, BackupError> {
+        let config = self.config()?;
+        let repo = self.open(&config)?;
+        let runs = runs_of(&self.engine.snapshots(&repo, &[])?);
+        let run = match at_time {
+            Some(t) => runs
+                .into_iter()
+                .find(|r| r.time == t)
+                .ok_or_else(|| BackupError::Invalid(format!("there is no backup from {t}")))?,
+            None => runs.into_iter().find(|r| r.state).ok_or_else(|| {
+                BackupError::Invalid(
+                    "there is no backup of Melissa's settings and data to restore".into(),
+                )
+            })?,
+        };
+        if !run.state {
+            return Err(BackupError::Invalid(
+                "this backup has no copy of Melissa's settings and data, so it can't restore \
+                 the whole device"
+                    .into(),
+            ));
+        }
+        let mut notes = Vec::new();
+        match (
+            run.melissa_version.as_deref(),
+            self.melissa_version.as_deref(),
+        ) {
+            (Some(made), Some(running)) => match compare_versions(made, running) {
+                Some(std::cmp::Ordering::Greater) => {
+                    return Err(BackupError::Invalid(format!(
+                        "this backup was made by Melissa {made}, newer than this device's \
+                         {running}: update Melissa first, then restore"
+                    )))
+                }
+                Some(_) => {}
+                None => notes.push(format!(
+                    "made by Melissa {made}, this device runs {running} (not comparable)"
+                )),
+            },
+            (None, _) => notes.push("the backup does not say which Melissa made it".into()),
+            (Some(made), None) => notes.push(format!(
+                "made by Melissa {made}; this device's version is unknown"
+            )),
+        }
+        let apps = run
+            .apps
+            .into_iter()
+            .map(|a| a.name)
+            .filter(|a| valid_app_name(a))
+            .collect();
+        Ok(Plan {
+            time: run.time,
+            apps,
+            notes,
+        })
+    }
+
+    /// Steps 2 to 4 (the server is down meanwhile).
+    fn restore_offline(
+        &self,
+        host: &dyn Host,
+        plan: &Plan,
+        say: &dyn Fn(&str),
+        items: &mut Vec<ItemResult>,
+    ) -> Result<(), BackupError> {
+        if let Err(e) = host.tailscale_logout() {
+            tracing::warn!("backup: Tailscale not logged out: {e}");
+        }
+        host.stop_units(RESTORE_STOP)
+            .map_err(|e| BackupError::Failed(format!("stopping Melissa: {e}")))?;
+        kill_leftovers(host);
+
+        say(STEP_STATE);
+        match self.restore_state(Some(plan.time), &self.root) {
+            Ok(_) => {
+                let mut notes = plan.notes.clone();
+                notes.push(format!(
+                    "the replaced data is kept for {} days next to it",
+                    fsutil::PRE_RESTORE_DAYS
+                ));
+                items.push(ItemResult {
+                    message: Some(notes.join("; ")),
+                    ..ItemResult::ok(STATE_TAG)
+                });
+            }
+            Err(e) => {
+                items.push(ItemResult::failed(STATE_TAG, e.to_string()));
+                return Err(e);
+            }
+        }
+
+        say(STEP_CLUSTER);
+        match self.fresh_cluster(host) {
+            Ok(kept) => items.push(ItemResult {
+                message: kept.map(|p| {
+                    format!(
+                        "the old cluster is kept for {} days in {}",
+                        fsutil::PRE_RESTORE_DAYS,
+                        p.display()
+                    )
+                }),
+                ..ItemResult::ok("cluster")
+            }),
+            Err(e) => {
+                items.push(ItemResult::failed("cluster", e.to_string()));
+                return Err(e);
+            }
+        }
+        host.start_units(CLUSTER_START)
+            .map_err(|e| BackupError::Failed(format!("starting the cluster: {e}")))
+    }
+
+    /// k3s's directory aside (a safety copy), the cluster and Tailscale identity gone, the
+    /// directories made again. Returns the safety copy.
+    fn fresh_cluster(&self, host: &dyn Host) -> Result<Option<PathBuf>, BackupError> {
+        let k3s = at(&self.root, K3S_DIR);
+        let mut kept = None;
+        if let Ok(meta) = k3s.symlink_metadata() {
+            if meta.file_type().is_symlink() {
+                return Err(BackupError::Invalid(format!(
+                    "{} is a symlink; not moving it",
+                    k3s.display()
+                )));
+            }
+            unmount_below(host, &k3s, false).map_err(BackupError::Failed)?;
+            let pre = fsutil::pre_restore_path(&k3s, &fsutil::stamp(crate::now()));
+            std::fs::rename(&k3s, &pre)
+                .map_err(crate::io(format!("moving {} aside", k3s.display())))?;
+            kept = Some(pre);
+        }
+        clear_targets(&self.root, host, FRESH_CLUSTER_WIPE, true)
+            .map_err(|e| BackupError::Failed(e.to_string()))?;
+        clear_targets(&self.root, host, FRESH_CLUSTER_EMPTY, false)
+            .map_err(|e| BackupError::Failed(e.to_string()))?;
+        if let Err(e) = host.restore_layout() {
+            tracing::warn!("backup: directories not made again: {e}");
+        }
+        Ok(kept)
+    }
+
+    /// Step 6: each app of the run, once the fresh cluster answers.
+    fn restore_apps(&self, plan: &Plan, say: &dyn Fn(&str), items: &mut Vec<ItemResult>) {
+        let Some(first) = plan.apps.first() else {
+            return;
+        };
+        let Some(cluster) = self.cluster else {
+            for app in &plan.apps {
+                items.push(ItemResult::failed(
+                    app_tag(app),
+                    "no cluster on this device",
+                ));
+            }
+            return;
+        };
+        say(&format!("{STEP_APP} {first}"));
+        let ready = self.wait_for_cluster(cluster);
+        for app in &plan.apps {
+            say(&format!("{STEP_APP} {app}"));
+            let tag = app_tag(app);
+            let item = match (&ready, cluster.app(app)) {
+                (Err(e), _) => ItemResult::failed(&tag, format!("the cluster did not answer: {e}")),
+                (Ok(()), Err(e)) => ItemResult::failed(&tag, e.to_string()),
+                (Ok(()), Ok(None)) => ItemResult::failed(&tag, NOT_INSTALLED),
+                (Ok(()), Ok(Some(_))) => self.restore_app_of_run(app, plan.time),
+            };
+            items.push(item);
+        }
+    }
+
+    /// One app from the run at `time`, as one report item.
+    fn restore_app_of_run(&self, app: &str, time: i64) -> ItemResult {
+        let staging = self.staging().join(format!("restore-{app}"));
+        let mut parts = Vec::new();
+        let result = self.restore_app_inner(app, Some(time), &staging, &mut parts, &|_| {});
+        let _ = fsutil::remove_any(&staging);
+        let tag = app_tag(app);
+        match result {
+            Err(e) => ItemResult::failed(tag, e.to_string()),
+            Ok(()) if parts.iter().all(|p| p.ok) => ItemResult::ok(tag),
+            Ok(()) => ItemResult::failed(
+                tag,
+                parts
+                    .iter()
+                    .filter(|p| !p.ok)
+                    .map(|p| format!("{}: {}", p.item, p.message.as_deref().unwrap_or("failed")))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ),
+        }
+    }
+
+    /// Wait (at most [`Device::cluster_wait`]) until the cluster lists its apps.
+    fn wait_for_cluster(&self, cluster: &dyn Cluster) -> Result<(), BackupError> {
+        let until = std::time::Instant::now() + self.cluster_wait;
+        loop {
+            match cluster.apps() {
+                Ok(_) => return Ok(()),
+                Err(e) if std::time::Instant::now() >= until => return Err(e),
+                Err(_) => std::thread::sleep(std::time::Duration::from_secs(5)),
+            }
+        }
+    }
+
+    fn write_marker(&self, started: i64, time: i64) -> Result<(), BackupError> {
+        let text = serde_json::to_vec(&Marker { started, time })
+            .map_err(|e| BackupError::Failed(e.to_string()))?;
+        fsutil::ensure_dir(&self.config_dir(), 0o700)?;
+        fsutil::write_atomic(&self.config_dir().join(MARKER_FILE), &text, 0o600, false)
+    }
+
+    /// At every start ([`Device::begin`]): a whole-device restore that was killed while
+    /// Melissa was stopped gets her started again, and is recorded as cut short.
+    pub(crate) fn finish_interrupted_restore(&self) {
+        let path = self.config_dir().join(MARKER_FILE);
+        if path.symlink_metadata().is_err() {
+            return;
+        }
+        let Some(host) = self.host else {
+            return;
+        };
+        tracing::warn!("backup: a restore of the whole device was cut short; starting Melissa");
+        let marker: Option<Marker> = fsutil::read_small(&path, 4096)
+            .ok()
+            .flatten()
+            .and_then(|t| serde_json::from_str(&t).ok());
+        let mut units: Vec<&str> = CLUSTER_START.to_vec();
+        units.push(SERVER_UNIT);
+        if let Err(e) = host.start_units(&units) {
+            tracing::warn!("backup: starting Melissa again: {e}");
+        }
+        if let Err(e) = fsutil::remove_any(&path) {
+            tracing::warn!("backup: {e}");
+        }
+        let report = Report {
+            trigger: "owner".into(),
+            started: marker.map_or(0, |m| m.started),
+            finished: crate::now(),
+            ok: false,
+            error: Some(
+                "the restore of the whole device was cut short; Melissa was started again. \
+                 Try the restore again."
+                    .into(),
+            ),
+            ..Report::default()
+        };
+        if let Err(e) = self.update_status(|s| {
+            s.running = None;
+            s.last_restore = Some(report);
+        }) {
+            tracing::warn!("backup status: {e}");
+        }
+    }
+}

@@ -23,5 +23,10 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
+[dev-dependencies]
+# Tests capture the journal output to check the recovery key never appears in it. Already in the
+# build (the server's logging).
+tracing-subscriber = { workspace = true }
+
 [lints]
 workspace = true

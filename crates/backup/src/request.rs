@@ -1,21 +1,28 @@
 //! The server's requests to the root unit, like the updater's: empty files with fixed names in
-//! [`crate::REQUEST_DIR`] (root:melissa 0770), plus one JSON file for settings that root
-//! checks itself ([`crate::config::ConfigRequest`]). Root acts on the names it knows and
+//! [`crate::REQUEST_DIR`] (root:melissa 0770), plus two JSON files that root checks itself
+//! ([`crate::config::ConfigRequest`], [`AdoptRequest`]). Root acts on the names it knows and
 //! removes every file it finds; it never takes a path or a command from a request (a target
 //! must be below [`crate::DRIVES_DIR`]).
 //!
 //! | file | does |
 //! |---|---|
 //! | `config.json` | change target, encryption, schedule or retention |
+//! | `adopt.json` | use the backups already on a drive (target and the recovery key as typed; 0600) |
 //! | `init` | set up the target: a new repository in an empty directory (and a recovery key) |
 //! | `ack-key` | the owner has the recovery key: the server's copy goes |
-//! | `run` | back up now |
+//! | `list` | write `snapshots.json` (the runs on the drive) into the status directory |
 //! | `restore-<app>` / `restore-<app>@<unix time>` | restore one app (latest / that run) |
+//! | `restore-all` / `restore-all@<unix time>` | restore the whole device (latest / that run) |
+//! | `run` | back up now |
+//!
+//! `restore-all` is the whole device, so an app named `all` can't be restored by request
+//! ([`Requester::ask`] refuses it; root by hand can: `melissa-server backup restore-app all`).
 
 use std::path::{Path, PathBuf};
 
 use melissa_agent::{AuditLog, AuditRecord};
 use melissa_appspec::valid_app_name;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     config::{ConfigRequest, MAX_CONFIG_BYTES},
@@ -25,15 +32,51 @@ use crate::{
 };
 
 pub const CONFIG_REQUEST: &str = "config.json";
+/// Use the backups on a drive: [`AdoptRequest`], written 0600 (it holds the recovery key).
+pub const ADOPT_REQUEST: &str = "adopt.json";
+const MAX_ADOPT_BYTES: u64 = 4096;
+/// The name of the whole-device restore (`restore-all[@t]`).
+pub const RESTORE_ALL: &str = "restore-all";
+
+/// Use the backups on `target` (a drive below [`crate::DRIVES_DIR`]), opened with `key` when
+/// they are encrypted. `Debug` never prints the key.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdoptRequest {
+    pub target: PathBuf,
+    /// The recovery key as the owner typed it; `None` for unencrypted backups.
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+impl std::fmt::Debug for AdoptRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdoptRequest")
+            .field("target", &self.target)
+            .field("key", &self.key.as_ref().map(|_| ".."))
+            .finish()
+    }
+}
 
 /// One request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     Config(ConfigRequest),
+    Adopt(AdoptRequest),
     Init,
     AckKey,
+    List,
     RestoreApp { app: String, at: Option<i64> },
+    RestoreAll { at: Option<i64> },
     Run,
+}
+
+/// `@<unix time>`: digits only (`+5` and `-1` would parse too), after 1970.
+fn parse_time(t: &str) -> Option<i64> {
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    t.parse::<i64>().ok().filter(|t| *t > 0)
 }
 
 impl Request {
@@ -41,34 +84,42 @@ impl Request {
     pub fn file_name(&self) -> String {
         match self {
             Self::Config(_) => CONFIG_REQUEST.into(),
+            Self::Adopt(_) => ADOPT_REQUEST.into(),
             Self::Init => "init".into(),
             Self::AckKey => "ack-key".into(),
+            Self::List => "list".into(),
             Self::Run => "run".into(),
             Self::RestoreApp { app, at: None } => format!("restore-{app}"),
             Self::RestoreApp { app, at: Some(t) } => format!("restore-{app}@{t}"),
+            Self::RestoreAll { at: None } => RESTORE_ALL.into(),
+            Self::RestoreAll { at: Some(t) } => format!("{RESTORE_ALL}@{t}"),
         }
     }
 
-    /// A request named `name` (not `config.json`, which has contents).
+    /// A request named `name` (not `config.json` or `adopt.json`, which have contents).
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "init" => return Some(Self::Init),
             "ack-key" => return Some(Self::AckKey),
+            "list" => return Some(Self::List),
             "run" => return Some(Self::Run),
+            RESTORE_ALL => return Some(Self::RestoreAll { at: None }),
             _ => {}
+        }
+        if let Some(t) = name
+            .strip_prefix(RESTORE_ALL)
+            .and_then(|r| r.strip_prefix('@'))
+        {
+            return Some(Self::RestoreAll {
+                at: Some(parse_time(t)?),
+            });
         }
         let rest = name.strip_prefix("restore-")?;
         let (app, at) = match rest.split_once('@') {
-            Some((app, t)) => {
-                // Digits only (`+5` would parse too).
-                if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                (app, Some(t.parse::<i64>().ok().filter(|t| *t > 0)?))
-            }
+            Some((app, t)) => (app, Some(parse_time(t)?)),
             None => (rest, None),
         };
-        valid_app_name(app).then(|| Self::RestoreApp {
+        (valid_app_name(app) && app != "all").then(|| Self::RestoreApp {
             app: app.into(),
             at,
         })
@@ -78,25 +129,34 @@ impl Request {
     fn rank(&self) -> u8 {
         match self {
             Self::Config(_) => 0,
-            Self::Init => 1,
-            Self::AckKey => 2,
-            Self::RestoreApp { .. } => 3,
-            Self::Run => 4,
+            Self::Adopt(_) => 1,
+            Self::Init => 2,
+            Self::AckKey => 3,
+            Self::List => 4,
+            Self::RestoreApp { .. } => 5,
+            Self::RestoreAll { .. } => 6,
+            Self::Run => 7,
         }
     }
 
-    /// For the audit log.
+    /// For the audit log and the journal. Never the recovery key.
     pub fn describe(&self) -> String {
         match self {
             Self::Config(c) => format!(
                 "change backup settings ({})",
                 serde_json::to_string(c).unwrap_or_default()
             ),
+            Self::Adopt(a) => format!("use the backups on {}", a.target.display()),
             Self::Init => "set up the backup drive".into(),
             Self::AckKey => "recovery key kept by the owner".into(),
+            Self::List => "list the backups on the drive".into(),
             Self::Run => "back up now".into(),
             Self::RestoreApp { app, at: None } => format!("restore {app} (latest backup)"),
             Self::RestoreApp { app, at: Some(t) } => format!("restore {app} (backup of {t})"),
+            Self::RestoreAll { at: None } => "restore the whole device (latest backup)".into(),
+            Self::RestoreAll { at: Some(t) } => {
+                format!("restore the whole device (backup of {t})")
+            }
         }
     }
 }
@@ -132,13 +192,26 @@ impl Requester {
     }
 
     /// Leave `request` (audited `backup.requested`). Asking again while one waits changes
-    /// nothing; a settings request replaces a waiting one.
+    /// nothing; a settings or adopt request replaces a waiting one. An adopt request holds
+    /// the recovery key: it is written 0600 (a temporary file created 0600, then renamed),
+    /// so only the server's user and root can read it, and root deletes it as it reads it.
     pub fn ask(&self, request: &Request, actor: &str) -> Result<(), BackupError> {
         let path = self.dir.join(request.file_name());
         match request {
             Request::Config(c) => {
                 let text = serde_json::to_vec(c).map_err(|e| BackupError::Failed(e.to_string()))?;
                 fsutil::write_atomic(&path, &text, 0o660, false)?;
+            }
+            Request::Adopt(a) => {
+                let text = serde_json::to_vec(a).map_err(|e| BackupError::Failed(e.to_string()))?;
+                fsutil::write_atomic(&path, &text, 0o600, false)?;
+            }
+            Request::RestoreApp { app, .. } if app == "all" => {
+                return Err(BackupError::Invalid(
+                    "an app named `all` can't be restored from here (`restore-all` is the whole \
+                     device); root can: melissa-server backup restore-app all"
+                        .into(),
+                ));
             }
             _ => {
                 use std::os::unix::fs::OpenOptionsExt;
@@ -223,6 +296,16 @@ pub fn take(dir: &Path) -> Result<(Vec<Request>, Vec<String>), BackupError> {
                 Ok(None) => continue,
                 Err(e) => Err(format!("settings request refused: {e}")),
             }
+        } else if name == ADOPT_REQUEST {
+            // It holds the recovery key: removed right below, before anything else happens,
+            // and its parse error (which could quote it) is never passed on.
+            match fsutil::read_small(&path, MAX_ADOPT_BYTES) {
+                Ok(Some(text)) => serde_json::from_str::<AdoptRequest>(&text)
+                    .map(Request::Adopt)
+                    .map_err(|_| ADOPT_UNREADABLE.to_string()),
+                Ok(None) => continue,
+                Err(_) => Err(ADOPT_UNREADABLE.to_string()),
+            }
         } else {
             Request::from_name(&name).ok_or_else(|| format!("unknown request `{}`", short(&name)))
         };
@@ -239,6 +322,8 @@ pub fn take(dir: &Path) -> Result<(Vec<Request>, Vec<String>), BackupError> {
 
 /// How long the server's temporary file may sit in the request directory.
 const TEMP_GRACE_SECS: u64 = 60;
+/// The problem for an adopt request that can't be read (never its contents).
+const ADOPT_UNREADABLE: &str = "the request to use a backup drive could not be read";
 /// Requests taken while another run held the lock, in root's config directory (outside the
 /// watched directory, so they don't start the unit again and again).
 pub const HELD_FILE: &str = "held-requests.json";
@@ -259,14 +344,16 @@ struct Held {
     config: Option<ConfigRequest>,
 }
 
-/// Keep `requests` in `config_dir` for the next run (added to any already held).
+/// Keep `requests` in `config_dir` for the next run (added to any already held). An adopt
+/// request is never kept (it holds the recovery key): the caller tells the owner to try again.
 pub fn hold(config_dir: &Path, requests: &[Request]) -> Result<(), BackupError> {
-    if requests.is_empty() {
+    if requests.iter().all(|r| matches!(r, Request::Adopt(_))) {
         return Ok(());
     }
     let mut held = load_held(config_dir)?;
     for r in requests {
         match r {
+            Request::Adopt(_) => {}
             Request::Config(c) => held.config = Some(c.clone()),
             other => {
                 let name = other.file_name();
@@ -333,9 +420,23 @@ mod tests {
                 app: "a-b".into(),
                 at: Some(1_795_921_200),
             },
+            Request::RestoreApp {
+                app: "allx".into(),
+                at: None,
+            },
+            Request::List,
+            Request::RestoreAll { at: None },
+            Request::RestoreAll {
+                at: Some(1_795_921_200),
+            },
         ] {
             assert_eq!(Request::from_name(&r.file_name()), Some(r.clone()), "{r:?}");
         }
+        assert_eq!(Request::List.file_name(), "list");
+        assert_eq!(
+            Request::RestoreAll { at: Some(7) }.file_name(),
+            "restore-all@7"
+        );
         for bad in [
             "",
             "restore-",
@@ -345,11 +446,81 @@ mod tests {
             "restore-x@-5",
             "restore-x@+5",
             "restore-x@5@6",
+            "restore-all@",
+            "restore-all@-1",
+            "restore-all@+5",
+            "restore-all@1x",
+            "restore-all@0",
+            "restore-all@99999999999999999999",
+            "restore-all@1@2",
             "runs",
+            "lists",
             "config.json",
+            "adopt.json",
         ] {
             assert_eq!(Request::from_name(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn an_app_named_all_is_never_asked_for_by_name() {
+        let d = scratch("requests-all");
+        let r = Requester::new(&d, d.join("status"), None);
+        let all = Request::RestoreApp {
+            app: "all".into(),
+            at: None,
+        };
+        assert!(r.ask(&all, "owner").is_err());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_adopt_request_is_private_taken_once_and_never_held() {
+        use std::os::unix::fs::MetadataExt;
+        let d = scratch("requests-adopt");
+        let req = d.join("req");
+        std::fs::create_dir(&req).unwrap();
+        let audit_path = d.join("audit.jsonl");
+        let r = Requester::new(
+            &req,
+            d.join("status"),
+            Some(AuditLog::new(audit_path.clone())),
+        );
+        let key = "SECRETKEYTEXT-0000";
+        let adopt = Request::Adopt(AdoptRequest {
+            target: "/run/melissa-backup/usb1".into(),
+            key: Some(key.into()),
+        });
+        r.ask(&adopt, "owner").unwrap();
+        let path = req.join(ADOPT_REQUEST);
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+        // Neither the audit line nor Debug shows the key.
+        let audit = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(audit.contains("use the backups on /run/melissa-backup/usb1"));
+        assert!(!audit.contains(key), "{audit}");
+        assert!(!format!("{adopt:?}").contains(key));
+        // Root takes it (and the file is gone at once).
+        let (taken, problems) = take(&req).unwrap();
+        assert_eq!(taken, vec![adopt.clone()]);
+        assert!(problems.is_empty());
+        assert!(!path.exists());
+        // Held while busy: dropped, never written to the held file.
+        hold(&d, &[adopt.clone(), Request::Run]).unwrap();
+        let held = std::fs::read_to_string(d.join(HELD_FILE)).unwrap();
+        assert!(!held.contains(key) && !held.contains("adopt"), "{held}");
+        assert_eq!(take_held(&d).unwrap(), vec![Request::Run]);
+        hold(&d, &[adopt]).unwrap();
+        assert!(!d.join(HELD_FILE).exists());
+        // A malformed one is a problem that never quotes it.
+        std::fs::write(
+            &path,
+            format!(r#"{{"target": 5, "key": 12345, "x": "{key}"}}"#),
+        )
+        .unwrap();
+        let (taken, problems) = take(&req).unwrap();
+        assert!(taken.is_empty());
+        assert_eq!(problems, [ADOPT_UNREADABLE]);
+        assert!(!path.exists());
     }
 
     #[test]

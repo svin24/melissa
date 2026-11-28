@@ -1886,15 +1886,32 @@ Roadmap (rough, phases may overlap):
     result, drive away, waiting for the drive), the schedule, and Restore one app from the latest backup
     (typed word RESTORE, password again, the 7-day safety copy said). The key appears after root's `init`
     (the board shows it at once). Not built, shown disabled with the reason: **Restore everything** and
-    **picking an older backup** (no request lists a repository's snapshots or restores Melissa's state;
-    `restore-<app>@<t>` exists but the page has no snapshot list to pick from). Also open: the restore
+    **picking an older backup**. Root's side of both is built since 2026-11-28: the `list` request writes
+    `snapshots.json` (runs newest first, with the release, complete or not, apps and sizes; also after
+    every run and adoption; the server reads it with `load_snapshots`, which drops runs that fail its
+    checks), and `restore-all[@t]` restores the whole device (design doc, "Restore flows"). Also open: the restore
     report doesn't name the app (the page says "the restore finished"), no progress in bytes (the
     progress bar is indeterminate), sizes are bytes added per run, not totals per app. (d) First-run
     "restore this device": the setup's new first step (Start fresh / Restore from a backup) is built; the
     Restore page (drive, backup, recovery key) is **shown disabled with the reason** and offers "Start
-    fresh instead", because root has no request yet to adopt a drive's repository with a typed key, list its
-    snapshots, `restore_state`, and redeploy each app from its backed-up spec. Whether to offer the raw k3s
-    rollback there is open. Security when it is built: it sits after the claim today (the setup code was
+    fresh instead". Root's side built 2026-11-28: `adopt.json` (target + the key as typed, written 0600,
+    removed as root reads it, never held; 5 wrong keys in 15 minutes and further tries wait; outcome in
+    `status.json` `last_adopt`), `list`, and `restore-all[@t]` (stops Melissa, Tailscale and k3s as the
+    factory reset does, `restore_state`, k3s's directory moved aside for 7 days, cluster and Tailscale
+    identity removed, k3s and the server started again whatever failed, then each app of the run).
+    **Not built: redeploying an app from its backed-up spec.** Deploying lives in the server
+    (`melissa_cluster::app_tools` `Deployer`: async, the write identity, ports, ownership, network
+    policies, generated Secrets, the device's domain); root's `crates/backup` has only kubectl
+    `scale`/`apply_secrets`. So on the fresh cluster every app is reported "not installed: deploy it again
+    from its spec in the backup, then restore it from this backup" (`restore-<app>@<t>` then works). To
+    decide: the server redeploys the run's apps from their `app.json` specs after it starts (root would
+    hand it the checked specs in the status directory) and then asks `restore-<app>@<t>`, or root renders
+    and applies them itself. Also open: an app named `all` can't be restored by request (`restore-all` is
+    the whole device; root by hand can); whole-device restore checked with fakes and real restic, not yet
+    in the container (systemctl from the backup unit, unmounts, k3s coming up fresh); the 7-day safety
+    copies outside k3s (`/var/lib/melissa.pre-restore-*`, `etc-melissa.pre-restore-*`,
+    `/var/lib/rancher/k3s.pre-restore-*`) survive a factory reset until they expire. Whether to offer the
+    raw k3s rollback there is open. Security when it is built: it sits after the claim today (the setup code was
     proven at /claim); if it moves before the claim it must take the setup code as well as the key, and
     every name from the backup (apps, paths) is checked before use (PAIRING research source #11, Home
     Assistant's backup path traversal). (e) Unencrypted backups still hold k3s's keys (the raw snapshot) and
@@ -1902,8 +1919,10 @@ Roadmap (rough, phases may overlap):
     the owner when backups fail or are overdue. (g) Nix packaging of the root unit (container only
     today). (h) Offsite (M4): a second repository on a VPS (rest-server or sftp) with the same engine.
     (i) Q112 (d): whether backups should keep rotated transcript files. (j) From
-    `docs/design/STATE-INVENTORY-2026-11-28.md` "For the backup feature", not done yet: record the Melissa
-    release with the state snapshot and refuse a restore into an older image; and the state copy is taken
+    `docs/design/STATE-INVENTORY-2026-11-28.md` "For the backup feature": ~~record the Melissa release with
+    the state snapshot and refuse a restore into an older image~~ done 2026-11-28 (tag
+    `melissa-version:<release>` on every snapshot of a run, the release the Updates page shows;
+    `restore-all` refuses a newer one, allows an unknown one and says so); not done yet: the state copy is taken
     while the server runs (every store writes whole files atomically, so files may be of different moments,
     never half written): stop the server or hold its store locks for the copy?
 114. Install on another drive (owner approved the design 2026-11-28: Penpot "Draft — Disk space"; not built).

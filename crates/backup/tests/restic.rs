@@ -18,10 +18,12 @@ use melissa_backup::{
     at,
     config::{ConfigRequest, Schedule},
     engine::{BackupEngine, Restic},
+    key::RecoveryKey,
     marker,
-    request::Request,
+    request::{AdoptRequest, Request, Requester},
     run::{Device, STATE_TAG},
-    status::{self, Status},
+    snapshots::load_snapshots,
+    status::{self, AdoptError, Status},
     BackupError, DRIVES_DIR,
 };
 
@@ -655,6 +657,96 @@ fn a_tampered_backup_cannot_move_root_directories_or_secrets() {
     );
     assert_eq!(read(&storage.join("pvc-notes-data/a.txt")), "live");
     assert!(safety_copies(&storage.join("pvc-notes-data")).is_empty());
+}
+
+/// Every file below `dir` with its size, sorted.
+fn tree(dir: &Path) -> Vec<(PathBuf, u64)> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let m = e.metadata().unwrap();
+            if m.is_dir() {
+                todo.push(e.path());
+            } else {
+                out.push((e.path(), m.len()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn the_list_of_runs_and_adopting_a_drive_by_request() {
+    let engine = need_restic!();
+    let root = scratch("list");
+    state_fixture(&root);
+    let mut device = test_device(&root, &engine);
+    device.melissa_version = Some("0.4.0".into());
+    let drive = set_up(&device, &root, true);
+    let key = status::pending_key(&device.status_dir()).unwrap().unwrap();
+    device.handle(&Request::Run).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    device.handle(&Request::Run).unwrap();
+    let list = load_snapshots(&device.status_dir())
+        .unwrap()
+        .expect("a list");
+    assert_eq!(list.runs.len(), 2, "{list:#?}");
+    assert!(list.runs[0].time > list.runs[1].time);
+    for run in &list.runs {
+        assert!(run.state && run.complete, "{run:#?}");
+        assert_eq!(run.melissa_version.as_deref(), Some("0.4.0"));
+        assert!(run.bytes > 0, "restic's summary has the size: {run:#?}");
+    }
+    // The run times are the ones a restore takes.
+    let config = device.config().unwrap();
+    let repo = device.open(&config).unwrap();
+    let states = engine.snapshots(&repo, &[STATE_TAG.into()]).unwrap();
+    assert_eq!(states.last().unwrap().time, list.runs[0].time);
+
+    // The drive goes to a new device, which asks to use it: first with a wrong key.
+    let other = scratch("list-adopt");
+    let moved = at(&other, DRIVES_DIR).join("usb1");
+    std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    std::fs::rename(&drive, &moved).unwrap();
+    let before = tree(&moved);
+    let d2 = test_device(&other, &engine);
+    std::fs::create_dir_all(d2.request_dir()).unwrap();
+    let requester = Requester::new(d2.request_dir(), d2.status_dir(), None);
+    let wrong = RecoveryKey::from_entropy(&[1; 20]);
+    for (typed, ok) in [(wrong.expose(), false), (key.expose(), true)] {
+        requester
+            .ask(
+                &Request::Adopt(AdoptRequest {
+                    target: moved.clone(),
+                    key: Some(typed.to_string()),
+                }),
+                "owner",
+            )
+            .unwrap();
+        d2.unit(&jiff::Zoned::now()).unwrap();
+        let s = requester.status().unwrap();
+        let last = s.last_adopt.clone().unwrap();
+        assert_eq!(last.ok, ok, "{last:?}");
+        if !ok {
+            assert_eq!(last.error, Some(AdoptError::WrongKey));
+            assert!(load_snapshots(&d2.status_dir()).unwrap().is_none());
+        }
+        let text = read(&d2.status_dir().join(status::STATUS_FILE));
+        assert!(!text.contains(wrong.expose()) && !text.contains(key.expose()));
+    }
+    assert_eq!(
+        load_snapshots(&d2.status_dir())
+            .unwrap()
+            .unwrap()
+            .runs
+            .len(),
+        2
+    );
+    assert!(requester.status().unwrap().ready);
+    // Adopting only read the drive.
+    assert_eq!(tree(&moved), before);
 }
 
 #[test]

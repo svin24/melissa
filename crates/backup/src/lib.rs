@@ -8,7 +8,8 @@
 //!   It is started by a path unit when the server leaves a request in [`REQUEST_DIR`], and by an
 //!   hourly timer that runs the backup when the schedule says so.
 //! - The server (user `melissa`) only creates fixed-name request files ([`request::Request`];
-//!   one JSON file for settings, checked by root) and reads [`status::Status`] from
+//!   JSON files for settings and for adopting a drive, checked by root) and reads
+//!   [`status::Status`] and the list of runs ([`snapshots::load_snapshots`]) from
 //!   [`STATUS_DIR`]. No agent tool reaches either, and nothing that reads a Secret value runs
 //!   in the server.
 //!
@@ -37,6 +38,7 @@ pub mod key;
 pub mod marker;
 pub mod request;
 pub mod run;
+pub mod snapshots;
 pub mod status;
 
 /// Root's backup settings, the device's copy of the recovery key and the staging area

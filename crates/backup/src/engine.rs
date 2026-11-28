@@ -39,12 +39,37 @@ pub struct Snapshot {
     pub time: i64,
     pub tags: Vec<String>,
     pub paths: Vec<String>,
+    /// The size of what was backed up (restic's summary, 0.17+); 0 when unknown.
+    pub bytes: u64,
 }
 
 impl Snapshot {
     pub fn has_tags(&self, tags: &[String]) -> bool {
         tags.iter().all(|t| self.tags.contains(t))
     }
+}
+
+/// The item a snapshot belongs to, for retention: its `item:` tag, or its `app:` and `part:`
+/// tags, sorted; other tags (the release, the run's app count) left out so they never split
+/// an item's history. `None` for anything that isn't one of Melissa's shapes (left alone).
+pub fn item_key(tags: &[String]) -> Option<Vec<String>> {
+    let mut key: Vec<String> = tags
+        .iter()
+        .filter(|t| t.starts_with("item:") || t.starts_with("app:") || t.starts_with("part:"))
+        .cloned()
+        .collect();
+    key.sort();
+    key.dedup();
+    let ok = match key.as_slice() {
+        [one] => one == "item:state" || one == "item:k3s",
+        [app, part] => {
+            app.strip_prefix("app:")
+                .is_some_and(melissa_appspec::valid_app_name)
+                && (part == "part:files" || part == "part:dump")
+        }
+        _ => false,
+    };
+    ok.then_some(key)
 }
 
 /// What a backup added.
@@ -99,7 +124,7 @@ pub trait BackupEngine {
         file: &str,
         consumer: &mut Command,
     ) -> Result<(), BackupError>;
-    /// Apply the retention policy to every group of snapshots (host + tags) and prune.
+    /// Apply the retention policy to each item's snapshots ([`item_key`]) and prune.
     /// Returns how many snapshots went.
     fn forget(&self, repo: &Repo, retention: &Retention) -> Result<usize, BackupError>;
 }
@@ -239,6 +264,11 @@ fn parse_summary(stdout: &str, incomplete: bool) -> Result<Added, BackupError> {
 /// `snapshots --json`: a JSON array.
 pub fn parse_snapshots(stdout: &str) -> Result<Vec<Snapshot>, BackupError> {
     #[derive(Deserialize)]
+    struct RawSummary {
+        #[serde(default)]
+        total_bytes_processed: u64,
+    }
+    #[derive(Deserialize)]
     struct Raw {
         id: String,
         time: String,
@@ -246,6 +276,8 @@ pub fn parse_snapshots(stdout: &str) -> Result<Vec<Snapshot>, BackupError> {
         tags: Vec<String>,
         #[serde(default)]
         paths: Vec<String>,
+        #[serde(default)]
+        summary: Option<RawSummary>,
     }
     let raw: Vec<Raw> = serde_json::from_str(stdout.trim())
         .map_err(|e| BackupError::Engine(format!("snapshot list: {e}")))?;
@@ -262,11 +294,27 @@ pub fn parse_snapshots(stdout: &str) -> Result<Vec<Snapshot>, BackupError> {
                 time,
                 tags: r.tags,
                 paths: r.paths,
+                bytes: r.summary.map_or(0, |s| s.total_bytes_processed),
             })
         })
         .collect::<Result<_, BackupError>>()?;
     out.sort_by_key(|s| s.time);
     Ok(out)
+}
+
+/// How many snapshots a `forget --json` removed (its output is a JSON array of groups).
+fn forgotten(stdout: &str) -> usize {
+    stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find_map(|v| v.as_array().cloned())
+        .map(|groups| {
+            groups
+                .iter()
+                .map(|g| g["remove"].as_array().map_or(0, Vec::len))
+                .sum()
+        })
+        .unwrap_or(0)
 }
 
 /// A snapshot id as restic prints them (hex).
@@ -289,7 +337,8 @@ impl BackupEngine for Restic {
     }
 
     fn repo_id(&self, repo: &Repo) -> Result<String, BackupError> {
-        let (out, _) = run(self.command(repo, &["cat", "config"]), false)?;
+        // Read only: no lock file on the drive (adopting a drive never writes to it).
+        let (out, _) = run(self.command(repo, &["--no-lock", "cat", "config"]), false)?;
         let v: serde_json::Value = serde_json::from_str(out.trim())
             .map_err(|e| BackupError::Engine(format!("repository config: {e}")))?;
         v["id"]
@@ -335,7 +384,8 @@ impl BackupEngine for Restic {
     }
 
     fn snapshots(&self, repo: &Repo, tags: &[String]) -> Result<Vec<Snapshot>, BackupError> {
-        let mut cmd = self.command(repo, &["snapshots", "--host", &self.host]);
+        // Read only (see repo_id); runs are one at a time anyway (Device::lock).
+        let mut cmd = self.command(repo, &["--no-lock", "snapshots", "--host", &self.host]);
         if !tags.is_empty() {
             cmd.arg("--tag").arg(tags.join(","));
         }
@@ -410,31 +460,35 @@ impl BackupEngine for Restic {
 
     fn forget(&self, repo: &Repo, retention: &Retention) -> Result<usize, BackupError> {
         retention.validate()?;
-        let mut cmd = self.command(
-            repo,
-            &[
-                "forget",
-                "--prune",
-                "--host",
-                &self.host,
-                "--group-by",
-                "host,tags",
-            ],
-        );
-        cmd.args(retention.forget_args());
-        let (out, _) = run(cmd, false)?;
-        // The first line is the forget groups (a JSON array); prune's lines follow.
-        let removed = out
-            .lines()
-            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-            .find_map(|v| v.as_array().cloned())
-            .map(|groups| {
-                groups
-                    .iter()
-                    .map(|g| g["remove"].as_array().map_or(0, Vec::len))
-                    .sum()
-            })
-            .unwrap_or(0);
+        // One forget per item (not `--group-by host,tags`: the release tag would start a new
+        // group with every update, and old groups would never shrink), then one prune.
+        let items: std::collections::BTreeSet<Vec<String>> = self
+            .snapshots(repo, &[])?
+            .iter()
+            .filter_map(|s| item_key(&s.tags))
+            .collect();
+        let mut removed = 0;
+        for key in items {
+            let tags = key.join(",");
+            let mut cmd = self.command(
+                repo,
+                &[
+                    "forget",
+                    "--host",
+                    &self.host,
+                    "--tag",
+                    &tags,
+                    "--group-by",
+                    "host",
+                ],
+            );
+            cmd.args(retention.forget_args());
+            let (out, _) = run(cmd, false)?;
+            removed += forgotten(&out);
+        }
+        if removed > 0 {
+            run(self.command(repo, &["prune"]), false)?;
+        }
         Ok(removed)
     }
 }
@@ -473,13 +527,44 @@ mod tests {
         assert_eq!((a.bytes_added, a.files), (42, 3));
         assert!(parse_summary("{}", false).is_err());
 
-        let list = r#"[{"time":"2026-11-29T03:00:00Z","id":"bb","tags":["app:a","part:files"],"paths":["/x"]},
+        let list = r#"[{"time":"2026-11-29T03:00:00Z","id":"bb","tags":["app:a","part:files"],"paths":["/x"],
+                        "summary":{"total_bytes_processed":4096,"data_added":12}},
                       {"time":"2026-11-22T03:00:00.000000001+00:00","id":"aa"}]"#;
         let s = parse_snapshots(list).unwrap();
         assert_eq!(s[0].id, "aa");
+        assert_eq!((s[0].bytes, s[1].bytes), (0, 4096));
         assert_eq!(s[1].time, 1_795_921_200);
         assert!(s[1].has_tags(&["app:a".into()]));
         assert!(!s[0].has_tags(&["app:a".into()]));
+    }
+
+    #[test]
+    fn retention_groups_by_item_only() {
+        let t = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            item_key(&t(&[
+                "melissa-version:0.4.0",
+                "item:state",
+                "melissa-apps:3"
+            ])),
+            Some(t(&["item:state"]))
+        );
+        assert_eq!(
+            item_key(&t(&["part:files", "melissa-version:0.5.0", "app:notes"])),
+            Some(t(&["app:notes", "part:files"]))
+        );
+        for odd in [
+            &["app:notes"][..],
+            &["item:other"],
+            &["app:../x", "part:files"],
+            &["app:a", "part:files", "item:state"],
+            &["app:a", "part:other"],
+            &[],
+        ] {
+            assert_eq!(item_key(&t(odd)), None, "{odd:?}");
+        }
+        assert_eq!(forgotten(r#"[{"remove":[{},{}]},{"remove":null},{}]"#), 2);
+        assert_eq!(forgotten("nothing"), 0);
     }
 
     #[test]

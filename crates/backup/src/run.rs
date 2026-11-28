@@ -1,6 +1,6 @@
-//! The root unit's work: set up a drive, back up, apply retention, restore one app, and the
-//! parts of a whole-device restore ([`Device`]). Everything here runs as root, one run at a
-//! time ([`Device::lock`]).
+//! The root unit's work: set up a drive, back up, apply retention, restore one app, adopt a
+//! drive's backups ([`adopt`]) and restore the whole device ([`whole`]) ([`Device`]).
+//! Everything here runs as root, one run at a time ([`Device::lock`]).
 
 use std::{
     fs::File,
@@ -11,6 +11,7 @@ use std::{
 
 use jiff::Zoned;
 use melissa_appspec::{BackupMode, RestoreHook};
+use melissa_settings::factory_reset::Host;
 
 use crate::{
     apps::{
@@ -23,12 +24,20 @@ use crate::{
     key::RecoveryKey,
     marker,
     request::{self, Request},
+    snapshots::{self, Snapshots, APPS_TAG, SNAPSHOTS_FORMAT},
     status::{self, ItemResult, Report, Running, Status},
     BackupError, CONFIG_DIR, DRIVES_DIR, REQUEST_DIR, STATUS_DIR,
 };
 
+pub mod adopt;
+#[cfg(test)]
+mod tests;
+pub mod whole;
+
 /// The device's copy of the recovery key, in [`CONFIG_DIR`] (root 0600).
 pub const KEY_FILE: &str = "key";
+/// A key being tried by [`Device::adopt`] (root 0600), renamed to [`KEY_FILE`] once it works.
+const ADOPT_KEY_FILE: &str = "key.adopting";
 /// Tags: one item per snapshot group.
 pub const STATE_TAG: &str = "item:state";
 pub const K3S_TAG: &str = "item:k3s";
@@ -56,6 +65,14 @@ pub struct Device<'a> {
     /// The target must be a mounted drive ([`Device::check_drive`]). Only tests turn it off
     /// (their drives are plain directories).
     pub require_mounted: bool,
+    /// The running Melissa release (recorded with every snapshot, [`snapshots::VERSION_TAG`];
+    /// a whole-device restore refuses a backup made by a newer one). `None`: unknown.
+    pub melissa_version: Option<String>,
+    /// The system's units, mounts and Tailscale (the factory reset's [`Host`]); a whole-device
+    /// restore needs it. `None` in tests of the other parts.
+    pub host: Option<&'a dyn Host>,
+    /// How long a whole-device restore waits for the fresh cluster to answer.
+    pub cluster_wait: Duration,
 }
 
 /// Apps this unit scaled down and must start again, in [`CONFIG_DIR`] (`{app: replicas}`):
@@ -74,6 +91,9 @@ impl<'a> Device<'a> {
             stop_timeout: Duration::from_secs(180),
             ready_timeout: Duration::from_secs(300),
             require_mounted: true,
+            melissa_version: None,
+            host: None,
+            cluster_wait: Duration::from_secs(600),
         }
     }
 
@@ -130,10 +150,12 @@ impl<'a> Device<'a> {
 
     // --- housekeeping at every start ------------------------------------------------------
 
-    /// [`Device::lock`], then put right what a killed run left: apps still scaled down by it
-    /// are started again, and restore safety copies older than seven days go.
+    /// [`Device::lock`], then put right what a killed run left: a whole-device restore cut
+    /// short gets Melissa started again, apps still scaled down by a run are started again,
+    /// and restore safety copies older than seven days go.
     pub fn begin(&self) -> Result<File, BackupError> {
         let lock = self.lock()?;
+        self.finish_interrupted_restore();
         if let Err(e) = self.reconcile_scaled() {
             tracing::warn!("backup: starting apps a stopped run left down: {e}");
         }
@@ -153,10 +175,13 @@ impl<'a> Device<'a> {
         Ok(lock)
     }
 
-    /// Where restores leave safety copies: next to app volumes, Melissa's state directories
-    /// and k3s's server files.
+    /// Where restores leave safety copies: next to app volumes, Melissa's state directories,
+    /// k3s's server files and k3s's whole directory (a whole-device restore).
     fn safety_copy_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = vec![self.storage_root(), self.k3s_server()];
+        if let Some(parent) = Path::new(whole::K3S_DIR).parent() {
+            dirs.push(at(&self.root, parent));
+        }
         for d in inventory::BACKUP_STATE {
             if let Some(parent) = Path::new(d).parent() {
                 let p = at(&self.root, parent);
@@ -382,7 +407,9 @@ impl<'a> Device<'a> {
     }
 
     /// Use the backups already on the configured target (a new device, or this one after a
-    /// factory reset): its marker says whether a key is needed; restic must open it.
+    /// factory reset): its marker says whether a key is needed; restic must open it. Nothing
+    /// is written to the drive, and the device's settings and key only change once restic has
+    /// opened the repository with the new key (a wrong key leaves the current setup as it is).
     pub fn adopt(&self, config: &mut Config, key: Option<RecoveryKey>) -> Result<(), BackupError> {
         let target = config.target.clone().ok_or(BackupError::NotConfigured)?;
         self.check_drive(&target)?;
@@ -390,31 +417,46 @@ impl<'a> Device<'a> {
             BackupError::DriveMissing(format!("no Melissa backups in {}", target.display()))
         })?;
         fsutil::ensure_dir(&self.config_dir(), 0o700)?;
+        // The key to try, in a file of its own (root 0600) until it has opened the repository.
+        let trial = self.config_dir().join(ADOPT_KEY_FILE);
         let password_file = match (m.encrypted, key) {
             (true, Some(k)) => {
-                k.save(&self.key_path())?;
-                Some(self.key_path())
+                k.save(&trial)?;
+                Some(trial.clone())
             }
             (true, None) => {
                 return Err(BackupError::Invalid(
                     "these backups are encrypted: the recovery key is needed".into(),
                 ))
             }
-            (false, _) => {
-                fsutil::remove_any(&self.key_path())?;
-                None
-            }
+            (false, _) => None,
         };
         let repo = Repo {
             path: marker::repo_path(&target),
             password_file,
         };
-        let id = self.engine.repo_id(&repo)?;
-        if id != m.repo_id {
-            return Err(BackupError::WrongRepository(format!(
-                "the marker names {}, the repository is {id}",
-                m.repo_id
-            )));
+        let opened = self.engine.repo_id(&repo).and_then(|id| {
+            if id == m.repo_id {
+                Ok(id)
+            } else {
+                Err(BackupError::WrongRepository(format!(
+                    "the marker names {}, the repository is {id}",
+                    m.repo_id
+                )))
+            }
+        });
+        let id = match opened {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = fsutil::remove_any(&trial);
+                return Err(e);
+            }
+        };
+        if m.encrypted {
+            std::fs::rename(&trial, self.key_path())
+                .map_err(io(format!("keeping {}", self.key_path().display())))?;
+        } else {
+            fsutil::remove_any(&self.key_path())?;
         }
         config.repo_id = Some(id);
         config.encrypted = m.encrypted;
@@ -426,6 +468,39 @@ impl<'a> Device<'a> {
         let config = self.config()?;
         let repo = self.repo(&config)?;
         self.engine.snapshots(&repo, &[])
+    }
+
+    /// List the runs on the drive into `snapshots.json` for the server (the `list` request).
+    pub fn list(&self) -> Result<Snapshots, BackupError> {
+        let config = self.config()?;
+        let repo = self.repo(&config)?;
+        self.write_list(&repo)
+    }
+
+    fn write_list(&self, repo: &Repo) -> Result<Snapshots, BackupError> {
+        let list = Snapshots {
+            format: SNAPSHOTS_FORMAT,
+            updated: crate::now(),
+            runs: snapshots::runs_of(&self.engine.snapshots(repo, &[])?),
+        };
+        fsutil::ensure_dir(&self.status_dir(), 0o750)?;
+        snapshots::save(&self.status_dir(), &list)?;
+        Ok(list)
+    }
+
+    /// The tags every snapshot of a run gets besides its item's: the release, and how many
+    /// apps the run means to back up (`apps`, when known).
+    fn run_tags(&self, apps: Option<usize>) -> Vec<String> {
+        let mut tags: Vec<String> = self
+            .melissa_version
+            .as_deref()
+            .and_then(snapshots::version_tag)
+            .into_iter()
+            .collect();
+        if let Some(n) = apps {
+            tags.push(format!("{APPS_TAG}{n}"));
+        }
+        tags
     }
 
     // --- status --------------------------------------------------------------------------
@@ -479,33 +554,40 @@ impl<'a> Device<'a> {
         // App Secret values only go into an encrypted backup (owner decision 2026-11-28).
         let with_secrets = config.encrypted;
         report.secrets_left_out = !with_secrets;
+        // Which apps first: their number goes with every snapshot of the run.
+        let apps = self.cluster.map(|c| (c, c.apps()));
+        let count = match &apps {
+            Some((_, Ok(a))) => Some(a.len()),
+            Some((_, Err(_))) => None,
+            None => Some(0),
+        };
+        let extra = self.run_tags(count);
 
         self.running("backup", started, "Melissa's settings and data");
         report
             .items
-            .push(item(STATE_TAG, self.backup_state(&repo, time)));
+            .push(item(STATE_TAG, self.backup_state(&repo, time, &extra)));
 
         self.running("backup", started, "the cluster");
         report
             .items
-            .push(item(K3S_TAG, self.backup_k3s(&repo, time)));
+            .push(item(K3S_TAG, self.backup_k3s(&repo, time, &extra)));
 
-        if let Some(cluster) = self.cluster {
-            match cluster.apps() {
-                Ok(apps) => {
-                    for app in apps {
-                        self.running("backup", started, &format!("app {app}"));
-                        report.items.push(self.backup_app(
-                            cluster,
-                            &repo,
-                            &app,
-                            time,
-                            with_secrets,
-                        ));
-                    }
+        match apps {
+            Some((cluster, Ok(apps))) => {
+                for app in apps {
+                    self.running("backup", started, &format!("app {app}"));
+                    report.items.push(self.backup_app(
+                        cluster,
+                        &repo,
+                        &app,
+                        (time, &extra),
+                        with_secrets,
+                    ));
                 }
-                Err(e) => report.items.push(ItemResult::failed("apps", e.to_string())),
             }
+            Some((_, Err(e))) => report.items.push(ItemResult::failed("apps", e.to_string())),
+            None => {}
         }
 
         // Retention only after a run that reached the drive (the marker was checked again
@@ -523,13 +605,22 @@ impl<'a> Device<'a> {
             },
             Err(e) => ItemResult::failed("retention", e.to_string()),
         });
+        // What the drive holds now, for the server (the backups page's list).
+        if let Err(e) = self.write_list(&repo) {
+            tracing::warn!("backup: listing the backups: {e}");
+        }
 
         report.finished = crate::now();
         report.ok = report.items.iter().all(|i| i.ok);
         report
     }
 
-    fn backup_state(&self, repo: &Repo, time: i64) -> Result<ItemResult, BackupError> {
+    fn backup_state(
+        &self,
+        repo: &Repo,
+        time: i64,
+        extra: &[String],
+    ) -> Result<ItemResult, BackupError> {
         let paths = inventory::state_paths(&self.root);
         if paths.is_empty() {
             return Ok(ItemResult {
@@ -537,7 +628,7 @@ impl<'a> Device<'a> {
                 ..ItemResult::ok(STATE_TAG)
             });
         }
-        let tags = [STATE_TAG.to_string()];
+        let tags = with_tags(&[STATE_TAG], extra);
         let added = self.engine.backup_paths(
             repo,
             &Source { tags: &tags, time },
@@ -547,7 +638,12 @@ impl<'a> Device<'a> {
         Ok(added_item(STATE_TAG, None, &[added]))
     }
 
-    fn backup_k3s(&self, repo: &Repo, time: i64) -> Result<ItemResult, BackupError> {
+    fn backup_k3s(
+        &self,
+        repo: &Repo,
+        time: i64,
+        extra: &[String],
+    ) -> Result<ItemResult, BackupError> {
         let server = self.k3s_server();
         if !k3s::present(&server) {
             return Ok(ItemResult {
@@ -558,7 +654,7 @@ impl<'a> Device<'a> {
         let staging = self.k3s_staging();
         let result = k3s::stage(&server, &staging, &self.sqlite, self.k3s_version.as_deref())
             .and_then(|()| {
-                let tags = [K3S_TAG.to_string()];
+                let tags = with_tags(&[K3S_TAG], extra);
                 self.engine.backup_paths(
                     repo,
                     &Source { tags: &tags, time },
@@ -577,12 +673,12 @@ impl<'a> Device<'a> {
         cluster: &dyn Cluster,
         repo: &Repo,
         app: &str,
-        time: i64,
+        run: (i64, &[String]),
         with_secrets: bool,
     ) -> ItemResult {
         let name = app_tag(app);
         let meta = self.app_meta_dir(app);
-        let result = self.backup_app_inner(cluster, repo, app, time, &meta, with_secrets);
+        let result = self.backup_app_inner(cluster, repo, app, run, &meta, with_secrets);
         let _ = fsutil::remove_any(&meta);
         match result {
             Ok(r) => r,
@@ -595,7 +691,7 @@ impl<'a> Device<'a> {
         cluster: &dyn Cluster,
         repo: &Repo,
         app: &str,
-        time: i64,
+        (time, extra): (i64, &[String]),
         meta: &Path,
         with_secrets: bool,
     ) -> Result<ItemResult, BackupError> {
@@ -660,7 +756,7 @@ impl<'a> Device<'a> {
                         ))
                     })?;
                 let argv = cluster.exec_argv(app, &pod, &d.container, &d.command, false);
-                let tags = [tag.clone(), DUMP_TAG.to_string()];
+                let tags = with_tags(&[&tag, DUMP_TAG], extra);
                 added.push(self.engine.backup_command(
                     repo,
                     &Source { tags: &tags, time },
@@ -681,7 +777,7 @@ impl<'a> Device<'a> {
         if stop {
             self.stop_app(cluster, app, info.replicas)?;
         }
-        let tags = [tag.clone(), FILES_TAG.to_string()];
+        let tags = with_tags(&[&tag, FILES_TAG], extra);
         let copied =
             self.engine
                 .backup_paths(repo, &Source { tags: &tags, time }, &paths, &exclude_paths);
@@ -745,7 +841,9 @@ impl<'a> Device<'a> {
             "reading the backup",
         );
         let staging = self.staging().join(format!("restore-{app}"));
-        let result = self.restore_app_inner(app, at_time, &staging, &mut report.items);
+        let action = format!("restore {app}");
+        let say = |step: &str| self.running(&action, crate::now(), step);
+        let result = self.restore_app_inner(app, at_time, &staging, &mut report.items, &say);
         let _ = fsutil::remove_any(&staging);
         report.finished = crate::now();
         match result {
@@ -763,6 +861,7 @@ impl<'a> Device<'a> {
         at_time: Option<i64>,
         staging: &Path,
         items: &mut Vec<ItemResult>,
+        say: &dyn Fn(&str),
     ) -> Result<(), BackupError> {
         if !melissa_appspec::valid_app_name(app) {
             return Err(BackupError::Invalid(format!("`{app}` is not an app name")));
@@ -842,7 +941,7 @@ impl<'a> Device<'a> {
             }
         }
 
-        self.running(&format!("restore {app}"), crate::now(), "stopping the app");
+        say("stopping the app");
         if info.replicas > 0 {
             self.stop_app(cluster, app, info.replicas)?;
         }
@@ -895,7 +994,7 @@ impl<'a> Device<'a> {
         let needs_dump = !export.volumes_left_out.is_empty() && export.mode == "dump";
         match (dump, hook) {
             (Some(d), Some(h)) if info.replicas > 0 => {
-                self.running(&format!("restore {app}"), crate::now(), "loading the dump");
+                say("loading the dump");
                 let file = export.dump.clone().unwrap_or_else(|| h.stdin.clone());
                 let pod = cluster
                     .ready_pod(app, &h.container, self.ready_timeout)?
@@ -1028,6 +1127,16 @@ impl<'a> Device<'a> {
                 for p in &problems {
                     tracing::warn!("backup request: {p}");
                 }
+                // An adopt request holds the recovery key: never kept, the owner tries again.
+                if requests.iter().any(|r| matches!(r, Request::Adopt(_))) {
+                    let outcome = adopt::busy(crate::now());
+                    if let Err(e) = self.update_status(|s| {
+                        s.problem = Some(adopt::BUSY.into());
+                        s.last_adopt = Some(outcome);
+                    }) {
+                        tracing::warn!("backup status: {e}");
+                    }
+                }
                 return request::hold(&self.config_dir(), &requests);
             }
             Err(e) => return Err(e),
@@ -1088,17 +1197,28 @@ impl<'a> Device<'a> {
                 status::withdraw_key(&self.status_dir())?;
                 self.update_status(|_| {})
             }
+            Request::Adopt(a) => self.handle_adopt(a),
+            Request::List => self.list().map(|_| ()),
             Request::Run => self.record_backup(self.backup("owner")),
             Request::RestoreApp { app, at } => {
                 let report = self.restore_app(app, *at, "owner");
-                let failed = report.error.clone();
-                self.update_status(|s| {
-                    s.running = None;
-                    s.last_restore = Some(report);
-                })?;
-                failed.map_or(Ok(()), |e| Err(BackupError::Failed(e)))
+                self.record_restore(report)
+            }
+            Request::RestoreAll { at } => {
+                let report = self.restore_all(*at, "owner");
+                self.record_restore(report)
             }
         }
+    }
+
+    /// Record a finished restore in the status.
+    pub fn record_restore(&self, report: Report) -> Result<(), BackupError> {
+        let failed = report.error.clone();
+        self.update_status(|s| {
+            s.running = None;
+            s.last_restore = Some(report);
+        })?;
+        failed.map_or(Ok(()), |e| Err(BackupError::Failed(e)))
     }
 
     /// Record a finished backup in the status.
@@ -1113,6 +1233,14 @@ impl<'a> Device<'a> {
         })?;
         failed.map_or(Ok(()), |e| Err(BackupError::Failed(e)))
     }
+}
+
+/// An item's tags followed by the run's.
+fn with_tags(item: &[&str], extra: &[String]) -> Vec<String> {
+    item.iter()
+        .map(|t| (*t).to_string())
+        .chain(extra.iter().cloned())
+        .collect()
 }
 
 fn repo_target(repo: &Repo) -> PathBuf {
