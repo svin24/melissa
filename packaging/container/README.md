@@ -100,7 +100,10 @@ sudo podman exec -it melissa melissa-server chat
 - `/etc/systemd/system/melissa-update.{path,service}`, `/usr/local/libexec/melissa/melissa-host-update`,
   `/usr/local/libexec/melissa/{uninstall,trust,apparmor}.sh` (uninstall without the checkout),
   `/usr/local/share/melissa/README.md`, `/var/lib/melissa-container/` (install settings, update status
-  and requests).
+  and requests, `backup-drives/` where the backup drive is mounted).
+- Once the owner picks a backup drive: its mount and automount units in `/etc/systemd/system`
+  (`var-lib-melissa\x2dcontainer-backup\x2ddrives-<UUID>.{mount,automount}`) and a drop-in for its
+  device (a 10 s timeout while unplugged). uninstall removes them (see "Backup drives").
 - `/etc/modules-load.d/melissa.conf` (br_netfilter, overlay).
 - Published image only (unless `VERIFY=no`): one entry for `ghcr.io/svin24/melissa` in
   `/etc/containers/policy.json` (created from `/usr/share/containers/policy.json` if missing; the rest of
@@ -399,6 +402,25 @@ are never backed up):
 - `melissa-server backup now`, `... snapshots`, `... restore-app <app> [<time>]`, `... status`;
 - `melissa-server backup adopt <dir>`: use backups already on a drive (asks for the key).
 - A restore keeps the data it replaced next to it as `<volume>.pre-restore-<UTC time>` for 7 days.
+
+### Backup drives (host side)
+The container never touches the host's devices; `melissa-host-update` (root on the host) does:
+- `sudo /usr/local/libexec/melissa/melissa-host-update drives` writes
+  `/var/lib/melissa-container/status/drives.json` (every filesystem with its size, free space, file
+  system, whether it is on the system disk and may hold backups; the server reads it at
+  `/run/melissa-update/drives.json`). It is also written at every start, with the daily check and on
+  the server's `drives-scan` request.
+- `... drive-use <filesystem UUID>` (the server's `backup-drive-use-<UUID>`): writes a mount and an
+  automount unit for that filesystem at `/var/lib/melissa-container/backup-drives/<UUID>` (by UUID;
+  `nosuid,nodev,noexec`; unmounted after 10 idle minutes so a disk can sleep; `DRIVE_AUTOMOUNT=no` in
+  `install.env`: mounted whenever plugged in). Inside the container it is
+  `/run/melissa-backup/<UUID>`, the backup target. Never formats; refuses the system disk, vfat, a
+  read-only or a too small (< 8 GiB) filesystem and an ntfs-3g (FUSE) mount. A drive the desktop has
+  mounted under `/run/media` is mounted a second time at Melissa's place (`mounted_at` lists the other).
+- `... drive-forget` (`backup-drive-forget`): unmounts it and removes the units; its backups stay.
+  uninstall.sh does this first.
+- Installs from before 2026-11-28 lack the Quadlet line that shares the drives
+  (`Volume=...backup-drives:/run/melissa-backup:rslave`; `drives_shared` is false): re-run install.sh.
 
 ## Updates (Settings → Updates)
 - **Automatic**: `melissa-auto-update.timer` runs `melissa-host-update auto` at the owner's time

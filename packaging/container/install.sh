@@ -516,8 +516,10 @@ install_files() {
     # Outside the sed below: a failure there would silently drop the PublishPort line.
     host_ts=$(host_tailscale) || die "cannot tell whether the host runs Tailscale (HOST_TAILSCALE)"
     ts_port_line=$(tailscale_port_line) || die "cannot decide whether to publish Tailscale's port"
-    mkdir -p "$STATE/status" "$STATE/request" "$(dirname "$QUADLET")" "$LIBEXEC" "$SHARE"
-    chmod 0755 "$STATE" "$STATE/status"; chmod 0700 "$STATE/request"
+    # backup-drives: where the helper mounts the backup drive; the Quadlet shares it at
+    # /run/melissa-backup (it must exist before the container starts).
+    mkdir -p "$STATE/status" "$STATE/request" "$STATE/backup-drives" "$(dirname "$QUADLET")" "$LIBEXEC" "$SHARE"
+    chmod 0755 "$STATE" "$STATE/status" "$STATE/backup-drives"; chmod 0700 "$STATE/request"
     printf '%s\n' br_netfilter overlay > "$MODULES_FILE"
     sed -e "s#@IMAGE@#$IMAGE#" -e "s#@UI_BIND@#$UI_BIND#" \
         -e "s#@UI_PORT@#$UI_PORT#" -e "s#@BIND@#$BIND#" -e "s#@APP_PORT_BASE@#$APP_PORT_BASE#" \

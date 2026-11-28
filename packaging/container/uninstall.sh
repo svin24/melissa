@@ -70,6 +70,15 @@ if systemctl cat melissa.service >/dev/null 2>&1; then
     systemctl stop melissa.service || true
 fi
 podman rm -f -i melissa >/dev/null 2>&1 || true
+# The backup drive (melissa-host-update): unmount it and remove its units, before anything is
+# deleted (it is mounted below $STATE). Its backups stay on it.
+if [ -x "$LIBEXEC/melissa-host-update" ]; then
+    if "$LIBEXEC/melissa-host-update" drive-forget >/dev/null 2>&1; then
+        say "let go of the backup drive (its backups stay on it)"
+    else
+        say "WARNING: the backup drive is still in use; it stays mounted below $STATE/backup-drives"
+    fi
+fi
 systemctl disable -q --now melissa-update.path melissa-auto-update.timer melissa-check.timer 2>/dev/null || true
 rm -rf "$UNITDIR/melissa-auto-update.timer.d"
 rm -f "$QUADLET" "$UNITDIR/melissa-update.path" "$UNITDIR/melissa-update.service" \
@@ -108,11 +117,14 @@ if [ "$PURGE" = yes ]; then
     for i in "$PREVIOUS" ${IMAGE:+"$IMAGE"}; do
         podman rmi "$i" >/dev/null 2>&1 && say "removed image $i" || true
     done
-    rm -rf "$STATE"
+    # Never into another filesystem: a backup drive still mounted below backup-drives stays whole.
+    rm -rf --one-file-system "$STATE" || say "WARNING: some of $STATE was left (a drive still mounted there?)"
     say "purged"
 else
     rm -rf "$STATE/request" "$STATE/status" "$STATE/running-id" "$STATE/available-for" \
-        "$STATE/available.json" "$STATE/held.json" "$STATE/updated.json" "$STATE/lock" "$STATE/in-progress" "$STATE/pull-tmp"
+        "$STATE/available.json" "$STATE/held.json" "$STATE/updated.json" "$STATE/lock" "$STATE/in-progress" "$STATE/pull-tmp" \
+        "$STATE/drives-last.json" "$STATE/drives.lock"
+    rmdir "$STATE/backup-drives" 2>/dev/null || true
     say "removed. Kept: volume melissa-var (your data), images ($IMAGE${IMAGE:+, }$PREVIOUS if present),"
     say "  $STATE/install.env and $STATE/snapshots (k3s datastore copies). Install again to continue, or run with --purge to delete them."
 fi

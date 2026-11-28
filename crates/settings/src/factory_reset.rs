@@ -138,6 +138,8 @@ pub const KEEP: &[&str] = &[
     MARKER_DIR,
     "/run/melissa-update",
     "/run/melissa-update-request",
+    // The backup drive (the host's mount): its backups outlive a reset.
+    "/run/melissa-backup",
     "/usr",
     "/etc",
     "/home",

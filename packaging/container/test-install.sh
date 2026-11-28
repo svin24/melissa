@@ -1146,7 +1146,7 @@ eq "SCHEDULE: a reinstall keeps the owner's" "sun-05" "$(unset SCHEDULE; INSTALL
     eq "forget-snapshots: snapshots and the rollback record gone" "no no" \
         "$(yes_no test -e "$SNAPSHOTS") $(yes_no test -e "$STATE/rollback-snapshot")"
     eq "forget-snapshots: request removed" "" "$(ls -A "$REQUESTS")"
-    eq "helper file says snapshots=1" "snapshots=1" "$(helper_file; cat "$STATUS/helper")"
+    eq "helper file says snapshots=1 and drives=1" "snapshots=1 drives=1" "$(helper_file; paste -sd ' ' "$STATUS/helper")"
 
     # No room for a copy: no update, Melissa started again on the image she ran.
     again
@@ -1162,6 +1162,189 @@ eq "SCHEDULE: a reinstall keeps the owner's" "sun-05" "$(unset SCHEDULE; INSTALL
     unset -f df
     exit "$fails"
 ) || fails=$((fails + $?))
+# Drives (backups, the disk check): drives.json from lsblk, the backup drive's units, requests.
+# lsblk, findmnt, df, podman and systemctl are stand-ins; nothing on this machine is mounted.
+(
+    # shellcheck source=packaging/container/host/melissa-host-update
+    . "$hu"
+    set +e
+    fails=0
+    STATE="$hu_t/dstate" UNITDIR="$hu_t/dunits"
+    paths
+    mkdir -p "$REQUESTS" "$STATUS" "$UNITDIR"
+    calls="$hu_t/dcalls"; : > "$calls"
+    now() { echo 1764400000; }
+    # A laptop: the system on an encrypted NVMe disk; a USB disk (xfs, a label with a quote and a
+    # non-ASCII letter), a stick (vfat), the desktop's mount of a SATA disk, a small exfat stick, two
+    # NTFS disks (one read-only), swap, an LVM member, a squashfs loop and a copied drive.
+    LSBLK_OUT=$(cat <<'EOF'
+NAME="nvme0n1" PATH="/dev/nvme0n1" PKNAME="" TYPE="disk" UUID="" LABEL="" MODEL="Example NVMe 1TB  " SIZE="1000204886016" FSTYPE="" TRAN="nvme" RM="0" HOTPLUG="0" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="nvme0n1p1" PATH="/dev/nvme0n1p1" PKNAME="nvme0n1" TYPE="part" UUID="AAAA-0001" LABEL="" MODEL="" SIZE="629145600" FSTYPE="vfat" TRAN="nvme" RM="0" HOTPLUG="0" RO="0" FSAVAIL="600000000" MOUNTPOINTS="/boot/efi"
+NAME="nvme0n1p2" PATH="/dev/nvme0n1p2" PKNAME="nvme0n1" TYPE="part" UUID="11111111-1111-4111-8111-111111111111" LABEL="" MODEL="" SIZE="999000000000" FSTYPE="crypto_LUKS" TRAN="nvme" RM="0" HOTPLUG="0" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="luks-root" PATH="/dev/mapper/luks-root" PKNAME="nvme0n1p2" TYPE="crypt" UUID="22222222-2222-4222-8222-222222222222" LABEL="fedora" MODEL="" SIZE="998000000000" FSTYPE="btrfs" TRAN="" RM="0" HOTPLUG="0" RO="0" FSAVAIL="200000000000" MOUNTPOINTS="/var/lib/containers/storage/overlay\x0a/home\x0a/"
+NAME="sda" PATH="/dev/sda" PKNAME="" TYPE="disk" UUID="" LABEL="" MODEL="Example USB HDD" SIZE="4000752599040" FSTYPE="" TRAN="usb" RM="0" HOTPLUG="1" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sda1" PATH="/dev/sda1" PKNAME="sda" TYPE="part" UUID="33333333-3333-4333-8333-333333333333" LABEL="Backup \xc3\x9c \x22one\x22\x5c" MODEL="" SIZE="4000750501888" FSTYPE="xfs" TRAN="" RM="0" HOTPLUG="1" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sdb" PATH="/dev/sdb" PKNAME="" TYPE="disk" UUID="" LABEL="" MODEL="Example Stick" SIZE="32000000000" FSTYPE="" TRAN="usb" RM="1" HOTPLUG="1" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sdb1" PATH="/dev/sdb1" PKNAME="sdb" TYPE="part" UUID="BBBB-0002" LABEL="STICK" MODEL="" SIZE="31999000000" FSTYPE="vfat" TRAN="" RM="1" HOTPLUG="1" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sdc" PATH="/dev/sdc" PKNAME="" TYPE="disk" UUID="" LABEL="" MODEL="Example SSD" SIZE="2000398934016" FSTYPE="" TRAN="sata" RM="0" HOTPLUG="0" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sdc1" PATH="/dev/sdc1" PKNAME="sdc" TYPE="part" UUID="44444444-4444-4444-8444-444444444444" LABEL="Data" MODEL="" SIZE="2000397795328" FSTYPE="ext4" TRAN="" RM="0" HOTPLUG="0" RO="0" FSAVAIL="429468819456" MOUNTPOINTS="/run/media/owner/Data"
+NAME="sdd" PATH="/dev/sdd" PKNAME="" TYPE="disk" UUID="" LABEL="" MODEL="Small Stick" SIZE="4000000000" FSTYPE="" TRAN="usb" RM="1" HOTPLUG="1" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sdd1" PATH="/dev/sdd1" PKNAME="sdd" TYPE="part" UUID="CCCC-0003" LABEL="" MODEL="" SIZE="3999000000" FSTYPE="exfat" TRAN="" RM="1" HOTPLUG="1" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sde" PATH="/dev/sde" PKNAME="" TYPE="disk" UUID="" LABEL="" MODEL="Locked Disk" SIZE="500107862016" FSTYPE="" TRAN="usb" RM="0" HOTPLUG="1" RO="1" FSAVAIL="" MOUNTPOINTS=""
+NAME="sde1" PATH="/dev/sde1" PKNAME="sde" TYPE="part" UUID="0123456789ABCDEF" LABEL="" MODEL="" SIZE="500105764864" FSTYPE="ntfs" TRAN="" RM="0" HOTPLUG="1" RO="1" FSAVAIL="" MOUNTPOINTS=""
+NAME="sdf" PATH="/dev/sdf" PKNAME="" TYPE="disk" UUID="" LABEL="" MODEL="Windows Disk" SIZE="500107862016" FSTYPE="" TRAN="usb" RM="0" HOTPLUG="1" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sdf1" PATH="/dev/sdf1" PKNAME="sdf" TYPE="part" UUID="FEDCBA9876543210" LABEL="WIN" MODEL="" SIZE="500105764864" FSTYPE="ntfs" TRAN="" RM="0" HOTPLUG="1" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sdg" PATH="/dev/sdg" PKNAME="" TYPE="disk" UUID="" LABEL="" MODEL="LVM Disk" SIZE="500107862016" FSTYPE="" TRAN="sata" RM="0" HOTPLUG="0" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sdg1" PATH="/dev/sdg1" PKNAME="sdg" TYPE="part" UUID="66666666-6666-4666-8666-666666666666" LABEL="" MODEL="" SIZE="500105764864" FSTYPE="LVM2_member" TRAN="" RM="0" HOTPLUG="0" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sdh" PATH="/dev/sdh" PKNAME="" TYPE="disk" UUID="" LABEL="" MODEL="Copy A" SIZE="64000000000" FSTYPE="" TRAN="usb" RM="0" HOTPLUG="1" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sdh1" PATH="/dev/sdh1" PKNAME="sdh" TYPE="part" UUID="55555555-5555-4555-8555-555555555555" LABEL="twin" MODEL="" SIZE="63999000000" FSTYPE="ext4" TRAN="" RM="0" HOTPLUG="1" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sdi" PATH="/dev/sdi" PKNAME="" TYPE="disk" UUID="" LABEL="" MODEL="Copy B" SIZE="64000000000" FSTYPE="" TRAN="usb" RM="0" HOTPLUG="1" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="sdi1" PATH="/dev/sdi1" PKNAME="sdi" TYPE="part" UUID="55555555-5555-4555-8555-555555555555" LABEL="twin" MODEL="" SIZE="63999000000" FSTYPE="ext4" TRAN="" RM="0" HOTPLUG="1" RO="0" FSAVAIL="" MOUNTPOINTS=""
+NAME="zram0" PATH="/dev/zram0" PKNAME="" TYPE="disk" UUID="77777777-7777-4777-8777-777777777777" LABEL="zram0" MODEL="" SIZE="8589934592" FSTYPE="swap" TRAN="" RM="0" HOTPLUG="0" RO="0" FSAVAIL="" MOUNTPOINTS="[SWAP]"
+NAME="loop0" PATH="/dev/loop0" PKNAME="" TYPE="loop" UUID="88888888-8888-4888-8888-888888888888" LABEL="" MODEL="" SIZE="100000000000" FSTYPE="ext4" TRAN="" RM="0" HOTPLUG="0" RO="0" FSAVAIL="" MOUNTPOINTS=""
+EOF
+)
+    lsblk() { echo "lsblk $*" >> "$calls"; printf '%s\n' "$LSBLK_OUT"; }
+    findmnt() {
+        case "$*" in
+        "-n -o SOURCE --target /"|"-n -o SOURCE --target /var") echo "/dev/mapper/luks-root[/root]" ;;
+        "-rn -o FSTYPE -S "*) [ "${FAKE_FUSE:-}" != "${*: -1}" ] || echo fuseblk ;;
+        "-rn --mountpoint "*) [ "${FAKE_BUSY:-no}" = yes ] && echo "${*: -1} /dev/sda1 xfs" ;;
+        *) return 1 ;;
+        esac
+    }
+    df() { printf 'Filesystem 1-blocks Used Available Capacity Mounted on\n/dev/mapper/luks-root 998000000000 798000000000 200000000000 80%% /\n'; }
+    podman() {
+        case "$*" in
+        "container inspect melissa --format "*Mounts*) echo "$FAKE_MOUNTS" ;;
+        *) return 1 ;;
+        esac
+    }
+    systemctl() {
+        echo "systemctl $*" >> "$calls"
+        case "$1 ${2:-}" in
+        "is-active -q") [ "${FAKE_BUSY:-no}" = yes ] ;;
+        "start "*) [ "${FAKE_START:-ok}" = ok ] ;;
+        *) return 0 ;;
+        esac
+    }
+    FAKE_MOUNTS="/var=rprivate /run/melissa-update=rprivate "
+    fixture="$here/../../crates/hoststatus/testdata/drives-format1.json"
+    U=33333333-3333-4333-8333-333333333333
+    mount_unit=$(systemd-escape -p --suffix=mount "$DRIVES/$U")
+    auto_unit=$(systemd-escape -p --suffix=automount "$DRIVES/$U")
+    dev_dropin="$(systemd-escape -p --suffix=device "/dev/disk/by-uuid/$U").d/50-melissa-backup.conf"
+    dj() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); exec(sys.argv[2])' "$STATUS/drives.json" "$1"; }
+    drive() { dj "print(' '.join(str(x.get(k)).lower() for x in d['drives'] if x['id']=='$1' for k in '$2'.split()))"; }
+
+    touch "$REQUESTS/drives-scan"
+    requests > /dev/null
+    eq "drives-scan: request removed" "" "$(ls -A "$REQUESTS")"
+    eq "drives.json is 0644" 644 "$(stat -c %a "$STATUS/drives.json")"
+    eq "drives.json is valid JSON" yes "$(yes_no dj pass)"
+    eq "drives.json matches the Rust reader's fixture (crates/hoststatus)" "$(cat "$fixture")" "$(cat "$STATUS/drives.json")"
+    eq "drives: every filesystem, without swap, LVM members, loop and zram devices" \
+        "AAAA-0001 11111111-1111-4111-8111-111111111111 22222222-2222-4222-8222-222222222222 $U BBBB-0002 44444444-4444-4444-8444-444444444444 CCCC-0003 0123456789ABCDEF FEDCBA9876543210 55555555-5555-4555-8555-555555555555 55555555-5555-4555-8555-555555555555" \
+        "$(dj "print(' '.join(x['id'] for x in d['drives']))")"
+    eq "drives: a LUKS container is listed, not usable" "crypto_luks false system" "$(drive 11111111-1111-4111-8111-111111111111 "fstype usable reason")"
+    eq "drives: the system disk (under the LUKS container too) is system, never usable" "true false system true false system" \
+        "$(drive 22222222-2222-4222-8222-222222222222 "system usable reason") $(drive AAAA-0001 "system usable reason")"
+    eq "drives: the USB disk is usable, removable, its disk's model and transport" "true none usb true example usb hdd" \
+        "$(drive "$U" "usable reason transport removable model")"
+    eq "drives: a label keeps its quote, backslash and non-ASCII letter" 'Backup Ü "one"\' "$(dj "print([x['label'] for x in d['drives'] if x['id']=='$U'][0])")"
+    eq "drives: the model is trimmed" "Example NVMe 1TB" "$(dj "print([x['model'] for x in d['drives'] if x['id']=='AAAA-0001'][0])")"
+    eq "drives: vfat is unsupported" "false unsupported_fs" "$(drive BBBB-0002 "usable reason")"
+    eq "drives: the desktop's mount is listed, usable, with free space" "true ['/run/media/owner/data'] 429468819456 sata" \
+        "$(drive 44444444-4444-4444-8444-444444444444 "usable mounted_at free_bytes transport")"
+    eq "drives: a 4 GB stick is too small" "false too_small" "$(drive CCCC-0003 "usable reason")"
+    eq "drives: read-only NTFS" "false read_only" "$(drive 0123456789ABCDEF "usable reason")"
+    eq "drives: NTFS is usable (the page warns)" "true none ntfs" "$(drive FEDCBA9876543210 "usable reason fstype")"
+    eq "drives: no backup drive yet" "[]" "$(dj "print([x['id'] for x in d['drives'] if x['backup']])")"
+    eq "drives: not shared with an old Quadlet" False "$(dj "print(d['drives_shared'])")"
+    eq "drives: the system filesystem's size and free space" "998000000000 200000000000" \
+        "$(dj "print(d['system_size_bytes'], d['system_free_bytes'])")"
+
+    # Use requests: never a path, only an id lsblk lists exactly once, and only a usable drive.
+    for bad in "../x" "33333333-3333-4333-8333-33333333333x" "BBBB-0002" "AAAA-0001" "CCCC-0003" "55555555-5555-4555-8555-555555555555"; do
+        : > "$calls"
+        drive_use "$bad" > /dev/null
+        eq "use '$bad': refused, nothing written" "false no" \
+            "$(sed -n 's/.*"ok":\([a-z]*\).*/\1/p' "$STATE/drives-last.json") $(yes_if 'ls "$UNITDIR" | grep -q mount')"
+    done
+    eq "use: a copied drive says why" yes "$(yes_no grep -q 'several filesystems have this id' "$STATE/drives-last.json")"
+    touch "$REQUESTS/backup-drive-use-$U" "$REQUESTS/backup-drive-use-BBBB-0002"
+    requests > /dev/null
+    eq "use: two drives at once: none" "no several drives were asked for at once: none was used" \
+        "$(yes_if 'ls "$UNITDIR" | grep -q mount') $(sed -n 's/.*"message":"\([^"]*\)".*/\1/p' "$STATE/drives-last.json")"
+    FAKE_FUSE=/dev/sdf1
+    drive_use FEDCBA9876543210 > /dev/null
+    eq "use: an ntfs-3g (FUSE) mount is refused" yes "$(yes_no grep -q 'FUSE' "$STATE/drives-last.json")"
+    unset FAKE_FUSE
+
+    : > "$calls"
+    touch "$REQUESTS/backup-drive-use-$U"
+    requests > /dev/null
+    eq "use: ok" true "$(dj "print(str(d['last']['ok']).lower())")"
+    eq "use: the mount unit by UUID, options, the kernel's driver" \
+        "What=/dev/disk/by-uuid/$U|Where=$DRIVES/$U|Type=xfs|Options=nofail,nosuid,nodev,noexec" \
+        "$(grep -E '^(What|Where|Type|Options)=' "$UNITDIR/$mount_unit" | paste -sd '|')"
+    eq "use: an automount with an idle timeout, enabled" "Where=$DRIVES/$U|TimeoutIdleSec=10min|WantedBy=local-fs.target yes" \
+        "$(grep -E '^(Where|TimeoutIdleSec|WantedBy)=' "$UNITDIR/$auto_unit" | paste -sd '|') $(yes_no grep -qxF "systemctl enable -q --now $auto_unit" "$calls")"
+    eq "use: an unplugged drive fails fast" "JobRunningTimeoutSec=10s" "$(grep '^Job' "$UNITDIR/$dev_dropin")"
+    eq "use: mounted once to check it" yes "$(yes_no grep -qxF "systemctl start $mount_unit" "$calls")"
+    eq "use: never formats" no "$(yes_no grep -rq 'mkfs' "$UNITDIR" "$calls")"
+    eq "use: the backup drive in drives.json" "true /run/melissa-backup/$U" "$(drive "$U" "backup container_path")"
+    eq "use: drives.json still matches the format (valid JSON)" yes "$(yes_no dj pass)"
+
+    # Unplugged: still listed, not connected, with the values seen last.
+    LSBLK_OUT=$(grep -v 'NAME="sda' <<<"$LSBLK_OUT")
+    drives_scan
+    eq "unplugged: listed as not connected" "false true not_connected false backup ü \"one\"\\ 4000750501888 usb" \
+        "$(drive "$U" "connected backup reason usable") $(dj "print([x['label'] for x in d['drives'] if x['id']=='$U'][0].lower(), [x['size_bytes'] for x in d['drives'] if x['id']=='$U'][0])") $(drive "$U" transport)"
+    eq "unplugged: drives.json is valid JSON" yes "$(yes_no dj pass)"
+
+    # The container sees the drives once the Quadlet shares them (rslave).
+    FAKE_MOUNTS="/var=rprivate /run/melissa-backup=rslave "
+    drives_scan
+    eq "drives_shared once the container has the rslave volume" True "$(dj "print(d['drives_shared'])")"
+    FAKE_MOUNTS="/run/melissa-backup=rprivate "
+    drives_scan
+    eq "drives_shared: a private bind would never see the drive" False "$(dj "print(d['drives_shared'])")"
+
+    # Forget while a backup runs: refused, the units stay (and the automount is back).
+    FAKE_BUSY=yes; : > "$calls"
+    touch "$REQUESTS/backup-drive-forget"
+    requests > /dev/null
+    eq "forget while busy: refused, units kept" "false yes yes" \
+        "$(dj "print(str(d['last']['ok']).lower())") $(yes_no test -e "$UNITDIR/$mount_unit") $(yes_no grep -qxF "systemctl enable -q --now $auto_unit" "$calls")"
+    FAKE_BUSY=no
+    touch "$REQUESTS/backup-drive-forget"
+    requests > /dev/null
+    eq "forget: units, drop-in and record gone" "no no no no" \
+        "$(yes_no test -e "$UNITDIR/$mount_unit") $(yes_no test -e "$UNITDIR/$auto_unit") $(yes_no test -e "$UNITDIR/$dev_dropin") $(yes_no test -e "$DRIVE_RECORD")"
+    eq "forget: no backup drive listed" "[]" "$(dj "print([x['id'] for x in d['drives'] if x['backup']])")"
+
+    # DRIVE_AUTOMOUNT=no: mounted whenever plugged in (the device wants the mount).
+    LSBLK_OUT=$(printf '%s\n' "$LSBLK_OUT" 'NAME="sda" PATH="/dev/sda" PKNAME="" TYPE="disk" UUID="" LABEL="" MODEL="Example USB HDD" SIZE="4000752599040" FSTYPE="" TRAN="usb" RM="0" HOTPLUG="1" RO="0" FSAVAIL="" MOUNTPOINTS=""' \
+        'NAME="sda1" PATH="/dev/sda1" PKNAME="sda" TYPE="part" UUID="'"$U"'" LABEL="B" MODEL="" SIZE="4000750501888" FSTYPE="xfs" TRAN="" RM="0" HOTPLUG="1" RO="0" FSAVAIL="" MOUNTPOINTS=""')
+    DRIVE_AUTOMOUNT=no
+    drive_use "$U" > /dev/null
+    eq "no automount: no .automount, the mount wanted by its device" "no WantedBy=$(systemd-escape -p --suffix=device "/dev/disk/by-uuid/$U")" \
+        "$(yes_no test -e "$UNITDIR/$auto_unit") $(grep '^WantedBy=' "$UNITDIR/$mount_unit")"
+    # A mount that fails (no driver, a broken filesystem): units removed again, last says why.
+    drive_forget > /dev/null; DRIVE_AUTOMOUNT=yes; FAKE_START=fail
+    drive_use "$U" > /dev/null
+    eq "mount fails: no units left, refused" "no no false" \
+        "$(yes_no test -e "$UNITDIR/$mount_unit") $(yes_no test -e "$DRIVE_RECORD") $(sed -n 's/.*"ok":\([a-z]*\).*/\1/p' "$STATE/drives-last.json")"
+    exit "$fails"
+) || fails=$((fails + $?))
+eq "install.sh creates the drives directory" yes "$(yes_no grep -q 'mkdir -p "$STATE/status" "$STATE/request" "$STATE/backup-drives"' "$here/install.sh")"
+eq "the Quadlet shares the drives with rslave propagation" yes \
+    "$(yes_no grep -qx 'Volume=/var/lib/melissa-container/backup-drives:/run/melissa-backup:rslave' "$here/melissa.container")"
+eq "uninstall.sh lets go of the backup drive before removing anything" yes \
+    "$(yes_if '[ "$(grep -n "drive-forget" "$here/uninstall.sh" | head -n 1 | cut -d: -f1)" -lt "$(grep -n "rm -rf" "$here/uninstall.sh" | head -n 1 | cut -d: -f1)" ]')"
+eq "uninstall.sh --purge never removes files on another filesystem (a mounted drive)" "no yes" \
+    "$(yes_no grep -qE '^[^#]*rm -rf "\$STATE"' "$here/uninstall.sh") $(yes_no grep -qF 'rm -rf --one-file-system "$STATE"' "$here/uninstall.sh")"
 # k3s-encryption-hold: an older datastore stays unencrypted until the host helper snapshots.
 (
     set +e
