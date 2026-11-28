@@ -58,6 +58,7 @@ podman save -o melissa.tar localhost/melissa:dev
 sudo IMAGE=localhost/melissa:latest IMAGE_ARCHIVE=melissa.tar packaging/container/install.sh
 ```
 A reinstall keeps the image recorded in `/var/lib/melissa-container/install.env` unless `IMAGE` is set.
+(That is true of every setting below, see "Reinstall".)
 
 Settings (environment of install.sh): `CHANNEL` (edge), `IMAGE` (`ghcr.io/svin24/melissa:$CHANNEL`),
 `VERIFY` (yes), `UI_PORT` (8080), `UI_BIND` (127.0.0.1), `APP_PORT_BASE`
@@ -68,6 +69,19 @@ change Settings → Apps, see "Who may open apps"), `APP_ADDRESSES`
 the one chosen in Settings), `SET_SYSCTLS` (yes), `DOCKER_FORWARD` (auto; see "Docker on the same host"), `NET_CHECK` (yes).
 `install.sh --preflight` only checks.
 Running install.sh again updates the installation (the data stays).
+
+### Reinstall: your earlier choices are kept
+
+install.sh writes every install-time setting to `/var/lib/melissa-container/install.env` (`IMAGE`,
+`AUTO_UPDATE`, `SCHEDULE`, `VERIFY`, `UI_PORT`, `UI_BIND`, `BIND`, `APP_PORT_BASE`, `APP_ADDRESSES`,
+`ALLOW_ADDRESS_MISMATCH`, `SET_SYSCTLS`, `HOST_TAILSCALE`, `TAILSCALE_NAME`, `DOCKER_FORWARD`,
+`NET_CHECK`, `NET_CHECK_HOST`). A reinstall or upgrade without environment variables takes them
+from there as the defaults and prints one line listing what it kept; a variable you set always wins
+(`sudo UI_PORT=9000 packaging/container/install.sh` changes it, and the new value is kept from then on; `APP_ADDRESSES=` clears
+the stored addresses). `HOST_TAILSCALE=auto` is stored as the `yes` or `no` it resolved to, so a host
+that starts running tailscaled later does not switch Melissa's own Tailscale off on a reinstall; pass
+`HOST_TAILSCALE=auto` to decide again. An install.env from before this (without these keys) falls back
+to the defaults for the missing ones.
 
 ### Upgrading: re-run install.sh before updating to the Secrets-encryption release
 Images from 2026-11-28 on encrypt k3s Secrets, and an older image can't read them. The host's update helper
