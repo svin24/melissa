@@ -451,6 +451,105 @@ where
     ]
 }
 
+/// Deploys again the apps a whole-device restore listed (owner decision 2026-11-28, PLAN Q113
+/// (d), Option A): after the owner confirmed the whole list once, with the password again, the
+/// web calls [`Reinstaller::reinstall`] for each app. It is `deploy_app`'s own path, as the owner
+/// (Scope::User): the spec's checks, the disk check before anything is applied, isolation (a
+/// `gvisor` app needs gVisor), ports, links and network policies. What it does not do is ask
+/// again per app (the owner's one confirmation covers the list).
+pub struct Reinstaller {
+    deployer: Arc<Deployer>,
+}
+
+impl Reinstaller {
+    pub fn new<C: AppRead + AppDeployer + 'static>(
+        settings: AppSettings,
+        cluster: Option<Arc<C>>,
+    ) -> Self {
+        Self {
+            deployer: Arc::new(Deployer {
+                settings: Arc::new(settings),
+                read: cluster.clone().map(|c| c as Arc<dyn AppRead>),
+                deploy: cluster.map(|c| c as Arc<dyn AppDeployer>),
+            }),
+        }
+    }
+
+    /// Is `app` deployed now (its Deployment exists)?
+    pub async fn installed(&self, app: &str) -> Result<bool, String> {
+        let read = self
+            .deployer
+            .read
+            .as_ref()
+            .ok_or("no cluster on this device")?;
+        if !valid_app_name(app) {
+            return Err(format!("`{app}` is not an app name"));
+        }
+        read.deployment(app)
+            .await
+            .map(|d| d.is_some())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Are all of `app`'s volumes bound to their storage (local-path binds a claim when the
+    /// first pod is scheduled), so a restore can find where their data goes?
+    pub async fn volumes_ready(&self, app: &str) -> Result<bool, String> {
+        let read = self
+            .deployer
+            .read
+            .as_ref()
+            .ok_or("no cluster on this device")?;
+        let claims = read.volumes(app).await.map_err(|e| e.to_string())?;
+        Ok(claims
+            .iter()
+            .all(|c| c.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Bound")))
+    }
+
+    /// Deploy `app` from `spec` (a backup's, already checked by root; parsed and checked again
+    /// here), as the owner. `agent`: the agent that looked after it, kept only when an agent of
+    /// that id or name exists now; otherwise the workspace is unassigned (the owner's). The
+    /// person it is installed for is the request's ([`melissa_agent::requester`]): the caller
+    /// sets it. An app that is deployed already is refused (nothing changes).
+    pub async fn reinstall(
+        &self,
+        app: &str,
+        spec: &str,
+        agent: Option<&str>,
+    ) -> Result<(), String> {
+        if !valid_app_name(app) {
+            return Err(format!("`{app}` is not an app name"));
+        }
+        let parsed = AppSpec::from_text(spec).map_err(|e| format!("its spec: {e}"))?;
+        if let Some(disk) = &self.deployer.settings.disk {
+            disk.check(app, &parsed).map_err(|e| e.to_string())?;
+        }
+        let agent = agent.and_then(|a| {
+            self.deployer
+                .settings
+                .agents
+                .as_ref()
+                .and_then(|n| n.resolve_id(a).ok())
+        });
+        let mut args = json!({ "app": app, "spec": spec });
+        if let Some(a) = &agent {
+            args["agent"] = json!(a);
+        }
+        let scope = Scope::User;
+        self.deployer
+            .run(
+                args,
+                Installer {
+                    scope: &scope,
+                    task: 0,
+                },
+                Mode::New,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// The `app` argument as a scope target.
 const fn app_target(access: Access, verb: &'static str) -> Target {
     Target {

@@ -560,6 +560,11 @@ pub(crate) fn ui_routes() -> Router<Ui> {
         .route("/ui/settings/backups/encryption", post(backups::encryption))
         .route("/ui/settings/backups/setup", post(backups::setup))
         .route(backup_pages::RESTORE_ALL_URL, post(backups::restore_all))
+        .route(backup_pages::REINSTALL_URL, post(backups::reinstall::start))
+        .route(
+            backup_pages::REINSTALL_REGION_URL,
+            get(backups::reinstall::poll),
+        )
         .route(backup_pages::KEY_URL, post(backups::recovery_key))
         .route(backup_pages::KEY_REVEAL_URL, post(backups::reveal_key))
         .route(backup_pages::WITHDRAW_URL, post(backups::withdraw))

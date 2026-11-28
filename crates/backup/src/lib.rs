@@ -36,6 +36,7 @@ pub mod inventory;
 pub mod k3s;
 pub mod key;
 pub mod marker;
+pub mod reinstall;
 pub mod request;
 pub mod run;
 pub mod snapshots;

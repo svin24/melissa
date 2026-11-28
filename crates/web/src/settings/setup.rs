@@ -419,7 +419,7 @@ async fn step(
         return r;
     }
     if key == "restore" {
-        return first_run::page(&ui, &headers, q.e.as_deref());
+        return first_run::page(&ui, &headers, q.e.as_deref()).await;
     }
     // Start isn't among the steps that can be put off (`from_key`), but has its page.
     let step = if key == SetupStep::Start.key() {

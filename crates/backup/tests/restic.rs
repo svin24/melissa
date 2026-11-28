@@ -540,6 +540,50 @@ fn the_unit_takes_requests_and_runs_the_schedule() {
     assert_eq!(s.waiting_for_drive, None);
 }
 
+/// Reading one file of a snapshot (a whole-device restore reads each missing app's app.json
+/// this way): its text, nothing for a file that isn't there, a refusal past the limit.
+#[test]
+fn one_small_file_is_read_from_a_snapshot() {
+    let engine = need_restic!();
+    let root = scratch("read-file");
+    let device = test_device(&root, &engine);
+    set_up(&device, &root, true);
+    let config = device.config().unwrap();
+    let repo = device.open(&config).unwrap();
+    let dir = root.join("meta");
+    write(&dir.join("app.json"), "{\"app\":\"notes\"}");
+    write(&dir.join("big.json"), &"x".repeat(5000));
+    let tags = ["app:notes".to_string(), "part:files".to_string()];
+    let added = engine
+        .backup_paths(
+            &repo,
+            &melissa_backup::engine::Source {
+                tags: &tags,
+                time: melissa_backup::now(),
+            },
+            std::slice::from_ref(&dir),
+            &[],
+        )
+        .unwrap();
+    let id = added.snapshot.unwrap();
+    assert_eq!(
+        engine
+            .read_file(&repo, &id, &dir.join("app.json"), 1024)
+            .unwrap()
+            .as_deref(),
+        Some("{\"app\":\"notes\"}")
+    );
+    assert_eq!(
+        engine
+            .read_file(&repo, &id, &dir.join("missing.json"), 1024)
+            .unwrap(),
+        None
+    );
+    assert!(engine
+        .read_file(&repo, &id, &dir.join("big.json"), 1024)
+        .is_err());
+}
+
 #[test]
 fn a_tampered_backup_cannot_move_root_directories_or_secrets() {
     let engine = need_restic!();

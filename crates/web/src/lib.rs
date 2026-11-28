@@ -56,7 +56,11 @@ pub use auth::{bind_host, pages::log_setup_code, serve_host, Auth, Gate, Viewer}
 pub use axum::Router;
 pub use front::{serve, Front};
 pub use settings::{
-    backups::BackupEnv, Catalog, CheckFn, ProbeFn, ProbeRequest, Settings, SettingsParts,
+    backups::{
+        reinstall::{AppReinstall, ReinstallFuture, ReinstallTiming, Reinstalls},
+        BackupEnv,
+    },
+    Catalog, CheckFn, ProbeFn, ProbeRequest, Settings, SettingsParts,
 };
 pub use setup_password::{RevealedPassword, SetupError, SetupPasswords, SetupState};
 
@@ -1023,6 +1027,8 @@ mod tests {
             onboarding: bool,
             /// Settings → Backups with its directories under `dir` (its own tests).
             backups: bool,
+            /// Re-installing a whole restore's apps (Backups' tests; shared with the test).
+            reinstalls: crate::Reinstalls,
             /// Needs attention (in memory; its tests give it sources).
             attention: crate::attention::Attention,
             /// Web Push (the Account row's tests).
@@ -1050,6 +1056,7 @@ mod tests {
                     tailscale: None,
                     onboarding: false,
                     backups: false,
+                    reinstalls: crate::Reinstalls::default(),
                     attention: crate::attention::Attention::in_memory(
                         crate::attention::Sources::none(),
                     ),
@@ -1187,6 +1194,7 @@ mod tests {
                         drives_file: self.dir.join("update/drives.json"),
                         host_request_dir: self.dir.join("update-request"),
                         audit: Some(melissa_agent::AuditLog::new(self.dir.join("audit.jsonl"))),
+                        reinstalls: self.reinstalls.clone(),
                     }),
                     onboarding: self.onboarding,
                     attention: self.attention.clone(),

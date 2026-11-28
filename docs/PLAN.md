@@ -1892,7 +1892,7 @@ Roadmap (rough, phases may overlap):
     (2026-11-28): a Backup select ("The latest backup", then each run on root's list; one a newer Melissa
     made can't be chosen) for both restores, the time checked against `snapshots.json` and the app against
     that run; Restore everything takes RESTORE and the password, refuses a run without Melissa's state or
-    from a newer release, says that apps are not redeployed (below), and follows root's steps while
+    from a newer release, says that apps come back after one more confirmation (below), and follows root's steps while
     Melissa restarts. The page asks `list` when a device that has backed up has no list yet. Root's side of
     both is built since 2026-11-28: the `list` request writes
     `snapshots.json` (runs newest first, with the release, complete or not, apps and sizes; also after
@@ -1913,14 +1913,23 @@ Roadmap (rough, phases may overlap):
     `status.json` `last_adopt`), `list`, and `restore-all[@t]` (stops Melissa, Tailscale and k3s as the
     factory reset does, `restore_state`, k3s's directory moved aside for 7 days, cluster and Tailscale
     identity removed, k3s and the server started again whatever failed, then each app of the run).
-    **Not built: redeploying an app from its backed-up spec.** Deploying lives in the server
-    (`melissa_cluster::app_tools` `Deployer`: async, the write identity, ports, ownership, network
-    policies, generated Secrets, the device's domain); root's `crates/backup` has only kubectl
-    `scale`/`apply_secrets`. So on the fresh cluster every app is reported "not installed: deploy it again
-    from its spec in the backup, then restore it from this backup" (`restore-<app>@<t>` then works). To
-    decide: the server redeploys the run's apps from their `app.json` specs after it starts (root would
-    hand it the checked specs in the status directory) and then asks `restore-<app>@<t>`, or root renders
-    and applies them itself. Also open: an app named `all` can't be restored by request (`restore-all` is
+    **Redeploying the apps: decided 2026-11-28 (owner), Option A, built.** (1) Root checks each
+    backed-up app it finds missing on the fresh cluster: only that app's `app.json` is read from the run
+    (`BackupEngine::read_file`, at most 1 MiB), then the same checks as `AppExport::parse` (strict parse,
+    names and paths) plus the spec's own parse (`melissa_backup::reinstall::entry_of`). (2) Root writes
+    the checked list to the status directory (`reinstall.json`, 0640: name, spec, agent, the person it
+    was installed for; apps that fail a check are listed as left out, never offered). (3) The server
+    shows ONE confirmation for the whole list ("Re-install these N apps: …?", Settings → Backups and
+    the first-run Check step; `POST /ui/settings/backups/reinstall?list=<created>`, owner, the password
+    again). (4) On yes each app goes through the normal deploy path (`melissa_cluster::Reinstaller`:
+    `deploy_app`'s `Deployer` as the owner, with the spec's checks, isolation/gVisor, ports and the disk
+    check); the agent and the person from the backup are kept only when they exist after the state
+    restore, otherwise the workspace is the owner's and it is installed for the owner. (5) Once the app's
+    volumes are bound the server asks `restore-<app>@<t>` and waits for root's report. (6) One app after
+    another, each row with its progress and outcome in fixed words; a failure on one app never stops
+    the others. The list is offered for 7 days. Open: the job state is in memory (a server restart
+    mid-list shows the list again for the apps still missing), and the wait for bound volumes is 10
+    minutes. Also open: an app named `all` can't be restored by request (`restore-all` is
     the whole device; root by hand can); whole-device restore checked with fakes and real restic, not yet
     in the container (systemctl from the backup unit, unmounts, k3s coming up fresh); the 7-day safety
     copies outside k3s (`/var/lib/melissa.pre-restore-*`, `etc-melissa.pre-restore-*`,

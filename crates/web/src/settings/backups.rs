@@ -98,6 +98,8 @@ pub struct BackupEnv {
     /// Requests for the host helper (`melissa_hoststatus::REQUEST_DIR`).
     pub host_request_dir: PathBuf,
     pub audit: Option<AuditLog>,
+    /// Re-installing the apps a whole restore listed ([`reinstall`]).
+    pub reinstalls: reinstall::Reinstalls,
 }
 
 impl BackupEnv {
@@ -111,7 +113,15 @@ impl BackupEnv {
                 drives_file: melissa_hoststatus::DRIVES_FILE.into(),
                 host_request_dir: melissa_hoststatus::REQUEST_DIR.into(),
                 audit,
+                reinstalls: reinstall::Reinstalls::default(),
             })
+    }
+
+    /// With the server's deploy path for re-installing a whole restore's apps.
+    #[must_use]
+    pub fn with_reinstall(mut self, apps: std::sync::Arc<dyn reinstall::AppReinstall>) -> Self {
+        self.reinstalls = reinstall::Reinstalls::new(Some(apps));
+        self
     }
 
     fn requester(&self) -> Requester {
@@ -249,6 +259,7 @@ fn names(dir: &FsPath, age: Age) -> Vec<String> {
 }
 
 pub(crate) mod first_run;
+pub mod reinstall;
 
 // --- What is known now -----------------------------------------------------------------------
 
@@ -1313,7 +1324,7 @@ fn normal(
                         )
                     } else {
                         format!(
-                            "The device was restored {}, but not every app: {}. Install a missing one again from Apps, then restore it below.",
+                            "The device was restored {}, but not every app yet: {}. Apps from the backup, above, installs them again with their data.",
                             lower_first(&at),
                             failed.join(", ")
                         )
@@ -1457,7 +1468,10 @@ fn reply(v: &BackupsView) -> Response {
     no_store(bp::backups_region(v).into_response())
 }
 
-async fn full_page(ui: &Ui, v: BackupsView) -> Response {
+async fn full_page(ui: &Ui, mut v: BackupsView) -> Response {
+    if let Some(env) = ui.settings.parts().backups.as_ref() {
+        v.reinstall = reinstall::view(ui, env, None).await;
+    }
     no_store(ui.framed(|f| bp::backups_page(f, &v)).await.into_response())
 }
 

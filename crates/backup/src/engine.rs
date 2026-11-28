@@ -127,6 +127,15 @@ pub trait BackupEngine {
     /// Apply the retention policy to each item's snapshots ([`item_key`]) and prune.
     /// Returns how many snapshots went.
     fn forget(&self, repo: &Repo, retention: &Retention) -> Result<usize, BackupError>;
+    /// One small file of a snapshot (`path` absolute, as it was backed up), at most `max`
+    /// bytes, as text. `None`: the snapshot has no such file. Larger or not UTF-8: an error.
+    fn read_file(
+        &self,
+        repo: &Repo,
+        snapshot: &str,
+        path: &Path,
+        max: u64,
+    ) -> Result<Option<String>, BackupError>;
 }
 
 /// restic as a child process.
@@ -490,6 +499,57 @@ impl BackupEngine for Restic {
             run(self.command(repo, &["prune"]), false)?;
         }
         Ok(removed)
+    }
+
+    fn read_file(
+        &self,
+        repo: &Repo,
+        snapshot: &str,
+        path: &Path,
+        max: u64,
+    ) -> Result<Option<String>, BackupError> {
+        let Some(p) = path.to_str().filter(|p| p.starts_with('/')) else {
+            return Err(BackupError::Invalid(format!(
+                "not a plain absolute path: {}",
+                path.display()
+            )));
+        };
+        let mut dump = self
+            .command(repo, &["dump", snapshot_id(snapshot)?, p])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| BackupError::Engine(format!("cannot run restic: {e}")))?;
+        let mut bytes = Vec::new();
+        if let Some(out) = dump.stdout.take() {
+            // One byte more than allowed tells a file that is too large.
+            out.take(max.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|e| BackupError::Engine(format!("reading restic's output: {e}")))?;
+        }
+        if bytes.len() as u64 > max {
+            let _ = dump.kill();
+            let _ = dump.wait();
+            return Err(BackupError::Invalid(format!(
+                "{p} in the backup is larger than {max} bytes"
+            )));
+        }
+        let mut stderr = String::new();
+        if let Some(mut e) = dump.stderr.take() {
+            let _ = e.read_to_string(&mut stderr);
+        }
+        let status = dump
+            .wait()
+            .map_err(|e| BackupError::Engine(format!("waiting for restic: {e}")))?;
+        if !status.success() {
+            if stderr.contains("not found") {
+                return Ok(None);
+            }
+            return Err(failure(status.code(), &stderr));
+        }
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| BackupError::Invalid(format!("{p} in the backup is not text")))
     }
 }
 

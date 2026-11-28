@@ -6,10 +6,10 @@ use maud::{html, Markup};
 use super::pages::{frame_head, Flash};
 use crate::{
     components::{
-        actions, announce_oob, announcer, busy_button, check_box, danger_confirm, disclosure,
-        facts, inline_form, inline_select_with, key_block, link_button, live_region, narrow_only,
-        notice, plain_action, post_button, progress_bar, radio_list, reload_on_back, section_steps,
-        select_field, select_field_at, setting_card, setting_card_with, setting_row,
+        action_button, actions, announce_oob, announcer, busy_button, check_box, danger_confirm,
+        disclosure, facts, inline_form, inline_select_with, key_block, link_button, live_region,
+        narrow_only, notice, plain_action, post_button, progress_bar, radio_list, reload_on_back,
+        section_steps, select_field, select_field_at, setting_card, setting_card_with, setting_row,
         setting_row_with, settings_head, settings_head_busy, settings_tools_oob, setup_submit,
         status_badge, toggle, wide_only, Btn, Choice, DangerConfirm, Glyph, KeyBlock, Mark,
         RadioRow, SettingsHead, Toggle, Tone,
@@ -39,6 +39,11 @@ const WHEN_URL: &str = "/ui/settings/backups/when";
 const KEEP_URL: &str = "/ui/settings/backups/keep";
 const RESTORE_URL: &str = "/ui/settings/backups/restore";
 pub const RESTORE_ALL_URL: &str = "/ui/settings/backups/restore-all";
+/// Re-install the apps a whole restore listed (POST, with `?list=<created>`), and its region.
+pub const REINSTALL_URL: &str = "/ui/settings/backups/reinstall";
+pub const REINSTALL_REGION_URL: &str = "/ui/settings/backups/reinstall/region";
+/// DOM id of the re-install region (Settings → Backups and the first-run restore's Check).
+pub const REINSTALL_ID: &str = "backup-reinstall";
 /// The setup steps (the existing stepper).
 const STEPS: [&str; 3] = ["Drive", "Encryption", "Schedule"];
 
@@ -226,6 +231,75 @@ pub struct BackupsView {
     pub stale: Option<String>,
     /// Read out when a poll finds the work done.
     pub announce: Option<String>,
+    /// The apps a whole restore listed for re-installing (its own region, above).
+    pub reinstall: Option<ReinstallView>,
+}
+
+/// The apps of a whole-device restore, offered for re-installing (PLAN Q113 (d)): one row per
+/// app, one confirmation for the whole list, then each app's progress and outcome.
+pub struct ReinstallView {
+    pub rows: Vec<ReinstallRow>,
+    /// The question of the one confirmation ("Re-install these 3 apps: …?"), when it can be asked.
+    pub confirm: Option<String>,
+    /// Where the confirmation posts (with the list it was asked for).
+    pub action: String,
+    /// Why it can't be asked now (fixed words).
+    pub blocked: Option<&'static str>,
+    /// The outcome of the whole list, once done.
+    pub notice: Option<(&'static str, Tone)>,
+    /// A refused confirmation (fixed words).
+    pub error: Option<&'static str>,
+    /// Apps are being installed and restored now.
+    pub working: bool,
+    /// The region polls itself.
+    pub live: bool,
+}
+
+pub struct ReinstallRow {
+    pub name: String,
+    pub desc: &'static str,
+    /// Badge words, tone, spinning.
+    pub badge: (&'static str, Tone, bool),
+}
+
+/// The re-install card in its region (polled while apps are being installed).
+pub fn reinstall_region(v: &ReinstallView) -> Markup {
+    live_region(
+        REINSTALL_ID,
+        REINSTALL_REGION_URL,
+        3,
+        v.live,
+        setting_card_with(
+            Some("Apps from the backup"),
+            Some("These apps were in the backup. Melissa can install each again and put its data back."),
+            html! {
+                @for r in &v.rows {
+                    (setting_row_with(
+                        html! { (r.name) },
+                        Some(html! { (r.desc) }),
+                        status_badge(r.badge.0, r.badge.1, if r.badge.2 { Mark::Spin } else { Mark::None }),
+                        None,
+                    ))
+                }
+                (setting_row_with(
+                    html! { @if v.working { "In progress" } @else if v.notice.is_some() { "Outcome" } @else { "Re-install" } },
+                    None,
+                    html! {},
+                    Some(html! {
+                        @if let Some(e) = v.error { (notice(e, Tone::Caution)) }
+                        @if let Some((text, tone)) = &v.notice { (notice(text, *tone)) }
+                        @if v.working {
+                            p.quiet { "Melissa installs one app at a time, then puts its data back. You can close this page." }
+                        }
+                        @if let Some(b) = v.blocked { p.quiet { (b) } }
+                        @if let Some(q) = &v.confirm {
+                            (actions(action_button(Btn::secondary(), &v.action, REINSTALL_ID, "Re-install apps", q)))
+                        }
+                    }),
+                ))
+            },
+        ),
+    )
 }
 
 impl BackupsView {
@@ -247,7 +321,11 @@ pub fn backups_page(f: &Frame<'_>, v: &BackupsView) -> Markup {
         "Backups",
         None,
         head,
-        html! { (reload_on_back()) (announcer(SAID_ID)) (body(v)) },
+        html! {
+            (reload_on_back()) (announcer(SAID_ID))
+            @if let Some(r) = &v.reinstall { (reinstall_region(r)) }
+            (body(v))
+        },
     )
 }
 
@@ -687,7 +765,7 @@ fn restore_card(r: &RestoreCard) -> Markup {
                             label: WHOLE,
                             facts: &[
                                 ("Replaced", "Melissa\u{2019}s settings, people and chats, with the copies from that backup"),
-                                ("Apps", "The cluster starts fresh, without apps. Install each again from Apps, then restore its data here"),
+                                ("Apps", "The cluster starts fresh, without apps. Afterwards Melissa lists the backup\u{2019}s apps and, once you say yes, installs each again with its data"),
                                 ("Lost", "Everything changed since that backup"),
                                 ("Meanwhile", "Melissa stops and starts again: this page goes away for a few minutes. Sign in afterwards with the password from then"),
                                 ("Kept", "A safety copy of Melissa\u{2019}s settings and of the old cluster with its apps, for 7 days"),

@@ -29,10 +29,11 @@ use melissa_settings::factory_reset::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{app_tag, fail, Device, STATE_TAG};
+use super::{app_tag, fail, Device, FILES_TAG, STATE_TAG};
 use crate::{
-    apps::Cluster,
+    apps::{Cluster, EXPORT_FILE},
     at, fsutil,
+    reinstall::{self, LeftOut, Reinstall, ReinstallApp, REINSTALL_FILE},
     snapshots::{compare_versions, runs_of},
     status::{ItemResult, Report},
     BackupError,
@@ -294,17 +295,69 @@ impl Device<'_> {
         };
         say(&format!("{STEP_APP} {first}"));
         let ready = self.wait_for_cluster(cluster);
+        let mut list = Reinstall {
+            created: crate::now(),
+            time: plan.time,
+            ..Reinstall::default()
+        };
         for app in &plan.apps {
             say(&format!("{STEP_APP} {app}"));
             let tag = app_tag(app);
             let item = match (&ready, cluster.app(app)) {
                 (Err(e), _) => ItemResult::failed(&tag, format!("the cluster did not answer: {e}")),
                 (Ok(()), Err(e)) => ItemResult::failed(&tag, e.to_string()),
-                (Ok(()), Ok(None)) => ItemResult::failed(&tag, NOT_INSTALLED),
+                (Ok(()), Ok(None)) => {
+                    // The server deploys it again once the owner says yes (PLAN Q113 (d)).
+                    match self.reinstall_entry(app, plan.time) {
+                        Ok(entry) => list.apps.push(entry),
+                        Err(why) => {
+                            tracing::warn!(app, "backup: not offered for reinstalling: {why}");
+                            list.left_out.push(LeftOut {
+                                name: app.clone(),
+                                why,
+                            });
+                        }
+                    }
+                    ItemResult::failed(&tag, NOT_INSTALLED)
+                }
                 (Ok(()), Ok(Some(_))) => self.restore_app_of_run(app, plan.time),
             };
             items.push(item);
         }
+        let status_dir = self.status_dir();
+        let saved = if list.apps.is_empty() && list.left_out.is_empty() {
+            match std::fs::remove_file(status_dir.join(REINSTALL_FILE)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(BackupError::Failed(
+                    format!("removing the old reinstall list: {e}"),
+                )),
+                _ => Ok(()),
+            }
+        } else {
+            reinstall::save(&status_dir, &list)
+        };
+        if let Err(e) = saved {
+            items.push(ItemResult::failed("reinstall-list", e.to_string()));
+        }
+    }
+
+    /// The checked entry for `app` from its `app.json` in the run at `time`: only that file
+    /// is read from the snapshot (at most 1 MiB), then checked as a restore checks it.
+    fn reinstall_entry(&self, app: &str, time: i64) -> Result<ReinstallApp, String> {
+        if !valid_app_name(app) {
+            return Err("not an app name".into());
+        }
+        let config = self.config().map_err(|e| e.to_string())?;
+        let repo = self.open(&config).map_err(|e| e.to_string())?;
+        let files = self
+            .pick(&repo, &[app_tag(app), FILES_TAG.into()], Some(time))
+            .map_err(|e| e.to_string())?;
+        let path = self.app_meta_dir(app).join(EXPORT_FILE);
+        let text = self
+            .engine
+            .read_file(&repo, &files.id, &path, 1 << 20)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "the app backup has no app.json".to_string())?;
+        reinstall::entry_of(app, &text, &self.storage_root())
     }
 
     /// One app from the run at `time`, as one report item.

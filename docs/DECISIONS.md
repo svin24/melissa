@@ -2243,3 +2243,15 @@ everywhere modern hardware is"); nothing else. Why: "modern Linux devices with m
   code compares the numbers). Alternatives: `YY.M.N` (strict SemVer, not Ubuntu's look), an edge date-time
   instead of a count (depends on commit clocks), rewriting `Cargo.toml` per release (more churn, no gain).
   Nothing is tagged or released by this; the first beta is the owner's call. Open items: PLAN question 116.
+- **2026-11-28 — A whole-device restore brings the apps back after one confirmation (Option A).** Root reads
+  each missing app's `app.json` from the run, checks it as a restore does (strict parse, names and paths) plus
+  the spec, and writes the checked list to its status directory (`reinstall.json`). The server shows the owner
+  ONE confirmation for the whole list, with the password again; on yes it deploys each app through the normal
+  deploy path (spec checks, gVisor/sandbox rules, ports, disk check), then asks root to restore its data
+  (`restore-<app>@<t>`), one app after another, with progress and an outcome per app; a failure on one app
+  never stops the others. Ownership and workspace labels come from the backup only for people and agents that
+  exist after the state restore, otherwise the owner. Why: deploying stays the server's (one deploy path, its
+  checks), root never renders or applies app objects, and nothing is deployed from a drive without the owner's
+  yes. Alternatives: root renders and applies the apps itself (a second deploy path in root), the owner
+  installs each app again by hand (the previous state), a confirmation per app (many prompts for one decision).
+  PLAN question 113 (d).

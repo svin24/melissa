@@ -101,8 +101,13 @@ impl Box_ {
 }
 
 fn backups_box(name: &str) -> Box_ {
+    backups_box_with(name, crate::Reinstalls::default())
+}
+
+fn backups_box_with(name: &str, reinstalls: crate::Reinstalls) -> Box_ {
     let mut fx = SettingsFixture::new(name);
     fx.backups = true;
+    fx.reinstalls = reinstalls;
     for d in [
         "backup-request",
         "backup-status",
@@ -537,8 +542,11 @@ async fn restoring_everything_takes_the_word_a_listed_backup_and_no_newer_releas
     ]));
     let (_, _, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
     assert!(page.contains("made by a newer Melissa"), "{page}");
-    // Apps aren't redeployed yet (PLAN Q113d): said before anything is asked.
-    assert!(page.contains("Install each again from Apps"), "{page}");
+    // Apps come back after one more yes (PLAN Q113d): said before anything is asked.
+    assert!(
+        page.contains("once you say yes, installs each again"),
+        "{page}"
+    );
     for (body, why) in [
         ("at=1000&confirm=", "Type RESTORE to confirm."),
         ("at=4000&confirm=RESTORE", "Choose a backup from the list."),
@@ -607,7 +615,7 @@ async fn restoring_everything_takes_the_word_a_listed_backup_and_no_newer_releas
     ]});
     b.status(s);
     let (_, _, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
-    assert!(page.contains("but not every app: notes."), "{page}");
+    assert!(page.contains("but not every app yet: notes."), "{page}");
     assert!(
         !page.contains("<b>x</b>") && !page.contains("&lt;b&gt;x"),
         "{page}"
@@ -1007,5 +1015,205 @@ async fn first_run_restore_goes_drive_key_backup_restore_check() {
     assert!(
         !page.contains("<i>x</i>") && !page.contains("&lt;i&gt;"),
         "{page}"
+    );
+}
+
+// --- Re-installing a whole restore's apps (PLAN Q113 (d), Option A) ----------------------------
+
+/// The deploy path, in memory: what was deployed, for whom, with which agent.
+#[derive(Default)]
+struct FakeApps {
+    installed: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// (app, agent, person it was installed for)
+    deployed: std::sync::Mutex<Vec<(String, Option<String>, String)>>,
+    /// These fail to deploy.
+    broken: std::collections::BTreeSet<String>,
+}
+
+impl crate::AppReinstall for FakeApps {
+    fn installed<'a>(&'a self, app: &'a str) -> crate::ReinstallFuture<'a, bool> {
+        Box::pin(async move { Ok(self.installed.lock().unwrap().contains(app)) })
+    }
+    fn volumes_ready<'a>(&'a self, _app: &'a str) -> crate::ReinstallFuture<'a, bool> {
+        Box::pin(async move { Ok(true) })
+    }
+    fn reinstall<'a>(
+        &'a self,
+        app: &'a str,
+        spec: &'a str,
+        agent: Option<&'a str>,
+    ) -> crate::ReinstallFuture<'a, ()> {
+        Box::pin(async move {
+            assert!(melissa_appspec::AppSpec::from_text(spec).is_ok());
+            let person = melissa_agent::PERSON_ID
+                .try_with(Clone::clone)
+                .unwrap_or_default();
+            self.deployed
+                .lock()
+                .unwrap()
+                .push((app.into(), agent.map(Into::into), person));
+            if self.broken.contains(app) {
+                return Err("the image can't be pulled".into());
+            }
+            self.installed.lock().unwrap().insert(app.into());
+            Ok(())
+        })
+    }
+}
+
+const REINSTALL_SPEC: &str =
+    r#"{"description":"An app","containers":[{"name":"web","image":"ghcr.io/example/app:1.0"}]}"#;
+
+/// One confirmation for the whole list, with the password again; each app deployed through
+/// the deploy path, then its data restored; a failure doesn't stop the others; every outcome
+/// shown; the backup's person only when that person exists.
+#[tokio::test]
+async fn a_whole_restores_apps_come_back_after_one_confirmation() {
+    use melissa_backup::reinstall::{save, LeftOut, Reinstall, ReinstallApp, REINSTALL_FORMAT};
+    let fake = Arc::new(FakeApps {
+        broken: ["wiki".to_string()].into(),
+        ..FakeApps::default()
+    });
+    let fast = crate::ReinstallTiming {
+        poll: Duration::from_millis(10),
+        volumes: Duration::from_secs(5),
+        taken: Duration::from_secs(5),
+        restore: Duration::from_secs(10),
+    };
+    let b = backups_box_with(
+        "backups-reinstall",
+        crate::Reinstalls::new(Some(fake.clone())).with_timing(fast),
+    );
+    assert!(crate::auth::sensitive(
+        &axum::http::Method::POST,
+        "/ui/settings/backups/reinstall"
+    ));
+    b.drives(Some((DATA, true)));
+    let now = melissa_backup::now();
+    let mut s = backed_up(true);
+    s["last_restore"] = json!({"trigger": "owner", "started": now - 60, "finished": now - 30,
+    "ok": false, "error": null, "items": [
+        {"item": "item:state", "ok": true},
+        {"item": "cluster", "ok": true},
+        {"item": "start", "ok": true},
+        {"item": "app:notes", "ok": false, "message": melissa_backup::run::whole::NOT_INSTALLED},
+        {"item": "app:wiki", "ok": false, "message": melissa_backup::run::whole::NOT_INSTALLED},
+        {"item": "app:chat", "ok": false, "message": melissa_backup::run::whole::NOT_INSTALLED},
+    ]});
+    b.status(s.clone());
+    let member_id = b.member.view.person.id.clone();
+    let owner_id = b.owner.view.person.id.clone();
+    let app = |name: &str, agent: Option<&str>, person: Option<&str>| ReinstallApp {
+        name: name.into(),
+        spec: REINSTALL_SPEC.into(),
+        agent: agent.map(Into::into),
+        installed_for: person.map(Into::into),
+    };
+    let list = Reinstall {
+        format: REINSTALL_FORMAT,
+        created: now - 30,
+        time: 1_000,
+        apps: vec![
+            app("notes", Some("agent-1"), Some(&member_id)),
+            app("wiki", None, None),
+            app("chat", None, Some("someone-gone")),
+        ],
+        left_out: vec![
+            LeftOut {
+                name: "photos".into(),
+                why: "its spec: unknown field".into(),
+            },
+            LeftOut {
+                name: "<script>alert(1)</script>".into(),
+                why: "x".into(),
+            },
+        ],
+    };
+    save(&b.path("backup-status"), &list).unwrap();
+
+    // Shown in Settings → Backups and the first-run Check: one question for the whole list.
+    let (_, _, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
+    assert!(
+        page.contains("Apps from the backup")
+            && page.contains("Re-install these 3 apps: notes, wiki, chat?"),
+        "{page}"
+    );
+    assert!(page.contains("Can\u{2019}t re-install") && page.contains("photos"));
+    assert!(!page.contains("alert(1)"), "a bad name is never shown");
+    let (_, _, setup) = send(&b.app, get(&b.owner, "/setup/restore")).await;
+    assert!(
+        setup.contains("Re-install these 3 apps") && setup.contains("Open Melissa"),
+        "{setup}"
+    );
+    // Members can't; a stale list is refused.
+    let url = format!("/ui/settings/backups/reinstall?list={}", now - 30);
+    let (status, _, _) = send(&b.app, post(&b.member, &url, "")).await;
+    assert_ne!(status, StatusCode::OK);
+    let (_, _, region) = send(
+        &b.app,
+        post(&b.owner, "/ui/settings/backups/reinstall?list=5", ""),
+    )
+    .await;
+    assert!(region.contains("The list changed"), "{region}");
+    assert!(fake.deployed.lock().unwrap().is_empty());
+
+    // Yes: root's side answers each restore request as it comes.
+    let (status, _, region) = send(&b.app, post(&b.owner, &url, "")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        region.contains("every 3s"),
+        "polls while it works: {region}"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut restored = Vec::new();
+    loop {
+        for r in b.requests() {
+            let Some(app) = r
+                .strip_prefix("restore-")
+                .and_then(|r| r.strip_suffix("@1000"))
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            std::fs::remove_file(b.path("backup-request").join(&r)).unwrap();
+            let t = melissa_backup::now();
+            s["last_restore"] = json!({"trigger": "owner", "started": t, "finished": t,
+                "ok": true, "error": null, "items": [{"item": format!("app:{app}"), "ok": true}]});
+            b.status(s.clone());
+            restored.push(app);
+        }
+        let (_, _, region) = send(
+            &b.app,
+            get(&b.owner, "/ui/settings/backups/reinstall/region"),
+        )
+        .await;
+        if region.contains("Not every app came back") {
+            // Every outcome, in fixed words.
+            assert!(
+                region.contains("Installed again, with its data"),
+                "{region}"
+            );
+            assert!(
+                region.contains("Melissa couldn\u{2019}t install it"),
+                "{region}"
+            );
+            assert!(!region.contains("pulled"), "no raw error text: {region}");
+            assert!(!region.contains("every 3s"), "{region}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{region}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The broken one didn't stop chat; only installed apps had their data restored.
+    assert_eq!(restored, ["notes", "chat"]);
+    let deployed = fake.deployed.lock().unwrap().clone();
+    assert_eq!(
+        deployed,
+        [
+            ("notes".into(), Some("agent-1".into()), member_id.clone()),
+            ("wiki".into(), None, owner_id.clone()),
+            // That person doesn't exist after the restore: the owner's.
+            ("chat".into(), None, owner_id.clone()),
+        ]
     );
 }

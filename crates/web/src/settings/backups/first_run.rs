@@ -41,7 +41,10 @@ use crate::{
         progress_bar, radio_list, setup_actions_with, setup_page, setup_submit, status_badge,
         text_field, text_field_checked, Btn, Glyph, Mark, PostAction, RadioRow, SetupActions, Tone,
     },
-    settings::updates::local_now,
+    settings::{
+        backup_pages::{reinstall_region, ReinstallView},
+        updates::local_now,
+    },
     time_format::Hours,
     ui::Ui,
 };
@@ -354,7 +357,7 @@ fn backup_step(
         ),
         (
             "Apps",
-            html! { "Not yet: install each again from Apps, then restore its data in Settings \u{2192} Backups" },
+            html! { "Afterwards: Melissa lists them and, once you say yes, installs each again with its data" },
         ),
         (
             "Sign in",
@@ -414,7 +417,7 @@ fn item_words(item: &melissa_backup::status::ItemResult) -> Option<(String, Mark
     Some((label, status_badge(word, tone, Mark::Dot)))
 }
 
-fn check_step(f: &Facts) -> Markup {
+fn check_step(f: &Facts, reinstall: Option<&ReinstallView>) -> Markup {
     let Some(r) = whole_result(f) else {
         return html! {};
     };
@@ -431,7 +434,9 @@ fn check_step(f: &Facts) -> Markup {
             (notice("Not everything came back. History in Settings has the reasons.", Tone::Caution))
         }
         (facts(&rows))
-        @if not_installed {
+        @if let Some(v) = reinstall {
+            (reinstall_region(v))
+        } @else if not_installed {
             p.quiet { "Install the apps marked \u{201c}Not installed yet\u{201d} again from Apps, then restore each in Settings \u{2192} Backups." }
         }
         p.quiet { "Tailscale needs signing in again: Settings \u{2192} Tailscale." }
@@ -469,7 +474,14 @@ fn working(title: &str, text: &str, cancel: bool) -> Markup {
     }
 }
 
-fn body(ui: &Ui, f: &Facts, s: &Stage, error: Option<&str>, hours: Hours) -> Markup {
+fn body(
+    ui: &Ui,
+    f: &Facts,
+    s: &Stage,
+    error: Option<&str>,
+    hours: Hours,
+    reinstall: Option<&ReinstallView>,
+) -> Markup {
     let zoned = local_now();
     let now = melissa_backup::now();
     let release = ui.settings.parts().release.version.clone();
@@ -518,17 +530,24 @@ fn body(ui: &Ui, f: &Facts, s: &Stage, error: Option<&str>, hours: Hours) -> Mar
                 p.quiet { "Melissa stops and starts again on the way: this page goes away for a few minutes and comes back by itself. Then sign in with the owner password from the backup." }
             }
         }
-        Stage::Check => check_step(f),
+        Stage::Check => check_step(f, reinstall),
     }
 }
 
-fn region(ui: &Ui, f: &Facts, s: &Stage, error: Option<&str>, hours: Hours) -> Markup {
+fn region(
+    ui: &Ui,
+    f: &Facts,
+    s: &Stage,
+    error: Option<&str>,
+    hours: Hours,
+    reinstall: Option<&ReinstallView>,
+) -> Markup {
     live_region(
         REGION_ID,
         &format!("{REGION_URL}?s={}", s.key()),
         3,
         s.live(),
-        body(ui, f, s, error, hours),
+        body(ui, f, s, error, hours, reinstall),
     )
 }
 
@@ -542,7 +561,7 @@ pub(crate) struct PollQuery {
 }
 
 /// `GET /setup/restore[?e=<code>]` (owner only: setup checks).
-pub(crate) fn page(ui: &Ui, headers: &HeaderMap, e: Option<&str>) -> Response {
+pub(crate) async fn page(ui: &Ui, headers: &HeaderMap, e: Option<&str>) -> Response {
     let hours = Hours::pick(ui.settings.prefs().time_format, headers);
     let Some(env) = ui.settings.parts().backups.as_ref() else {
         let content = html! {
@@ -555,7 +574,12 @@ pub(crate) fn page(ui: &Ui, headers: &HeaderMap, e: Option<&str>) -> Response {
     list_if_missing(ui, true);
     let f = Facts::read(env);
     let s = stage(&f);
-    let content = region(ui, &f, &s, refusal(e), hours);
+    let reinstall = if matches!(s, Stage::Check) {
+        super::reinstall::view(ui, env, None).await
+    } else {
+        None
+    };
+    let content = region(ui, &f, &s, refusal(e), hours, reinstall.as_ref());
     no_store(setup_page(
         &STEPS,
         s.index(),
@@ -583,7 +607,7 @@ pub(crate) async fn poll(
         return reload();
     }
     let hours = Hours::pick(ui.settings.prefs().time_format, &headers);
-    no_store(region(&ui, &f, &s, None, hours))
+    no_store(region(&ui, &f, &s, None, hours, None))
 }
 
 fn reload() -> Response {

@@ -215,6 +215,8 @@ pub(crate) fn sensitive(method: &Method, path: &str) -> bool {
             // Restoring replaces an app's data, or the whole device's.
             "/ui/settings/backups/restore",
             "/ui/settings/backups/restore-all",
+            // Re-installing a whole restore's apps (one confirmation for the list).
+            "/ui/settings/backups/reinstall",
             // The first-run restore: the recovery key typed in, the whole device replaced.
             "/ui/setup/restore",
             // The recovery key opens every backup: shown, copied or downloaded only after the

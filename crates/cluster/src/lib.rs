@@ -22,7 +22,7 @@ pub mod render;
 pub mod space;
 
 pub use app_tools::{
-    app_tools, generate_secret, network_tools, AppSettings, ForceTiming, Workspaces,
+    app_tools, generate_secret, network_tools, AppSettings, ForceTiming, Reinstaller, Workspaces,
 };
 pub use apps::{AppDeployer, AppExec, AppRead, ExecOutput, ExecRequest, KubeApps};
 pub use cluster::{

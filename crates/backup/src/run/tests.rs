@@ -220,6 +220,22 @@ impl BackupEngine for FakeEngine {
     fn forget(&self, _repo: &Repo, _retention: &Retention) -> Result<usize, BackupError> {
         Ok(0)
     }
+
+    fn read_file(
+        &self,
+        repo: &Repo,
+        snapshot: &str,
+        path: &Path,
+        max: u64,
+    ) -> Result<Option<String>, BackupError> {
+        self.opens(repo)?;
+        let rel = path.strip_prefix("/").unwrap();
+        match std::fs::read_to_string(self.store.join(snapshot).join(rel)) {
+            Ok(t) if t.len() as u64 > max => Err(BackupError::Invalid("too large".into())),
+            Ok(t) => Ok(Some(t)),
+            Err(_) => Ok(None),
+        }
+    }
 }
 
 /// The step `status.json` shows now.
@@ -712,6 +728,14 @@ fn everything_is_restored_in_order_with_a_fresh_cluster() {
     assert_eq!(report.items[4].message.as_deref(), Some(NOT_INSTALLED));
     assert!(!report.ok && report.error.is_none());
     assert_eq!(report.trigger, "owner");
+    // The app the fresh cluster lacks is offered for reinstalling, with its checked spec.
+    let list = crate::reinstall::load_reinstall(&d.status_dir())
+        .unwrap()
+        .unwrap();
+    let names: Vec<&str> = list.apps.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["wiki"]);
+    assert!(melissa_appspec::AppSpec::from_text(&list.apps[0].spec).is_ok());
+    assert!(list.time > 0 && list.left_out.is_empty());
     assert_eq!(
         host.calls(),
         [
@@ -763,6 +787,32 @@ fn everything_is_restored_in_order_with_a_fresh_cluster() {
     let s = Status::load(&d.status_dir()).unwrap();
     assert!(s.running.is_none());
     assert_eq!(s.last_restore.unwrap().items.len(), 5);
+}
+
+#[test]
+fn a_tampered_app_json_is_never_offered_for_reinstalling() {
+    let (root, engine, cluster, host) = harness("restore-all-tampered");
+    let d = backed_up(&root, &engine, &cluster, &host);
+    // Every copy of wiki's app.json on the "drive": a spec that isn't one, a path outside.
+    let mut n = 0;
+    for snap in std::fs::read_dir(root.join("store")).unwrap().flatten() {
+        let rel = d.app_meta_dir("wiki").join(crate::apps::EXPORT_FILE);
+        let f = snap.path().join(rel.strip_prefix("/").unwrap());
+        if f.exists() {
+            let mut v: serde_json::Value = serde_json::from_str(&read(&f)).unwrap();
+            v["spec"] = serde_json::json!("{\"containers\": \"rm -rf /\"}");
+            std::fs::write(&f, v.to_string()).unwrap();
+            n += 1;
+        }
+    }
+    assert!(n > 0, "the fixture holds wiki's app.json");
+    d.restore_all(None, "owner");
+    let list = crate::reinstall::load_reinstall(&d.status_dir())
+        .unwrap()
+        .unwrap();
+    assert!(list.apps.is_empty());
+    assert_eq!(list.left_out.len(), 1);
+    assert_eq!(list.left_out[0].name, "wiki");
 }
 
 #[test]
