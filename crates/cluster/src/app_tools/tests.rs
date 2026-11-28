@@ -363,6 +363,7 @@ fn settings() -> AppSettings {
         setup_notices: None,
         tailscale: None,
         secret_prints: Some(SecretPrints::in_memory()),
+        disk: None,
     }
 }
 
@@ -4008,3 +4009,58 @@ async fn a_cancelled_wait_stops_polling() {
 
 #[path = "tests/network.rs"]
 mod network_tests;
+
+/// A deploy that would fill the system disk is refused before anyone is asked (no card), with
+/// the numbers; nothing is applied. (Updates and bringing an app back: `space.rs`'s tests.)
+#[tokio::test]
+async fn a_deploy_that_would_fill_the_disk_is_refused_before_asking() {
+    use melissa_settings::disk::Space;
+    let fake = Arc::new(Fake::default());
+    let gib = 1024 * 1024 * 1024;
+    let refused = Arc::new(Mutex::new(0));
+    let count = refused.clone();
+    let checked = AppSettings {
+        disk: Some(crate::space::DiskCheck {
+            probe: Arc::new(move || {
+                (
+                    Some(Space {
+                        free: 6 * gib,
+                        total: 100 * gib,
+                    }),
+                    None,
+                )
+            }),
+            volume_exists: Arc::new(|_, _| false),
+            on_refused: Some(Arc::new(move |r| {
+                assert_eq!(r.app, "mc");
+                *count.lock().unwrap() += 1;
+            })),
+        }),
+        ..settings()
+    };
+    let reg = ToolRegistry::new(app_tools(checked, Some(fake.clone())), None)
+        .with_owners(Arc::new(Workspaces::new(settings(), Some(fake.clone()))))
+        .with_agents(Arc::new(Names))
+        .with_confirm_timeout(Duration::from_millis(300));
+    let mut ctx = TaskContext {
+        attended: true,
+        ..agent("a1")
+    };
+    let err = reg
+        .call(
+            1,
+            &mut ctx,
+            "deploy_app",
+            json!({"app": "mc", "spec": minecraft()}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("not enough space") && err.contains("Free: 6.0 GiB of 100 GiB"),
+        "{err}"
+    );
+    assert!(reg.confirmations().pending().is_empty(), "nobody was asked");
+    assert!(fake.state().applied.is_empty(), "nothing applied");
+    assert_eq!(*refused.lock().unwrap(), 1);
+}

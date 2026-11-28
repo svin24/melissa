@@ -11,8 +11,10 @@ Front-end assets, embedded into the binary with rust-embed (no CDN, works offlin
   - `BricolageGrotesque-Variable.woff2`: `BricolageGrotesque[opsz,wdth,wght].ttf` instanced at `wdth=100 opsz=32`
     (`fonttools varLib.instancer`), Latin subset (wght 200–800).
   - Subset: `pyftsubset --unicodes=U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2190-2199,U+2212,U+2215,U+FEFF,U+FFFD --layout-features='*' --flavor=woff2`.
-- `melissa.css`, `melissa.js`, `mark.svg`: Melissa's own (same license as the project). `melissa.js` only adds
+- `melissa.css`, `melissa.js`, `mark.svg`, `sw.js`: Melissa's own (same license as the project). `melissa.js` only adds
   Enter-to-send, scrolling and a reload after a daemon restart; everything else is htmx.
+  `sw.js` is the service worker for Web Push notifications, served at `/sw.js` (it shows them and opens
+  the page a click asks for; it caches nothing).
 - `logos/`: provider marks, normalized to `<svg xmlns viewBox><title/><path d [fill-rule]/></svg>` (nothing
   else; `crates/web/src/logos.rs` checks every file and draws the paths itself). Downloaded 2026-11-20 from
   registry.npmjs.org: `opencode.svg`, `cursor.svg`, `cline.svg` from `simple-icons` 16.38.0 (CC0 1.0;

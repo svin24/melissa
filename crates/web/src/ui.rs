@@ -3,6 +3,7 @@
 //!
 //! - `GET /` the chat with Melissa (`?draft=` pre-fills the message box), `GET /cluster`,
 //!   `GET /approvals`, `GET /agents/{agent}` (a helper's conversation; by id or name).
+//!   Needs attention (`GET /attention`, the section bar's status item) is `crate::attention`.
 //! - `GET /ui/stream?since=<seq>&view=chat|approvals` and `GET /ui/agents/{agent}/stream?since=`
 //!   (SSE). Each `feed` event carries server-rendered HTML: new entries (the htmx SSE
 //!   extension appends them to the list) and out-of-band replacements for entries that
@@ -184,6 +185,7 @@ pub(crate) fn routes(ui: Ui) -> Router {
         )
         .merge(crate::files::routes())
         .merge(crate::details::routes())
+        .merge(crate::attention::routes())
         .with_state(ui)
 }
 
@@ -698,6 +700,8 @@ struct StreamState {
     details: Option<(Principal, crate::details::DetailsLive)>,
     /// Wakes when the cluster was read again (apps, who looks after them).
     cluster: tokio::sync::watch::Receiver<u64>,
+    /// Wakes when Needs attention changed (the status item, agents signed out).
+    attention: tokio::sync::watch::Receiver<u64>,
 }
 
 /// What woke a stream.
@@ -764,7 +768,10 @@ impl StreamState {
     /// The sidebar's data now.
     async fn side_now(&self) -> SideData {
         let snap = self.ui.cluster.get().await;
-        self.ui.side_data_with(&snap, self.earlier)
+        let mut side = self.ui.side_data_with(&snap, self.earlier);
+        // The stream runs outside the request's sign-in: the status item is the viewer's.
+        side.attention = self.ui.settings.attention().hint(self.owner);
+        side
     }
 
     /// Out-of-band updates for agents that came, went, moved between groups or changed since
@@ -779,6 +786,11 @@ impl StreamState {
                 (None, View::Approvals) => None,
             };
             out.push_str(&pages::sidebar_update(&side, current).into_string());
+            if side.attention != self.side.attention {
+                out.push_str(
+                    &crate::components::status_tab(&side.attention, false, true).into_string(),
+                );
+            }
             self.side = side;
         }
         if let Some(id) = &self.agent {
@@ -1006,7 +1018,9 @@ fn stream(
         (owner, live)
     });
     let cluster = ui.cluster.changes();
+    let attention = ui.settings.attention().changes();
     let state = StreamState {
+        attention,
         settings,
         details,
         cluster,
@@ -1054,6 +1068,7 @@ fn stream(
                 () = changed(&mut st.roster) => Woke::Other,
                 () = changed(&mut st.settings) => Woke::Settings,
                 () = changed(&mut st.cluster) => Woke::Other,
+                () = changed(&mut st.attention) => Woke::Other,
                 () = lead_wait => Woke::Other,
             };
             if let Some(l) = &st.lead_log {

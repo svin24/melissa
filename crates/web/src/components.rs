@@ -271,6 +271,8 @@ pub enum Nav {
     Settings,
     /// Usage and resources.
     Usage,
+    /// Needs attention (`/attention`).
+    Attention,
 }
 
 /// DOM id of the composer's status line (updated live).
@@ -2390,6 +2392,11 @@ pub fn split_card(id: &str, label: &str, list: Markup, detail: Markup) -> Markup
     }
 }
 
+mod attention;
+pub use attention::{
+    attention_page, status_tab, AttentionPage, AttentionRow, ResolvedRow, StatusHint, StatusLevel,
+    WaitingRow, ATTENTION_TITLE, ATTENTION_URL, STATUS_TAB_ID,
+};
 mod agent;
 pub use agent::{
     agent_groups, agent_menu, agent_menu_items, agent_message, avatar, chat_head, chat_who_update,

@@ -686,6 +686,35 @@ Kept separate from the container-first text above on purpose (two tracks, two au
   host's own resolver only; nothing connects to example.com. `NET_CHECK=no` skips it. melissa-setup likewise
   resolves the installer host it is about to download from before downloading.
   These endpoints are undocumented and may change or break; the owner accepted that risk and the providers' terms.
+- **Web Push for alerts (owner-approved third-party call, 2026-11-28; `crates/push`, Q83):** a browser turns
+  notifications on in Settings → Account ("Notifications on this device", off until turned on, per person and per
+  browser). It subscribes through its vendor's push service and Melissa stores that subscription
+  (`<state>/push/subscriptions.json`, 0600). To notify, Melissa's own process `POST`s one message per browser to
+  the subscription's endpoint, **only** at the browser vendors' push services: `fcm.googleapis.com` (Chrome and
+  other Chromium browsers), `updates.push.services.mozilla.com` (Firefox), `*.push.apple.com` (Safari),
+  `*.notify.windows.com` (Edge on Windows). The allowlist is checked when a subscription is saved and before every
+  request (HTTPS, port 443, no redirects, 10 s timeout, 16 KiB answer cap, User-Agent `melissa`), so a crafted
+  subscription can't make Melissa call the LAN or other hosts. The payload is encrypted for the browser (RFC 8291
+  `aes128gcm`; the push service can't read it) and holds only a short title, one sentence and the Melissa page a
+  click opens: no secrets, names of files or chat text (lock screens show it). The request carries a VAPID token
+  (RFC 8292) signed with this Melissa's own P-256 key (`<state>/push/vapid.pk8`, 0600, made at first use, never in
+  the repo) and the subject `https://github.com/svin24/melissa` (the project's page, the same on every device; no
+  personal data). The push services see the device's IP address, the time and the encrypted size. A browser the
+  service no longer knows (404/410) is forgotten; a removed person's browsers too. Crypto is `ring` (already in the
+  build through rustls). Web Push needs a secure context: over plain HTTP from another device the row says to turn
+  on HTTPS (Settings → Tailscale).
+- **Needs attention (owner-approved design 2026-11-28, Penpot "Draft — Needs attention & alerts"; built,
+  `crates/web/src/attention.rs`):** the section bar's first item is a status dot (grey: nothing open; honey with
+  the count: warnings; red: something broken) linking to `/attention`. Each item is one plain sentence and one
+  action; only past events (a failed backup, a failed update, an install refused for space) can be dismissed,
+  ongoing problems leave when fixed. Approvals waiting are listed there too and open their chat. A watcher in the
+  server checks about once a minute: providers seen signed in that lost their sign-in (red; their agents show
+  "Sign-in expired" in the sidebar), failing apps, the system disk (honey under 15 % or 20 GiB free, red under 5 %
+  or 5 GiB, the smaller of each pair; binary units like the rest of Melissa), backups (failed, more than 8 days
+  overdue, drive not connected, recovery key not confirmed), updates (held after a failed start, a failed update,
+  `datastore_error`) and installs `deploy_app` refused for space (Q36). State in `<state>/attention.json`. Items are
+  the owner's: members see approvals only and a grey dot. New items (and still-open ones every six hours) go to the
+  owners' browsers through Web Push above. Open items: Q115.
 
 ## 6b. Clients (later)
 
@@ -997,6 +1026,15 @@ Roadmap (rough, phases may overlap):
     2026-11-28: a one-app restore needs room for the restored copy and keeps the replaced data as
     `<volume>.pre-restore-<UTC time>` for 7 days (every restore adds one); backup staging (k3s datastore
     copy) is on `/var` too.
+    2026-11-28 (owner; built, `crates/cluster/src/space.rs`): `deploy_app` checks before anyone is asked.
+    Needed = the sizes of the volumes the app doesn't have yet (an uninstalled app's kept volumes count
+    as there) + 1 GiB per container image (sizes are unknown before the pull; no registry call) + a
+    margin of 10 %, at least 1 GiB. The system disk's free space comes from the host's `drives.json`,
+    else `statvfs` on k3s's data directory. An install that would leave less than the "full" floor
+    (5 % or 5 GiB, the smaller; `melissa_settings::disk`) is refused with the numbers and the drives
+    with room; unknown space refuses nothing. Bringing back an uninstalled app without a spec counts
+    one image allowance. `update_app` with a spec counts only its new volumes (an update adding none is
+    never refused). Per-app quotas are not enforced yet.
 37. `POST /api/tools/{name}` and the confirmation inbox are reachable by any local process until the
     loopback API has auth. Sandboxed agents no longer reach it (2026-11-18: deny-by-default egress, each
     sandbox only sees its own MCP socket), except backends configured with `network = "host"`; other local
@@ -1417,6 +1455,16 @@ Roadmap (rough, phases may overlap):
     hidden or on another agent's chat; one per event across tabs; click opens that chat. Permission through a
     Settings row (needs a user gesture). Needs a secure context (HTTPS or localhost), so it waits on TLS (Q22);
     notifications with every tab closed need a service worker + Web Push (later still).
+    **2026-11-28 (owner): built with Web Push** (section 6, "Web Push for alerts"): one row "Notifications on this
+    device" in Settings → Account (states: off, asking, on with Send a test and Turn off, blocked by the browser,
+    needs HTTPS, browser without push), per person and per browser, off until turned on; the service worker
+    `/sw.js` (embedded, same origin) shows them and a click opens the item's page. All alert kinds, no per-kind
+    switches for the MVP; what is sent comes from Needs attention (/attention). Open: (a) the (a)/(c) chat events
+    above (a finished turn, an approval waiting) through the same path, and "one per event across tabs" while a tab
+    is open (the tab itself could show it instead); (b) whether Apple accepts the `https://` VAPID subject on every
+    iOS version (Mozilla and Google do; a `mailto:` would need a contact address, which Melissa doesn't have);
+    (c) without script the row shows Off with Turn on disabled (notifications need script anyway); (d) iOS shows
+    Web Push only for a web app added to the home screen, which needs a web app manifest (not built).
 84. App setup passwords, later (owner, 2026-11-21). Once there is a secure store for the user's secrets (encrypted
     at rest, unlocked by the user's login, never readable by agents), the setup-password card gets a "Save"
     option next to Copy/Dismiss, and saved app passwords are listed in Settings (reveal/copy/delete, same
@@ -1858,3 +1906,23 @@ Roadmap (rough, phases may overlap):
     release with the state snapshot and refuse a restore into an older image; and the state copy is taken
     while the server runs (every store writes whole files atomically, so files may be of different moments,
     never half written): stop the server or hold its store locks for the copy?
+114. Install on another drive (owner approved the design 2026-11-28: Penpot "Draft — Disk space"; not built).
+    When the system disk has no room, the chat's permission card asks "Set up <app> on <drive>?"
+    (Install on <drive> / Don't install), with a caution line when it is also the backup drive, and
+    Apps lists the app under "Setting up" with "Needs space" and the same two choices. Today
+    `deploy_app` only refuses with the numbers and names the drives with room (Q36). Needs: a host
+    storage path per drive inside the container (`drives.json` `container_path`, from the drive
+    discovery helper), a local-path (or hostPath) StorageClass or PVs on that drive and a spec/deploy
+    field choosing it, what happens when the drive is unplugged (the app stops; Needs attention says
+    "<app> stopped: <drive> isn't connected"), backups of data on that drive, and moving an existing
+    app's data later ("smart placement", post-MVP).
+115. Needs attention, open items (2026-11-28; section 6 "Needs attention"). (a) "Open Backups" links to
+    `/settings/backups`, which isn't built (Q113 (c)). (b) The design says GB; Melissa shows binary units,
+    so the thresholds are 20 GiB and 5 GiB: owner to confirm. (c) "Sign-in expired" means the provider CLI's
+    sign-in is gone (no login file) after Melissa saw it signed in once; an expired token that still has its
+    file isn't detected yet. (d) `update_app` counts only new volumes, not the new image it pulls.
+    (e) On phones Dismiss is the close icon (with its words for screen readers), not the word. (f) Approval
+    rows read "<agent> asks: <action>" (the existing approval words), not "<agent> wants to ...". (g)
+    `/approvals` stays as the full card list (links from Apps and the resolve redirects go there);
+    whether to fold it into `/attention` later. (h) Chat events (a finished turn, an approval waiting) are
+    not pushed yet (Q83).
