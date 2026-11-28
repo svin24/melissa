@@ -25,6 +25,8 @@ pub static PROVIDERS: TomlFormat = v1("provider settings");
 pub static TAILSCALE: TomlFormat = v1("Tailscale setting");
 /// `/etc/melissa/app-access.toml`.
 pub static APP_ACCESS: TomlFormat = v1("app access setting");
+/// `/etc/melissa/home-network.toml`.
+pub static HOME_NETWORK: TomlFormat = v1("home network setting");
 /// Root's `/var/lib/melissa-container/cluster/setting.toml`.
 pub static CLUSTER: TomlFormat = v1("cluster setting");
 

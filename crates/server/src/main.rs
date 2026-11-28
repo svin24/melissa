@@ -175,6 +175,11 @@ const USAGE: &str = "usage: melissa-server [--config <path>] [COMMAND]
                               filter in place for the setting in <file> (default
                               /etc/melissa/app-access.toml), verify it, write its status
   app-access status           what the filter lets in now
+  home-network apply [<file>] (root, container: melissa-home-network.service) the local CA and
+                              the certificate for <host>.local when the setting in <file>
+                              (default /etc/melissa/home-network.toml) is on, and the LAN
+                              ports 7380/7383 open to the home network or shut
+  home-network status         what root did last
   cluster prepare             (root, container: k3s-prepare) this device's k3s role and node
                               name from root's cluster setting: k3s config, data directory
   cluster after-start         (root, container: k3s.service) delete the old node after a rename
@@ -273,6 +278,10 @@ async fn main() -> anyhow::Result<()> {
     // Root's helper for the app port filter: no config, no state, nothing else.
     if argv.first().is_some_and(|c| c == "app-access") {
         return app_access_command(&argv[1..]);
+    }
+    // Root's helper for home network HTTPS: the local CA, the certificate, the LAN ports.
+    if argv.first().is_some_and(|c| c == "home-network") {
+        return home_network_command(&argv[1..]);
     }
     // Root's side of the factory reset (melissa-factory-reset.service, or by hand).
     if argv.first().is_some_and(|c| c == "factory-reset") && argv.get(1).is_some_and(|c| c == "run")
@@ -755,6 +764,79 @@ fn app_access_command(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
+/// `home-network apply [<file>]` and `home-network status` (root, container:
+/// melissa-home-network.service; `melissa_settings::home_network`). The name comes from the
+/// unit's environment (install.sh), the LAN address from the host helper's status file:
+/// nothing the server's user writes except the on/off setting. `apply` exits non-zero when
+/// the setting is not in force (the ports are then shut).
+fn home_network_command(args: &[String]) -> anyhow::Result<()> {
+    use melissa_settings::home_network::{self as hn, HomeNft};
+    let status_path = PathBuf::from(hn::STATUS_PATH);
+    match args {
+        [c, rest @ ..] if c == "apply" && rest.len() <= 1 => {
+            let setting = rest.first().map_or_else(
+                || PathBuf::from("/etc/melissa").join(hn::FILE_NAME),
+                PathBuf::from,
+            );
+            let name = std::env::var(hn::NAME_ENV)
+                .ok()
+                .and_then(|n| hn::valid_name(&n));
+            let status = hn::apply(
+                &HomeNft::default(),
+                hn::Inputs {
+                    setting: hn::read_setting_file(&setting),
+                    name,
+                    host: hn::read_host_lan(std::path::Path::new(hn::HOST_FILE)),
+                    ca_dir: std::path::Path::new(hn::CA_DIR),
+                    tls_dir: std::path::Path::new(hn::TLS_DIR),
+                    now: std::time::SystemTime::now(),
+                },
+            );
+            hn::write_status(&status_path, &status)
+                .with_context(|| format!("cannot write {}", status_path.display()))?;
+            for e in &status.errors {
+                eprintln!("melissa-home-network: {e}");
+            }
+            match &status.certificate {
+                Some(c) => println!(
+                    "melissa-home-network: certificate for {}.local{} (CA {}, addresses: {})",
+                    c.name,
+                    c.ip.map(|ip| format!(" and {ip}")).unwrap_or_default(),
+                    c.ca_fingerprint,
+                    c.ca_subnet
+                        .map_or_else(|| "none".to_string(), |s| s.to_string())
+                ),
+                None => println!("melissa-home-network: no certificate"),
+            }
+            println!(
+                "melissa-home-network: wanted {}, ports {}",
+                if status.wanted { "on" } else { "off" },
+                if status.open {
+                    "open to the home network"
+                } else {
+                    "shut"
+                }
+            );
+            if status.ok() {
+                Ok(())
+            } else if status.verified {
+                bail!("the setting is not in force; the ports are shut")
+            } else {
+                bail!("no port filter could be put in place or verified")
+            }
+        }
+        [c] if c == "status" => {
+            let text = std::fs::read_to_string(&status_path)
+                .with_context(|| format!("no status yet ({})", status_path.display()))?;
+            println!("{text}");
+            Ok(())
+        }
+        _ => {
+            bail!("usage: melissa-server home-network apply [<setting file>] | home-network status")
+        }
+    }
+}
+
 /// `cluster prepare|after-start|run|status` (root; see `melissa_settings::cluster`).
 fn cluster_command(args: &[String]) -> anyhow::Result<()> {
     use melissa_settings::cluster;
@@ -1179,6 +1261,13 @@ async fn serve(
         scratch: dirs.scratch.clone(),
         program: melissa_voice::find_program(),
     });
+    // Home network HTTPS (container install with root's certificate unit and a usable name).
+    let home_network = melissa_settings::home_network::HomeNetworkControl::system(
+        &dirs.config,
+        Some(audit_for_auth.clone()),
+    );
+    // Its WebSocket tunnels to apps close when "Apps open to" narrows.
+    let app_access_for_tunnels = start.app_access.clone();
     let settings = melissa_web::Settings::new(melissa_web::SettingsParts {
         store: ProviderStore::new(path, file),
         prefs,
@@ -1199,6 +1288,8 @@ async fn serve(
         app_access: start.app_access,
         setup_passwords: Some(start.setup_passwords),
         tailscale: Some(start.tailscale.clone()),
+        home_network: home_network.clone(),
+        app_port_offset: config.apps.port_offset,
         // The container's root unit erases and restarts (Settings → Reset); elsewhere none.
         factory_reset: melissa_settings::factory_reset::Requester::system(Some(
             audit_for_auth.clone(),
@@ -1220,6 +1311,10 @@ async fn serve(
         },
     });
     let app = melissa_web::router_with_settings(board, mcp, lead.clone(), settings, auth);
+    // Home network HTTPS (Settings → Remote access): its listeners open while it is on.
+    if let Some(home) = home_network {
+        melissa_web::home_network::spawn(home, app.clone(), app_access_for_tunnels);
+    }
     // The host's CLI (`chat`, `ask`, `confirm`, ...) talks over a local socket that only root
     // and Melissa's user can open: no password on the box itself, the owner's authority.
     let socket = dirs.scratch.join(client::SOCKET_NAME);

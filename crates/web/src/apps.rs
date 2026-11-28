@@ -56,6 +56,7 @@ use melissa_agent::{
     },
     tools::{Scope, TaskContext, ToolError, Verdict},
 };
+use melissa_settings::app_access::AppAccess;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -379,9 +380,31 @@ async fn render_details(
         };
         network_card_for(ui, app, &show).await
     };
+    let address = if extra.gone {
+        None
+    } else {
+        address_card_for(ui, app, &view.name, &status, host, cx).await
+    };
+    // The Address card has the web link: Facts keep the other ports only.
+    let mut facts = facts;
+    if address.is_some() && view.link.is_some() {
+        for f in facts.iter_mut().filter(|f| f.label == "Addresses") {
+            if !f.lines.is_empty() {
+                f.lines.remove(0);
+            }
+        }
+        facts.retain(|f| !(f.label == "Addresses" && f.lines.is_empty()));
+    }
+    // On the home network the header's Open uses the name too.
+    let by_name = cx
+        .home
+        .as_ref()
+        .filter(|h| h.visiting(host) && view.link.is_some())
+        .map(|h| h.link(app));
     let icon_url = format!("/ui/apps/{app}/icon");
     let delete_url = format!("/ui/apps/{app}/force-delete");
     app_details_region(&AppDetailsView {
+        address,
         app,
         name: &view.name,
         shape: &icon.shape,
@@ -390,7 +413,7 @@ async fn render_details(
         status: words,
         // Whose it is: for the owner, who sees everyone's.
         person: cx.looker.owner.then_some(person_name.as_str()),
-        open: view.link.as_deref(),
+        open: by_name.as_deref().or(view.link.as_deref()),
         toggle,
         ask: ask_texts
             .as_ref()
@@ -410,6 +433,165 @@ async fn render_details(
         delete_url: cx.looker.owner.then_some(delete_url.as_str()),
         gone: extra.gone,
     })
+}
+
+/// One network's row of the Address card, owned (pure, for tests).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NetRow {
+    pub network: &'static str,
+    pub url: Option<String>,
+    pub note: Option<&'static str>,
+    /// Show "Set up this device" under it.
+    pub notice: bool,
+}
+
+/// What the Address card needs to know.
+pub(crate) struct NetFacts<'a> {
+    pub app: &'a str,
+    /// The app's port on the device (NodePort plus `[apps] port_offset`).
+    pub port: u16,
+    /// Its NodePort (what tailnet devices reach directly).
+    pub node_port: u16,
+    pub open: AppAccess,
+    pub home: Option<&'a crate::state::HomeLinks>,
+    /// The host's LAN address (plain links while home network HTTPS is off).
+    pub lan_ip: Option<String>,
+    pub tailnet_ip: Option<String>,
+    /// The visitor came by Melissa's name over HTTPS.
+    pub by_name: bool,
+    pub notice_dismissed: bool,
+}
+
+/// The rows: Home network, Tailnet, This device, following "Apps open to".
+pub(crate) fn address_rows(f: &NetFacts<'_>) -> Vec<NetRow> {
+    let only = match f.open {
+        AppAccess::ThisDevice => "Apps open to this device only.",
+        _ => "Apps open to your tailnet only.",
+    };
+    let home = if f.open == AppAccess::HomeNetwork {
+        match f.home {
+            Some(h) => NetRow {
+                network: "Home network",
+                url: Some(h.link(f.app)),
+                note: None,
+                notice: !f.by_name && !f.notice_dismissed,
+            },
+            None => NetRow {
+                network: "Home network",
+                url: f
+                    .lan_ip
+                    .as_ref()
+                    .map(|ip| format!("http://{ip}:{}", f.port)),
+                note: f
+                    .lan_ip
+                    .is_none()
+                    .then_some("The home network address isn't known yet."),
+                notice: false,
+            },
+        }
+    } else {
+        NetRow {
+            network: "Home network",
+            url: None,
+            note: Some(only),
+            notice: false,
+        }
+    };
+    let tailnet = if f.open >= AppAccess::Tailnet {
+        match &f.tailnet_ip {
+            Some(ip) => NetRow {
+                network: "Tailnet",
+                url: Some(format!("http://{ip}:{}", f.node_port)),
+                note: Some("Plain HTTP inside Tailscale's encrypted connection."),
+                notice: false,
+            },
+            None => NetRow {
+                network: "Tailnet",
+                url: None,
+                note: Some("Melissa isn't on a tailnet."),
+                notice: false,
+            },
+        }
+    } else {
+        NetRow {
+            network: "Tailnet",
+            url: None,
+            note: Some("Apps open to this device only."),
+            notice: false,
+        }
+    };
+    let this = NetRow {
+        network: "This device",
+        url: Some(format!("http://localhost:{}", f.port)),
+        note: None,
+        notice: false,
+    };
+    vec![home, tailnet, this]
+}
+
+/// The Address card of a web app (`None`: no web port, or the host's firewall decides who
+/// may open apps).
+async fn address_card_for(
+    ui: &Ui,
+    app: &str,
+    name: &str,
+    status: &Value,
+    host: Option<&str>,
+    cx: &AppsCx,
+) -> Option<Markup> {
+    let access = ui.settings.app_access()?;
+    let port = u16::try_from(status["port"].as_u64()?).ok()?;
+    let node_port = u16::try_from(i32::from(port) - ui.settings.app_port_offset()).ok()?;
+    let tailnet_ip = match ui.settings.tailscale() {
+        Some(t) => match t.cached_state().await {
+            melissa_settings::tailscale::State::Connected(n) => n.ipv4.map(|ip| ip.to_string()),
+            _ => None,
+        },
+        None => None,
+    };
+    let open = access.view().for_links();
+    let facts = NetFacts {
+        app,
+        port,
+        node_port,
+        open,
+        home: cx.home.as_ref(),
+        lan_ip: ui
+            .settings
+            .home_network()
+            .and_then(|h| h.host_ip())
+            .map(|ip| ip.to_string()),
+        tailnet_ip,
+        by_name: cx.home.as_ref().is_some_and(|h| h.by_name(host)),
+        notice_dismissed: cx.cert_notice_dismissed,
+    };
+    let rows = address_rows(&facts);
+    let views: Vec<crate::components::AddressRow<'_>> = rows
+        .iter()
+        .map(|r| crate::components::AddressRow {
+            network: r.network,
+            url: r.url.as_deref(),
+            note: r.note,
+            notice: r.notice.then(|| {
+                crate::components::cert_notice(
+                    "This browser hasn't opened Melissa over HTTPS yet, so it may warn about \
+                     this address. Set it up once and every app opens without a warning.",
+                    melissa_settings::home_network::CERT_PAGE,
+                    "I did this",
+                )
+            }),
+            // The notes for a network "Apps open to" leaves out start so.
+            by_access: r.url.is_none() && r.note.is_some_and(|n| n.starts_with("Apps open to")),
+        })
+        .collect();
+    Some(crate::components::address_card(
+        &crate::components::AddressCard {
+            app: name,
+            open_to: open.label(),
+            change: cx.looker.owner.then_some(crate::settings::pages::APPS_URL),
+            rows: &views,
+        },
+    ))
 }
 
 async fn details(State(ui): State<Ui>, Path(app): Path<String>, headers: HeaderMap) -> Response {

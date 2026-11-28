@@ -105,6 +105,49 @@ impl App {
     }
 }
 
+/// App links by name on the home network (2026-11-28, owner draft "App links by name"):
+/// `https://<app>.<name>.local:7383`, while home network HTTPS serves and "Apps open to" is
+/// Home network in force.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeLinks {
+    /// `<name>.local`.
+    pub host: String,
+    pub https_port: u16,
+    /// The LAN address in the certificate (the fallback address).
+    pub lan_ip: Option<String>,
+}
+
+impl HomeLinks {
+    /// `<app>.<name>.local`.
+    pub fn name(&self, app: &str) -> String {
+        format!("{app}.{}", self.host)
+    }
+
+    /// `https://<app>.<name>.local:7383`.
+    pub fn link(&self, app: &str) -> String {
+        match self.https_port {
+            443 => format!("https://{}", self.name(app)),
+            p => format!("https://{}:{p}", self.name(app)),
+        }
+    }
+
+    /// The visitor reached Melissa on the home network: by her name or the LAN address.
+    pub fn visiting(&self, host: Option<&str>) -> bool {
+        let Some(h) = host.and_then(host_name_of) else {
+            return false;
+        };
+        let h = h.trim_end_matches('.').to_ascii_lowercase();
+        h == self.host || self.lan_ip.as_deref() == Some(h.as_str())
+    }
+
+    /// The visitor came by the name (so the browser trusts the certificate, or it showed its
+    /// own warning first).
+    pub fn by_name(&self, host: Option<&str>) -> bool {
+        host.and_then(host_name_of)
+            .is_some_and(|h| h.trim_end_matches('.').eq_ignore_ascii_case(&self.host))
+    }
+}
+
 /// The host to show in short views such as the app tiles: a Tailscale MagicDNS name
 /// (`device.tailnet-id.ts.net`) becomes `device`, so the tailnet's name stays off the
 /// screen and the address fits. Tailscale clients with MagicDNS on resolve the short name

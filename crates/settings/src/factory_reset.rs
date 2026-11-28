@@ -89,11 +89,16 @@ pub const WIPE: &[&str] = &[
     "/var/lib/melissa-container/etc-melissa/ui.toml",
     "/var/lib/melissa-container/etc-melissa/app-access.toml",
     "/var/lib/melissa-container/etc-melissa/tailscale.toml",
+    "/var/lib/melissa-container/etc-melissa/home-network.toml",
     "/var/lib/melissa-container/etc-melissa/cluster.toml",
     "/var/lib/melissa-container/etc-melissa/cluster-join.token",
     "/var/lib/melissa-container/etc-melissa/cluster-invitation.token",
     "/var/lib/melissa-container/etc-melissa/cluster-request.json",
     "/var/lib/melissa-container/etc-melissa/cluster-answer.json",
+    // Home network HTTPS (crate::home_network): root's local CA and the certificate it issued.
+    // Devices that installed the old CA set up again after a reset.
+    crate::home_network::CA_DIR,
+    crate::home_network::TLS_DIR,
     // Melissa's own Tailscale (never the host's: that one isn't in this container).
     "/var/lib/melissa-tailscale",
     // k3s: the datastore, every app's volumes, the pods' and the network's leftovers.
@@ -166,6 +171,7 @@ pub const STOP_JOBS: &[&str] = &[
 /// k3s comes up empty, the server's credentials are written for the new cluster).
 pub const START: &[&str] = &[
     "melissa-app-access.service",
+    crate::home_network::UNIT,
     "k3s.service",
     "melissa-kubeconfig.service",
     SERVER_UNIT,
@@ -216,6 +222,9 @@ pub const BACKUP_EXCLUDE: &[&str] = &[
 /// identity, runtime leftovers and the backup settings themselves.
 pub const BACKUP_ELSEWHERE: &[&str] = &[
     "/var/lib/melissa-tailscale",
+    // Bound to this device's name; never in a backup (a restored device makes a new CA).
+    crate::home_network::CA_DIR,
+    crate::home_network::TLS_DIR,
     "/var/lib/rancher/k3s",
     "/var/lib/melissa-container/cluster",
     "/var/lib/rancher/k3s.single-node-backup",

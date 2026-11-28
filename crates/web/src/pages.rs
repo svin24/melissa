@@ -32,7 +32,9 @@ use crate::{
     components::{notice_link, setup_checklist, suggestion_chips, ChecklistItem, Suggestion},
     components::{phone_view, queued_messages, PhoneView, QueuedView, SheetWho, QUEUE_ID},
     feed::{Approval, Change, Clock, Entry, Feed, Item},
-    state::{host_name_of, phase_words, short_host, App, Apps, ClusterSnapshot, Device, Disk},
+    state::{
+        host_name_of, phase_words, short_host, App, Apps, ClusterSnapshot, Device, Disk, HomeLinks,
+    },
     workspace::{groups_update, sidebar_markup, SideData},
 };
 use melissa_agent::{
@@ -1114,7 +1116,24 @@ type RowTexts = (
 
 /// Where to reach an app in its row (`box:8096 (HTTP)`) and the link for a web app, at the
 /// address the visitor used (`host`).
-fn row_address(a: &App, host: Option<&str>) -> (Option<String>, Option<String>) {
+fn row_address(
+    a: &App,
+    host: Option<&str>,
+    home: Option<&HomeLinks>,
+) -> (Option<String>, Option<String>) {
+    // On the home network with links by name: the app's name (the link carries https:// and
+    // the port); a game's port by the same name.
+    if let Some(home) = home.filter(|h| h.visiting(host)) {
+        if a.port.is_some() {
+            return (Some(home.name(&a.name)), Some(home.link(&a.name)));
+        }
+        if let Some((port, proto)) = a.other_port {
+            return (
+                Some(format!("{}:{port} ({proto})", home.name(&a.name))),
+                None,
+            );
+        }
+    }
     let link = a
         .link(host)
         .filter(|l| l.starts_with("http://") || l.starts_with("https://"));
@@ -1152,6 +1171,7 @@ pub fn cluster_apps(snap: &ClusterSnapshot, host: Option<&str>, cx: &AppsCx) -> 
             groups: &[],
             empty: Some(AppsEmpty { title, text }),
             url: &url,
+            notice: None,
         })
     };
     let installed = match &snap.apps {
@@ -1223,7 +1243,7 @@ pub fn cluster_apps(snap: &ClusterSnapshot, host: Option<&str>, cx: &AppsCx) -> 
                     });
                     (
                         l.app.display_name(),
-                        row_address(l.app, host),
+                        row_address(l.app, host, cx.home.as_ref()),
                         person,
                         format!("/cluster/apps/{}", l.app.name),
                     )
@@ -1260,6 +1280,20 @@ pub fn cluster_apps(snap: &ClusterSnapshot, host: Option<&str>, cx: &AppsCx) -> 
         title: None,
         text: "No apps to show for this person.",
     });
+    // Links by name, and this page didn't come by the name: the browser may not trust
+    // Melissa's certificate yet.
+    let notice = cx
+        .home
+        .as_ref()
+        .filter(|h| h.visiting(host) && !h.by_name(host) && !cx.cert_notice_dismissed)
+        .map(|_| {
+            crate::components::cert_notice(
+                "App addresses use Melissa's certificate. Set up this device once and they all \
+                 open without a warning.",
+                melissa_settings::home_network::CERT_PAGE,
+                "Not now",
+            )
+        });
     app_list(&AppList {
         filter: (!choices.is_empty()).then_some(choices.as_slice()),
         count,
@@ -1267,6 +1301,7 @@ pub fn cluster_apps(snap: &ClusterSnapshot, host: Option<&str>, cx: &AppsCx) -> 
         groups: &app_groups,
         empty,
         url: &url,
+        notice,
     })
 }
 

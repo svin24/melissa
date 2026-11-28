@@ -26,6 +26,9 @@ pub(crate) const SIDEBAR_COOKIE: &str = "melissa_sidebar";
 pub(crate) const DETAILS_COOKIE: &str = "melissa_details";
 /// Cookie: light or dark chosen for this browser (`light`, `dark`); absent: follow the system.
 pub(crate) const THEME_COOKIE: &str = "melissa_theme";
+/// Cookie: this browser was set up for Melissa's home network certificate, or the owner said
+/// not now (`done`): the "Set up this device" notice stays away (2026-11-28).
+pub(crate) const CERT_COOKIE: &str = "melissa_cert";
 /// Cookie: the last event this browser showed of each chat, for the chat's "New" divider
 /// (agent threads, 2026-11-24). melissa.js writes it as the chat page loads and as its stream
 /// brings events: `<chat>~<epoch>-<seq>` per chat (`lead` or a helper's id), joined by `|`.
@@ -74,6 +77,7 @@ pub(crate) struct Looks {
     pub details_closed: bool,
     /// None: follow the system's light/dark.
     pub theme: Option<Theme>,
+    pub cert_notice_dismissed: bool,
 }
 
 impl Looks {
@@ -92,6 +96,7 @@ impl Looks {
                     (DETAILS_COOKIE, "closed") => p.details_closed = true,
                     (THEME_COOKIE, "light") => p.theme = Some(Theme::Light),
                     (THEME_COOKIE, "dark") => p.theme = Some(Theme::Dark),
+                    (CERT_COOKIE, "done") => p.cert_notice_dismissed = true,
                     _ => {}
                 }
             }
@@ -134,6 +139,7 @@ mod tests {
         let p = Looks::from_headers(&headers(&[
             "melissa_session=abc; melissa_banner=dismissed",
             "melissa_sidebar=collapsed;melissa_details=closed; melissa_theme=dark",
+            "melissa_cert=done",
         ]));
         assert_eq!(
             p,
@@ -142,6 +148,7 @@ mod tests {
                 sidebar_collapsed: true,
                 details_closed: true,
                 theme: Some(Theme::Dark),
+                cert_notice_dismissed: true,
             }
         );
         let p = Looks::from_headers(&headers(&["melissa_theme=light"]));
