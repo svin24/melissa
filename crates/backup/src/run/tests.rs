@@ -111,6 +111,10 @@ fn copy_into(src: &Path, dst: &Path, excludes: &[PathBuf]) {
     } else if meta.is_file() {
         std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
         std::fs::copy(src, dst).unwrap();
+    } else if meta.file_type().is_symlink() {
+        // As restic does: a symlink is kept as one.
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(std::fs::read_link(src).unwrap(), dst).unwrap();
     }
 }
 
@@ -665,6 +669,64 @@ fn adopting_says_what_is_wrong_with_the_drive() {
     assert_eq!(engine.repo_id_calls(), 0);
 }
 
+/// Someone with the drive puts an unencrypted repository and a marker saying "not encrypted"
+/// on it: adopt never ignores a typed key, never turns this device's encryption off and never
+/// removes its key.
+#[test]
+fn a_tampered_marker_never_turns_encryption_off() {
+    let root = scratch("adopt-downgrade");
+    let engine = FakeEngine::new(root.join("store"));
+    let d = device(&root, &engine);
+    let drive = set_up(&d, &root);
+    let key = RecoveryKey::load(&d.config_dir().join(KEY_FILE))
+        .unwrap()
+        .unwrap();
+    let before = d.config().unwrap();
+    assert!(before.encrypted);
+    // The attacker's repository opens without a password; the marker says so.
+    *engine.key.borrow_mut() = None;
+    let m = crate::marker::read(&drive).unwrap().unwrap();
+    crate::marker::write(&drive, &crate::marker::Marker::new(&m.repo_id, false)).unwrap();
+
+    for typed in [Some(key.expose().to_string()), None] {
+        let o = d.adopt_request(
+            &AdoptRequest {
+                target: drive.clone(),
+                key: typed.clone(),
+            },
+            crate::now(),
+        );
+        assert!(!o.ok, "{typed:?}: {o:?}");
+        assert_eq!(d.config().unwrap(), before, "{typed:?}");
+        assert_eq!(
+            RecoveryKey::load(&d.config_dir().join(KEY_FILE)).unwrap(),
+            Some(key.clone()),
+            "{typed:?}"
+        );
+    }
+    // Directly too.
+    let mut c = before.clone();
+    assert!(d.adopt(&mut c, Some(key.clone())).is_err());
+    assert!(d.adopt(&mut c, None).is_err());
+    assert_eq!(d.config().unwrap(), before);
+
+    // A new device without encrypted backups may use an unencrypted drive (no key typed).
+    let root2 = scratch("adopt-plain-new");
+    let d2 = device(&root2, &engine);
+    let drive2 = at(&root2, DRIVES_DIR).join("usb1");
+    std::fs::create_dir_all(drive2.parent().unwrap()).unwrap();
+    std::fs::rename(&drive, &drive2).unwrap();
+    let o = d2.adopt_request(
+        &AdoptRequest {
+            target: drive2,
+            key: None,
+        },
+        crate::now(),
+    );
+    assert!(o.ok, "{o:?}");
+    assert!(!d2.config().unwrap().encrypted);
+}
+
 // --- restore everything -------------------------------------------------------------------------
 
 /// A device with two apps, backed up (release 0.4.0), then changed.
@@ -674,7 +736,20 @@ fn backed_up<'a>(
     cluster: &'a FakeCluster,
     host: &'a FakeHost,
 ) -> Device<'a> {
+    backed_up_with(root, engine, cluster, host, true)
+}
+
+fn backed_up_with<'a>(
+    root: &Path,
+    engine: &'a FakeEngine,
+    cluster: &'a FakeCluster,
+    host: &'a FakeHost,
+    encrypted: bool,
+) -> Device<'a> {
     device_fixture(root);
+    write(&root.join("var/lib/melissa/auth/users.json"), "people then");
+    let etc = root.join("var/lib/melissa-container/etc-melissa");
+    write(&etc.join("providers.toml"), "[providers then]");
     for app in ["notes", "wiki"] {
         write(
             &volume_path(root, app).join("data.txt"),
@@ -689,9 +764,23 @@ fn backed_up<'a>(
     d.cluster = Some(cluster);
     d.host = Some(host);
     d.melissa_version = Some("0.4.0".into());
-    set_up(&d, root);
+    if encrypted {
+        set_up(&d, root);
+    } else {
+        let drive = at(root, DRIVES_DIR).join("usb1");
+        std::fs::create_dir_all(&drive).unwrap();
+        d.handle(&Request::Config(ConfigRequest {
+            target: Some(drive),
+            encrypted: Some(false),
+            ..Default::default()
+        }))
+        .unwrap();
+        d.handle(&Request::Init).unwrap();
+    }
     d.handle(&Request::Run).unwrap();
     // Afterwards: the device changes, and one app is not on the (fresh) cluster.
+    write(&root.join("var/lib/melissa/auth/users.json"), "people now");
+    write(&etc.join("providers.toml"), "[providers now]");
     write(&root.join("var/lib/melissa/device.json"), "dev-2");
     write(&volume_path(root, "notes").join("data.txt"), "notes v2");
     cluster.apps.borrow_mut().remove("wiki");
@@ -716,7 +805,7 @@ fn everything_is_restored_in_order_with_a_fresh_cluster() {
     let (root, engine, cluster, host) = harness("restore-all");
     let d = backed_up(&root, &engine, &cluster, &host);
     host.tailscale.set(true);
-    let report = d.restore_all(None, "owner");
+    let report = d.restore_all(None, false, "owner");
 
     let items: Vec<&str> = report.items.iter().map(|i| i.item.as_str()).collect();
     assert_eq!(
@@ -739,10 +828,12 @@ fn everything_is_restored_in_order_with_a_fresh_cluster() {
     assert_eq!(
         host.calls(),
         [
-            "tailscale logout @ stopping Melissa",
-            "stop melissa-server.service melissa-tailscaled.service melissa-kubeconfig.service \
-             k3s.service @ stopping Melissa",
+            // Tailscale stays signed in until the restored state is in place.
+            "stop melissa-server.service melissa-kubeconfig.service k3s.service \
+             @ stopping Melissa",
             "kill leftovers @ stopping Melissa",
+            "tailscale logout @ restoring Melissa's settings and data",
+            "stop melissa-tailscaled.service @ restoring Melissa's settings and data",
             "start melissa-app-access.service k3s.service melissa-kubeconfig.service \
              @ starting a fresh cluster",
             "start melissa-server.service melissa-tailscaled.service @ starting Melissa",
@@ -783,7 +874,11 @@ fn everything_is_restored_in_order_with_a_fresh_cluster() {
     assert!(!d.config_dir().join(MARKER_FILE).exists());
 
     // Through the request: recorded as the last restore, nothing running.
-    d.handle(&Request::RestoreAll { at: None }).unwrap();
+    d.handle(&Request::RestoreAll {
+        at: None,
+        unencrypted: false,
+    })
+    .unwrap();
     let s = Status::load(&d.status_dir()).unwrap();
     assert!(s.running.is_none());
     assert_eq!(s.last_restore.unwrap().items.len(), 5);
@@ -806,7 +901,7 @@ fn a_tampered_app_json_is_never_offered_for_reinstalling() {
         }
     }
     assert!(n > 0, "the fixture holds wiki's app.json");
-    d.restore_all(None, "owner");
+    d.restore_all(None, false, "owner");
     let list = crate::reinstall::load_reinstall(&d.status_dir())
         .unwrap()
         .unwrap();
@@ -815,12 +910,131 @@ fn a_tampered_app_json_is_never_offered_for_reinstalling() {
     assert_eq!(list.left_out[0].name, "wiki");
 }
 
+/// Backups that aren't encrypted: refused without the owner's explicit yes; with it, the
+/// device keeps its own people, passwords, sessions and AI provider settings.
+#[test]
+fn an_unencrypted_backup_needs_a_yes_and_never_brings_sign_ins() {
+    let (root, engine, cluster, host) = harness("restore-all-plain");
+    let d = backed_up_with(&root, &engine, &cluster, &host, false);
+    let report = d.restore_all(None, false, "owner");
+    assert_eq!(report.error.as_deref(), Some(whole::PLAIN_NOT_CONFIRMED));
+    assert!(host.calls().is_empty(), "nothing stopped");
+
+    let report = d.restore_all(None, true, "owner");
+    assert!(report.error.is_none(), "{report:#?}");
+    assert!(report.items[0]
+        .message
+        .as_deref()
+        .is_some_and(|m| m.contains("kept its people")));
+    // The rest of the state is the backup's; the sign-ins and providers are this device's.
+    assert_eq!(read(&root.join("var/lib/melissa/device.json")), "dev-1");
+    assert_eq!(
+        read(&root.join("var/lib/melissa/auth/users.json")),
+        "people now"
+    );
+    let etc = root.join("var/lib/melissa-container/etc-melissa");
+    assert_eq!(read(&etc.join("providers.toml")), "[providers now]");
+    // The list for re-installing says the backups aren't encrypted.
+    let list = crate::reinstall::load_reinstall(&d.status_dir())
+        .unwrap()
+        .unwrap();
+    assert!(!list.encrypted);
+
+    // An encrypted backup brings them back as they were.
+    let (root, engine, cluster, host) = harness("restore-all-sealed");
+    let d = backed_up(&root, &engine, &cluster, &host);
+    assert!(d.restore_all(None, false, "owner").error.is_none());
+    assert_eq!(
+        read(&root.join("var/lib/melissa/auth/users.json")),
+        "people then"
+    );
+}
+
+/// The state is downloaded and checked before anything stops: a backup whose state holds a
+/// symlink changes nothing on the device.
+#[test]
+fn a_bad_state_backup_is_refused_before_anything_stops() {
+    let (root, engine, cluster, host) = harness("restore-all-link");
+    let d = backed_up(&root, &engine, &cluster, &host);
+    let mut n = 0;
+    for snap in std::fs::read_dir(root.join("store")).unwrap().flatten() {
+        let live = root.join("var/lib/melissa");
+        let dir = snap.path().join(live.strip_prefix("/").unwrap());
+        if dir.join("device.json").exists() {
+            std::os::unix::fs::symlink("/etc/shadow", dir.join("evil")).unwrap();
+            n += 1;
+        }
+    }
+    assert!(n > 0);
+    let report = d.restore_all(None, false, "owner");
+    assert!(
+        report
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("symlink")),
+        "{report:#?}"
+    );
+    assert!(host.calls().is_empty(), "{:?}", host.calls());
+    assert_eq!(read(&root.join("var/lib/melissa/device.json")), "dev-2");
+    assert!(!d.config_dir().join(MARKER_FILE).exists());
+}
+
+/// A state directory that can't be swapped in puts the ones before it back.
+#[test]
+fn a_failed_second_swap_rolls_back_the_first() {
+    let (root, engine, cluster, host) = harness("restore-all-rollback");
+    let d = backed_up(&root, &engine, &cluster, &host);
+    // The second state directory is a symlink now: never replaced.
+    let state = crate::inventory::BACKUP_STATE;
+    let first = root.join(state[0].trim_start_matches('/'));
+    let second = root.join(state[1].trim_start_matches('/'));
+    let moved = root.join("elsewhere");
+    std::fs::rename(&second, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &second).unwrap();
+    let before: Vec<String> = std::fs::read_dir(&first)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let report = d.restore_all(None, false, "owner");
+    assert!(report.error.is_some(), "{report:#?}");
+    let state = report
+        .items
+        .iter()
+        .find(|i| i.item == super::STATE_TAG)
+        .unwrap();
+    assert!(!state.ok);
+    // The first directory is this device's again, with nothing left beside it.
+    let mut after: Vec<String> = std::fs::read_dir(&first)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    after.sort();
+    let mut before = before;
+    before.sort();
+    assert_eq!(after, before);
+    assert_eq!(read(&root.join("var/lib/melissa/device.json")), "dev-2");
+    let parent = first.parent().unwrap();
+    assert!(!std::fs::read_dir(parent)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().contains(".pre-restore-")));
+    // Tailscale was never logged out; Melissa started again.
+    assert!(!host.calls().iter().any(|c| c.contains("tailscale logout")));
+    assert!(host
+        .calls()
+        .last()
+        .unwrap()
+        .contains("melissa-server.service @ starting Melissa"));
+}
+
 #[test]
 fn a_newer_backup_or_one_without_melissa_is_refused_before_anything_stops() {
     let (root, engine, cluster, host) = harness("restore-all-refused");
     let mut d = backed_up(&root, &engine, &cluster, &host);
     d.melissa_version = Some("0.3.9".into());
-    let report = d.restore_all(None, "owner");
+    let report = d.restore_all(None, false, "owner");
     assert!(
         report.error.as_deref().is_some_and(|e| e.contains("newer")),
         "{report:#?}"
@@ -828,7 +1042,7 @@ fn a_newer_backup_or_one_without_melissa_is_refused_before_anything_stops() {
     // A run with only an app, and a run that doesn't exist.
     d.melissa_version = Some("0.4.0".into());
     engine.add(1_000, &["app:notes", "part:files"]);
-    let report = d.restore_all(Some(1_000), "owner");
+    let report = d.restore_all(Some(1_000), false, "owner");
     assert!(
         report
             .error
@@ -836,13 +1050,13 @@ fn a_newer_backup_or_one_without_melissa_is_refused_before_anything_stops() {
             .is_some_and(|e| e.contains("settings and data")),
         "{report:#?}"
     );
-    assert!(d.restore_all(Some(77), "owner").error.is_some());
+    assert!(d.restore_all(Some(77), false, "owner").error.is_some());
     assert!(host.calls().is_empty(), "{:?}", host.calls());
     assert_eq!(read(&root.join("var/lib/melissa/device.json")), "dev-2");
 
     // An unknown release on either side is allowed, and said.
     d.melissa_version = None;
-    let report = d.restore_all(None, "owner");
+    let report = d.restore_all(None, false, "owner");
     assert!(report.error.is_none(), "{report:#?}");
     assert!(report.items[0]
         .message
@@ -856,7 +1070,7 @@ fn melissa_is_started_again_whatever_fails() {
     let (root, engine, cluster, host) = harness("restore-all-stop");
     let d = backed_up(&root, &engine, &cluster, &host);
     host.fail_stop.set(true);
-    let report = d.restore_all(None, "owner");
+    let report = d.restore_all(None, false, "owner");
     assert!(report
         .error
         .as_deref()
@@ -876,7 +1090,7 @@ fn melissa_is_started_again_whatever_fails() {
     let mount = root.join("var/lib/rancher/k3s/agent/containerd/x");
     host.mounts.borrow_mut().push(mount.clone());
     host.stuck.borrow_mut().push(mount);
-    let report = d.restore_all(None, "owner");
+    let report = d.restore_all(None, false, "owner");
     assert!(report.error.is_some(), "{report:#?}");
     let cluster_item = report.items.iter().find(|i| i.item == "cluster").unwrap();
     assert!(!cluster_item.ok);

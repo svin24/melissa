@@ -43,6 +43,12 @@ pub const STATE_TAG: &str = "item:state";
 pub const K3S_TAG: &str = "item:k3s";
 pub const FILES_TAG: &str = "part:files";
 pub const DUMP_TAG: &str = "part:dump";
+/// Adopt's refusals that keep encryption on (the drive's marker is never trusted to turn it
+/// off).
+pub const UNENCRYPTED_WITH_KEY: &str = "a recovery key was entered, but the backups on this \
+                                        drive say they aren't encrypted: not using them";
+pub const UNENCRYPTED_DOWNGRADE: &str = "this device's backups are encrypted, and the backups on \
+                                         this drive aren't: not using them";
 
 pub fn app_tag(app: &str) -> String {
     format!("app:{app}")
@@ -416,6 +422,15 @@ impl<'a> Device<'a> {
         let m = marker::read(&target)?.ok_or_else(|| {
             BackupError::DriveMissing(format!("no Melissa backups in {}", target.display()))
         })?;
+        // The marker is on the drive, so anyone who had the drive could have written it: it
+        // never turns encryption off. A typed key with a marker that says "not encrypted",
+        // or a device whose backups are encrypted, refuses backups that aren't.
+        if !m.encrypted && key.is_some() {
+            return Err(BackupError::Invalid(UNENCRYPTED_WITH_KEY.into()));
+        }
+        if !m.encrypted && config.encrypted && config.repo_id.is_some() {
+            return Err(BackupError::Invalid(UNENCRYPTED_DOWNGRADE.into()));
+        }
         fsutil::ensure_dir(&self.config_dir(), 0o700)?;
         // The key to try, in a file of its own (root 0600) until it has opened the repository.
         let trial = self.config_dir().join(ADOPT_KEY_FILE);
@@ -452,11 +467,11 @@ impl<'a> Device<'a> {
                 return Err(e);
             }
         };
+        // The device's key copy is only ever replaced by a key that opened the repository,
+        // never removed here (no downgrade through adopt).
         if m.encrypted {
             std::fs::rename(&trial, self.key_path())
                 .map_err(io(format!("keeping {}", self.key_path().display())))?;
-        } else {
-            fsutil::remove_any(&self.key_path())?;
         }
         config.repo_id = Some(id);
         config.encrypted = m.encrypted;
@@ -481,6 +496,7 @@ impl<'a> Device<'a> {
         let list = Snapshots {
             format: SNAPSHOTS_FORMAT,
             updated: crate::now(),
+            repo_id: self.config()?.repo_id,
             runs: snapshots::runs_of(&self.engine.snapshots(repo, &[])?),
         };
         fsutil::ensure_dir(&self.status_dir(), 0o750)?;
@@ -1046,14 +1062,31 @@ impl<'a> Device<'a> {
         into: &Path,
     ) -> Result<Vec<PathBuf>, BackupError> {
         let config = self.config()?;
+        let staged = self.stage_state(at_time, !config.encrypted, into)?;
+        let result = self.place_state(&staged, into);
+        staged.clean();
+        result
+    }
+
+    /// Download Melissa's state of the backup at `at_time` into staging and check it, before
+    /// anything on the device changes (the snapshot is untrusted): every part a directory
+    /// inside the staging area, normalised ([`fsutil::normalise_tree`]: owned as the live
+    /// directory under `into` is, no setuid/setgid, no symlinks or devices inside). `plain`:
+    /// the backups aren't encrypted, so the sign-ins and AI provider settings
+    /// ([`inventory::PLAIN_LEFT_OUT`]) are left out of it: this device keeps its own.
+    pub(crate) fn stage_state(
+        &self,
+        at_time: Option<i64>,
+        plain: bool,
+        into: &Path,
+    ) -> Result<StagedState, BackupError> {
+        let config = self.config()?;
         let repo = self.open(&config)?;
         let snap = self.pick(&repo, &[STATE_TAG.into()], at_time)?;
         let staging = self.staging().join("restore-state");
-        let stamp = fsutil::stamp(crate::now());
-        let result = (|| {
+        let parts = (|| {
             fsutil::fresh_dir(&staging)?;
             self.engine.restore(&repo, &snap.id, &staging)?;
-            // Checked before anything moves (the snapshot is untrusted).
             let mut parts = Vec::new();
             for dir in inventory::BACKUP_STATE {
                 let src = at(&staging, at(&self.root, dir));
@@ -1067,18 +1100,62 @@ impl<'a> Device<'a> {
                     Ok(_) => {}
                 }
                 fsutil::inside(&staging, &src)?;
-                parts.push((src, dir));
+                if plain {
+                    for name in inventory::plain_left_out(dir) {
+                        fsutil::remove_any(&src.join(name))?;
+                    }
+                }
+                let (uid, gid) = expected_owner(&at(into, dir));
+                fsutil::normalise_tree(&src, uid, gid)?;
+                parts.push((src, *dir));
             }
-            let mut placed = Vec::new();
-            for (src, dir) in parts {
-                let dst = at(into, dir);
-                fsutil::swap_in(&src, &dst, &inventory::kept_names(dir), &stamp)?;
-                placed.push(dst);
-            }
-            Ok(placed)
+            Ok(parts)
         })();
-        let _ = fsutil::remove_any(&staging);
-        result
+        match parts {
+            Ok(parts) => Ok(StagedState {
+                staging,
+                parts,
+                plain,
+            }),
+            Err(e) => {
+                let _ = fsutil::remove_any(&staging);
+                Err(e)
+            }
+        }
+    }
+
+    /// Put staged state in place under `into`, each part swapped in with a 7-day safety copy.
+    /// A part that fails puts the ones before it back as they were (their safety copies), so
+    /// the device is never left half restored.
+    pub(crate) fn place_state(
+        &self,
+        staged: &StagedState,
+        into: &Path,
+    ) -> Result<Vec<PathBuf>, BackupError> {
+        let stamp = fsutil::stamp(crate::now());
+        let mut done: Vec<(PathBuf, fsutil::Swapped)> = Vec::new();
+        for (src, dir) in &staged.parts {
+            let dst = at(into, dir);
+            let mut keep = inventory::kept_names(dir);
+            if staged.plain {
+                keep.extend(inventory::plain_left_out(dir));
+            }
+            match fsutil::swap_in_tracked(src, &dst, &keep, &stamp) {
+                Ok(s) => done.push((dst, s)),
+                Err(e) => {
+                    for (dst, s) in done.iter().rev() {
+                        if let Err(r) = fsutil::swap_back(dst, s) {
+                            tracing::error!(
+                                "backup: {} not put back after a failed restore: {r}",
+                                dst.display()
+                            );
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(done.into_iter().map(|(dst, _)| dst).collect())
     }
 
     /// Whole-device restore, the raw cluster part (a same-version rollback, k3s stopped):
@@ -1204,8 +1281,8 @@ impl<'a> Device<'a> {
                 let report = self.restore_app(app, *at, "owner");
                 self.record_restore(report)
             }
-            Request::RestoreAll { at } => {
-                let report = self.restore_all(*at, "owner");
+            Request::RestoreAll { at, unencrypted } => {
+                let report = self.restore_all(*at, *unencrypted, "owner");
                 self.record_restore(report)
             }
         }
@@ -1233,6 +1310,35 @@ impl<'a> Device<'a> {
         })?;
         failed.map_or(Ok(()), |e| Err(BackupError::Failed(e)))
     }
+}
+
+/// Melissa's state from a backup, downloaded and checked ([`Device::stage_state`]), waiting to
+/// be put in place ([`Device::place_state`]).
+pub(crate) struct StagedState {
+    staging: PathBuf,
+    /// Each state directory in staging, with its place on the device.
+    parts: Vec<(PathBuf, &'static str)>,
+    /// From backups that aren't encrypted (the device keeps its sign-ins and providers).
+    plain: bool,
+}
+
+impl StagedState {
+    pub(crate) fn clean(&self) {
+        if let Err(e) = fsutil::remove_any(&self.staging) {
+            tracing::warn!("backup: {e}");
+        }
+    }
+}
+
+/// Who a restored state directory belongs to: whoever owns the live one at `dst` (what
+/// Melissa runs as), else its parent; root when neither is there.
+fn expected_owner(dst: &Path) -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    dst.symlink_metadata()
+        .ok()
+        .filter(|m| m.is_dir())
+        .or_else(|| dst.parent().and_then(|p| p.metadata().ok()))
+        .map_or((0, 0), |m| (m.uid(), m.gid()))
 }
 
 /// An item's tags followed by the run's.

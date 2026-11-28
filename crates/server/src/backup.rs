@@ -14,8 +14,11 @@
 //! - `snapshots`: list what the drive holds.
 //! - `list`: write the runs on the drive to `snapshots.json` (what the page shows) and print it.
 //! - `restore-app <app> [<unix time>]`: restore one app (latest, or that run).
-//! - `restore-all [<unix time>]`: restore the whole device (latest, or that run): stops
-//!   Melissa, puts her state back, starts a fresh cluster, restores the apps that are deployed.
+//! - `restore-all [<unix time>] [--unencrypted]`: restore the whole device (latest, or that
+//!   run): stops Melissa, puts her state back, starts a fresh cluster, restores the apps that
+//!   are deployed. From backups that aren't encrypted it needs `--unencrypted` (anyone who had
+//!   the drive could have changed them), and the device keeps its own people, passwords,
+//!   sessions and provider settings.
 
 use std::path::{Path, PathBuf};
 
@@ -34,7 +37,7 @@ use melissa_settings::{factory_reset::SystemHost, updates};
 
 const USAGE: &str = "usage: melissa-server backup unit | status | now | setup <dir> \
                      [--no-encryption] | adopt <dir> | snapshots | list | restore-app <app> \
-                     [<time>] | restore-all [<time>]";
+                     [<time>] | restore-all [<time>] [--unencrypted]";
 
 /// The running release as the Updates page shows it (the image's release file, else
 /// `MELISSA_VERSION`, else this build), if it may go into a snapshot tag.
@@ -224,13 +227,15 @@ pub fn command(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         [c, rest @ ..] if c == "restore-all" => {
-            let at = match rest {
+            let plain_ok = rest.iter().any(|a| a == "--unencrypted");
+            let rest: Vec<&String> = rest.iter().filter(|a| *a != "--unencrypted").collect();
+            let at = match rest.as_slice() {
                 [] => None,
                 [t] => Some(unix_time(t)?),
                 _ => bail!(USAGE),
             };
             let _lock = device.begin()?;
-            let report = device.restore_all(at, "host");
+            let report = device.restore_all(at, plain_ok, "host");
             println!("{}", serde_json::to_string_pretty(&report)?);
             let ok = report.ok;
             device.record_restore(report).ok();

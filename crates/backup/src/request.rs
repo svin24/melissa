@@ -37,6 +37,9 @@ pub const ADOPT_REQUEST: &str = "adopt.json";
 const MAX_ADOPT_BYTES: u64 = 4096;
 /// The name of the whole-device restore (`restore-all[@t]`).
 pub const RESTORE_ALL: &str = "restore-all";
+/// The same, with the owner's yes to a backup that isn't encrypted
+/// (`restore-all-unencrypted[@t]`): anyone who had the drive could have changed it.
+pub const RESTORE_ALL_UNENCRYPTED: &str = "restore-all-unencrypted";
 
 /// Use the backups on `target` (a drive below [`crate::DRIVES_DIR`]), opened with `key` when
 /// they are encrypted. `Debug` never prints the key.
@@ -66,8 +69,16 @@ pub enum Request {
     Init,
     AckKey,
     List,
-    RestoreApp { app: String, at: Option<i64> },
-    RestoreAll { at: Option<i64> },
+    RestoreApp {
+        app: String,
+        at: Option<i64>,
+    },
+    /// `unencrypted`: the owner confirmed restoring from backups that aren't encrypted (root
+    /// refuses such a restore without it).
+    RestoreAll {
+        at: Option<i64>,
+        unencrypted: bool,
+    },
     Run,
 }
 
@@ -91,8 +102,17 @@ impl Request {
             Self::Run => "run".into(),
             Self::RestoreApp { app, at: None } => format!("restore-{app}"),
             Self::RestoreApp { app, at: Some(t) } => format!("restore-{app}@{t}"),
-            Self::RestoreAll { at: None } => RESTORE_ALL.into(),
-            Self::RestoreAll { at: Some(t) } => format!("{RESTORE_ALL}@{t}"),
+            Self::RestoreAll { at, unencrypted } => {
+                let base = if *unencrypted {
+                    RESTORE_ALL_UNENCRYPTED
+                } else {
+                    RESTORE_ALL
+                };
+                match at {
+                    None => base.into(),
+                    Some(t) => format!("{base}@{t}"),
+                }
+            }
         }
     }
 
@@ -103,23 +123,31 @@ impl Request {
             "ack-key" => return Some(Self::AckKey),
             "list" => return Some(Self::List),
             "run" => return Some(Self::Run),
-            RESTORE_ALL => return Some(Self::RestoreAll { at: None }),
             _ => {}
         }
-        if let Some(t) = name
-            .strip_prefix(RESTORE_ALL)
-            .and_then(|r| r.strip_prefix('@'))
-        {
-            return Some(Self::RestoreAll {
-                at: Some(parse_time(t)?),
-            });
+        // The longer name first: `restore-all-unencrypted` starts with `restore-all`.
+        for (base, unencrypted) in [(RESTORE_ALL_UNENCRYPTED, true), (RESTORE_ALL, false)] {
+            if name == base {
+                return Some(Self::RestoreAll {
+                    at: None,
+                    unencrypted,
+                });
+            }
+            if let Some(t) = name.strip_prefix(base).and_then(|r| r.strip_prefix('@')) {
+                return Some(Self::RestoreAll {
+                    at: Some(parse_time(t)?),
+                    unencrypted,
+                });
+            }
         }
         let rest = name.strip_prefix("restore-")?;
         let (app, at) = match rest.split_once('@') {
             Some((app, t)) => (app, Some(parse_time(t)?)),
             None => (rest, None),
         };
-        (valid_app_name(app) && app != "all").then(|| Self::RestoreApp {
+        // `all` and `all-unencrypted` name whole-device restores, never an app.
+        let reserved = app == "all" || app == "all-unencrypted";
+        (valid_app_name(app) && !reserved).then(|| Self::RestoreApp {
             app: app.into(),
             at,
         })
@@ -153,9 +181,17 @@ impl Request {
             Self::Run => "back up now".into(),
             Self::RestoreApp { app, at: None } => format!("restore {app} (latest backup)"),
             Self::RestoreApp { app, at: Some(t) } => format!("restore {app} (backup of {t})"),
-            Self::RestoreAll { at: None } => "restore the whole device (latest backup)".into(),
-            Self::RestoreAll { at: Some(t) } => {
-                format!("restore the whole device (backup of {t})")
+            Self::RestoreAll { at, unencrypted } => {
+                let which = match at {
+                    None => "latest backup".to_string(),
+                    Some(t) => format!("backup of {t}"),
+                };
+                let plain = if *unencrypted {
+                    ", not encrypted: confirmed"
+                } else {
+                    ""
+                };
+                format!("restore the whole device ({which}{plain})")
             }
         }
     }
@@ -425,18 +461,43 @@ mod tests {
                 at: None,
             },
             Request::List,
-            Request::RestoreAll { at: None },
+            Request::RestoreAll {
+                at: None,
+                unencrypted: false,
+            },
             Request::RestoreAll {
                 at: Some(1_795_921_200),
+                unencrypted: false,
+            },
+            Request::RestoreAll {
+                at: None,
+                unencrypted: true,
+            },
+            Request::RestoreAll {
+                at: Some(1_795_921_200),
+                unencrypted: true,
             },
         ] {
             assert_eq!(Request::from_name(&r.file_name()), Some(r.clone()), "{r:?}");
         }
         assert_eq!(Request::List.file_name(), "list");
         assert_eq!(
-            Request::RestoreAll { at: Some(7) }.file_name(),
+            Request::RestoreAll {
+                at: Some(7),
+                unencrypted: false
+            }
+            .file_name(),
             "restore-all@7"
         );
+        assert_eq!(
+            Request::RestoreAll {
+                at: Some(7),
+                unencrypted: true
+            }
+            .file_name(),
+            "restore-all-unencrypted@7"
+        );
+        assert_eq!(Request::from_name("restore-all-unencrypted@x"), None);
         for bad in [
             "",
             "restore-",

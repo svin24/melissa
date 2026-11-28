@@ -23,6 +23,28 @@ pub fn state_excludes(root: &Path) -> Vec<PathBuf> {
     BACKUP_EXCLUDE.iter().map(|p| at(root, p)).collect()
 }
 
+/// Left out of a whole-device restore from backups that aren't encrypted (anyone who had the
+/// drive could have changed them): the people, passwords and sessions, and the AI provider
+/// settings. The device keeps its own, so the owner keeps their current sign-in. Each is
+/// directly inside a [`BACKUP_STATE`] directory (checked by a test).
+pub const PLAIN_LEFT_OUT: &[&str] = &[
+    "/var/lib/melissa/auth",
+    "/var/lib/melissa-container/etc-melissa/providers.toml",
+];
+
+/// The [`PLAIN_LEFT_OUT`] names directly in state directory `dir`.
+pub fn plain_left_out(dir: &str) -> Vec<&'static str> {
+    PLAIN_LEFT_OUT
+        .iter()
+        .filter_map(|p: &&'static str| {
+            let p: &'static Path = Path::new(*p);
+            (p.parent() == Some(Path::new(dir)))
+                .then(|| p.file_name()?.to_str())
+                .flatten()
+        })
+        .collect()
+}
+
 /// For a restore of state directory `dir` (one of [`BACKUP_STATE`]): the names directly in it
 /// that stay as they are on this device (excluded from backups, so a backup has none).
 pub fn kept_names(dir: &str) -> Vec<&'static str> {
@@ -47,6 +69,10 @@ mod tests {
     #[test]
     fn state_is_the_reset_list_minus_excludes() {
         assert!(BACKUP_STATE.contains(&"/var/lib/melissa"));
+        // What an unencrypted restore leaves out sits directly in a state directory.
+        let found: usize = BACKUP_STATE.iter().map(|d| plain_left_out(d).len()).sum();
+        assert_eq!(found, PLAIN_LEFT_OUT.len());
+        assert_eq!(plain_left_out("/var/lib/melissa"), ["auth"]);
         for e in [
             "/var/lib/melissa/tmp",
             "/var/lib/melissa/models",

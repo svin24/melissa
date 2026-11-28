@@ -73,7 +73,8 @@ impl Box_ {
 
     /// snapshots.json as root writes it: `runs` as given.
     fn listed(&self, runs: Value) {
-        let s = json!({"format": 1, "updated": 2_000, "runs": runs});
+        // The repository of [`ready`].
+        let s = json!({"format": 1, "updated": 2_000, "repo_id": "r1", "runs": runs});
         std::fs::write(self.path("backup-status/snapshots.json"), s.to_string()).unwrap();
     }
 
@@ -477,8 +478,8 @@ async fn restoring_an_app_takes_the_word_and_a_listed_app() {
             "Type RESTORE to confirm.",
         ),
         ("app=notes&confirm=", "Type RESTORE to confirm."),
-        // Not in the latest backup (photos failed), not an app, a path.
-        ("app=photos&at=latest&confirm=RESTORE", "doesn"),
+        // Not in that backup, not an app, a path.
+        ("app=mail&at=latest&confirm=RESTORE", "doesn"),
         ("app=mail&at=500&confirm=RESTORE", "doesn"),
         ("app=..%2Fetc&at=latest&confirm=RESTORE", "doesn"),
         // A time root didn't list, or not a time at all.
@@ -514,17 +515,73 @@ async fn restoring_an_app_takes_the_word_and_a_listed_app() {
     .await;
     assert_eq!(b.requests(), vec!["restore-photos@500".to_string()]);
     assert!(region.contains("Restoring photos"), "{region}");
+    // "Latest" is sent as the run root's rule means: the newest that holds the app (photos
+    // failed in the run at 1000, so 500).
+    for (body, want) in [
+        ("app=photos&at=latest&confirm=RESTORE", "restore-photos@500"),
+        ("app=notes&at=latest&confirm=RESTORE", "restore-notes@1000"),
+    ] {
+        b.clear();
+        send(&b.app, post(&b.owner, "/ui/settings/backups/restore", body)).await;
+        assert_eq!(b.requests(), vec![want.to_string()], "{body}");
+    }
+    // A list of another repository (an older drive's) is never used.
     b.clear();
-    send(
+    let s = std::fs::read_to_string(b.path("backup-status/snapshots.json")).unwrap();
+    std::fs::write(
+        b.path("backup-status/snapshots.json"),
+        s.replace("\"r1\"", "\"other\""),
+    )
+    .unwrap();
+    let (_, _, region) = send(
         &b.app,
         post(
             &b.owner,
             "/ui/settings/backups/restore",
-            "app=notes&at=latest&confirm=RESTORE",
+            "app=notes&at=1000&confirm=RESTORE",
         ),
     )
     .await;
-    assert_eq!(b.requests(), vec!["restore-notes".to_string()]);
+    assert!(
+        region.contains("Choose a backup from the list."),
+        "{region}"
+    );
+    assert!(b.requests().is_empty());
+}
+
+/// Backups that aren't encrypted: Restore everything says what it keeps and needs the tick,
+/// in Settings and on the first-run page; the request says the owner confirmed it.
+#[tokio::test]
+async fn restoring_everything_unencrypted_needs_the_tick() {
+    let b = backups_box("backups-restore-all-plain");
+    b.drives(Some((DATA, true)));
+    let mut s = backed_up(true);
+    s["encrypted"] = json!(false);
+    b.status(s);
+    b.listed(json!([
+        {"time": 1_000, "melissa_version": null, "complete": true, "state": true,
+         "apps": [{"name": "notes", "bytes": 1}], "bytes": 1},
+    ]));
+    let (_, _, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
+    assert!(
+        page.contains("This backup isn\u{2019}t encrypted, so anyone who had the drive could have changed it.")
+            && page.contains("name=\"unencrypted\"")
+            && page.contains("Not replaced"),
+        "{page}"
+    );
+    let url = "/ui/settings/backups/restore-all";
+    let (_, _, region) = send(&b.app, post(&b.owner, url, "at=latest&confirm=RESTORE")).await;
+    assert!(region.contains("Tick the box"), "{region}");
+    assert!(b.requests().is_empty());
+    send(
+        &b.app,
+        post(&b.owner, url, "at=latest&confirm=RESTORE&unencrypted=on"),
+    )
+    .await;
+    assert_eq!(
+        b.requests(),
+        vec!["restore-all-unencrypted@1000".to_string()]
+    );
 }
 
 #[tokio::test]
@@ -1020,12 +1077,14 @@ async fn first_run_restore_goes_drive_key_backup_restore_check() {
 
 // --- Re-installing a whole restore's apps (PLAN Q113 (d), Option A) ----------------------------
 
+/// One deploy: (app, agent, person it was installed for, who deployed it).
+type Deployed = (String, Option<String>, String, String);
+
 /// The deploy path, in memory: what was deployed, for whom, with which agent.
 #[derive(Default)]
 struct FakeApps {
     installed: std::sync::Mutex<std::collections::BTreeSet<String>>,
-    /// (app, agent, person it was installed for)
-    deployed: std::sync::Mutex<Vec<(String, Option<String>, String)>>,
+    deployed: std::sync::Mutex<Vec<Deployed>>,
     /// These fail to deploy.
     broken: std::collections::BTreeSet<String>,
 }
@@ -1042,16 +1101,20 @@ impl crate::AppReinstall for FakeApps {
         app: &'a str,
         spec: &'a str,
         agent: Option<&'a str>,
+        installed_for: Option<&'a str>,
     ) -> crate::ReinstallFuture<'a, ()> {
         Box::pin(async move {
             assert!(melissa_appspec::AppSpec::from_text(spec).is_ok());
-            let person = melissa_agent::PERSON_ID
+            assert!(melissa_agent::requester_is_owner(), "deployed as the owner");
+            let deployer = melissa_agent::PERSON_ID
                 .try_with(Clone::clone)
                 .unwrap_or_default();
-            self.deployed
-                .lock()
-                .unwrap()
-                .push((app.into(), agent.map(Into::into), person));
+            self.deployed.lock().unwrap().push((
+                app.into(),
+                agent.map(Into::into),
+                installed_for.unwrap_or_default().into(),
+                deployer,
+            ));
             if self.broken.contains(app) {
                 return Err("the image can't be pulled".into());
             }
@@ -1113,6 +1176,7 @@ async fn a_whole_restores_apps_come_back_after_one_confirmation() {
         format: REINSTALL_FORMAT,
         created: now - 30,
         time: 1_000,
+        encrypted: true,
         apps: vec![
             app("notes", Some("agent-1"), Some(&member_id)),
             app("wiki", None, None),
@@ -1140,6 +1204,15 @@ async fn a_whole_restores_apps_come_back_after_one_confirmation() {
     );
     assert!(page.contains("Can\u{2019}t re-install") && page.contains("photos"));
     assert!(!page.contains("alert(1)"), "a bad name is never shown");
+    // Each app's spec, in a deploy confirmation's words.
+    assert!(
+        page.contains("isolation: ") && page.contains("ghcr.io/example/app:1.0"),
+        "{page}"
+    );
+    assert!(
+        !page.contains("without the gVisor sandbox"),
+        "encrypted: no ticks"
+    );
     let (_, _, setup) = send(&b.app, get(&b.owner, "/setup/restore")).await;
     assert!(
         setup.contains("Re-install these 3 apps") && setup.contains("Open Melissa"),
@@ -1147,18 +1220,30 @@ async fn a_whole_restores_apps_come_back_after_one_confirmation() {
     );
     // Members can't; a stale list is refused.
     let url = format!("/ui/settings/backups/reinstall?list={}", now - 30);
-    let (status, _, _) = send(&b.app, post(&b.member, &url, "")).await;
+    let (status, _, _) = send(&b.app, post(&b.member, &url, "confirm=RESTORE")).await;
     assert_ne!(status, StatusCode::OK);
     let (_, _, region) = send(
         &b.app,
-        post(&b.owner, "/ui/settings/backups/reinstall?list=5", ""),
+        post(
+            &b.owner,
+            "/ui/settings/backups/reinstall?list=5",
+            "confirm=RESTORE",
+        ),
     )
     .await;
     assert!(region.contains("The list changed"), "{region}");
+    let (_, _, region) = send(&b.app, post(&b.owner, &url, "confirm=nope")).await;
+    assert!(region.contains("Type RESTORE to confirm"), "{region}");
     assert!(fake.deployed.lock().unwrap().is_empty());
 
-    // Yes: root's side answers each restore request as it comes.
-    let (status, _, region) = send(&b.app, post(&b.owner, &url, "")).await;
+    // Yes: root's side answers each restore request as it comes. A second confirmation
+    // meanwhile (a double click) starts nothing more.
+    let (status, _, region) = send(&b.app, post(&b.owner, &url, "confirm=RESTORE")).await;
+    let (_, _, again) = send(&b.app, post(&b.owner, &url, "confirm=RESTORE")).await;
+    assert!(
+        again.contains("re-installing apps already") || again.contains("installed already"),
+        "{again}"
+    );
     assert_eq!(status, StatusCode::OK);
     assert!(
         region.contains("every 3s"),
@@ -1207,13 +1292,97 @@ async fn a_whole_restores_apps_come_back_after_one_confirmation() {
     // The broken one didn't stop chat; only installed apps had their data restored.
     assert_eq!(restored, ["notes", "chat"]);
     let deployed = fake.deployed.lock().unwrap().clone();
+    // Always deployed by the owner; the backup's person is only who it is for.
     assert_eq!(
         deployed,
         [
-            ("notes".into(), Some("agent-1".into()), member_id.clone()),
-            ("wiki".into(), None, owner_id.clone()),
+            (
+                "notes".into(),
+                Some("agent-1".into()),
+                member_id.clone(),
+                owner_id.clone()
+            ),
+            ("wiki".into(), None, owner_id.clone(), owner_id.clone()),
             // That person doesn't exist after the restore: the owner's.
-            ("chat".into(), None, owner_id.clone()),
+            ("chat".into(), None, owner_id.clone(), owner_id.clone()),
         ]
     );
+}
+
+/// From backups that aren't encrypted: the confirmation says so, and an app that would run
+/// without gVisor needs its own tick; without it, it is left out.
+#[tokio::test]
+async fn an_unencrypted_list_needs_a_tick_for_each_app_without_gvisor() {
+    use melissa_backup::reinstall::{save, Reinstall, ReinstallApp, REINSTALL_FORMAT};
+    const STANDARD: &str = r#"{"description":"An app","isolation":"standard","containers":[{"name":"web","image":"ghcr.io/example/app:1.0"}]}"#;
+    let fake = Arc::new(FakeApps::default());
+    let fast = crate::ReinstallTiming {
+        poll: Duration::from_millis(10),
+        volumes: Duration::from_secs(5),
+        taken: Duration::from_secs(1),
+        restore: Duration::from_secs(1),
+    };
+    let b = backups_box_with(
+        "backups-reinstall-plain",
+        crate::Reinstalls::new(Some(fake.clone())).with_timing(fast),
+    );
+    b.drives(Some((DATA, true)));
+    b.status(backed_up(true));
+    let now = melissa_backup::now();
+    let app = |name: &str, spec: &str| ReinstallApp {
+        name: name.into(),
+        spec: spec.into(),
+        agent: None,
+        installed_for: None,
+    };
+    let list = Reinstall {
+        format: REINSTALL_FORMAT,
+        created: now - 30,
+        time: 1_000,
+        encrypted: false,
+        apps: vec![
+            app("sealed", REINSTALL_SPEC),
+            app("raw", STANDARD),
+            app("rawok", STANDARD),
+        ],
+        left_out: vec![],
+    };
+    save(&b.path("backup-status"), &list).unwrap();
+    let (_, _, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
+    assert!(
+        page.contains("aren\u{2019}t encrypted")
+            && page.contains("name=\"standard-raw\"")
+            && page.contains("name=\"standard-rawok\"")
+            && !page.contains("name=\"standard-sealed\""),
+        "{page}"
+    );
+    let url = format!("/ui/settings/backups/reinstall?list={}", now - 30);
+    let (status, _, _) = send(
+        &b.app,
+        post(&b.owner, &url, "confirm=RESTORE&standard-rawok=on"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, _, region) = send(
+            &b.app,
+            get(&b.owner, "/ui/settings/backups/reinstall/region"),
+        )
+        .await;
+        if region.contains("Not every app came back") {
+            assert!(region.contains("that wasn\u{2019}t confirmed"), "{region}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{region}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let deployed: Vec<String> = fake
+        .deployed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|d| d.0.clone())
+        .collect();
+    assert_eq!(deployed, ["sealed", "rawok"]);
 }

@@ -1921,10 +1921,14 @@ Roadmap (rough, phases may overlap):
     was installed for; apps that fail a check are listed as left out, never offered). (3) The server
     shows ONE confirmation for the whole list ("Re-install these N apps: …?", Settings → Backups and
     the first-run Check step; `POST /ui/settings/backups/reinstall?list=<created>`, owner, the password
-    again). (4) On yes each app goes through the normal deploy path (`melissa_cluster::Reinstaller`:
-    `deploy_app`'s `Deployer` as the owner, with the spec's checks, isolation/gVisor, ports and the disk
-    check); the agent and the person from the backup are kept only when they exist after the state
-    restore, otherwise the workspace is the owner's and it is installed for the owner. (5) Once the app's
+    again, RESTORE typed), with each app's spec in a deploy confirmation's words (isolation, network
+    grants, the restore command). From backups that aren't encrypted, each app with isolation
+    `standard` needs its own tick or is left out. (4) On yes each app goes through the normal deploy
+    path (`melissa_cluster::Reinstaller`: `deploy_app`'s `Deployer`, always as the owner who confirmed,
+    with the spec's checks, isolation/gVisor, ports and the disk check); the agent and the person from
+    the backup are kept only when they exist after the state restore, otherwise the workspace is the
+    owner's and it is installed for the owner. The person only sets the ownership annotation, never
+    who deploys. (5) Once the app's
     volumes are bound the server asks `restore-<app>@<t>` and waits for root's report. (6) One app after
     another, each row with its progress and outcome in fixed words; a failure on one app never stops
     the others. The list is offered for 7 days. Open: the job state is in memory (a server restart
@@ -1938,7 +1942,17 @@ Roadmap (rough, phases may overlap):
     proven at /claim); if it moves before the claim it must take the setup code as well as the key, and
     every name from the backup (apps, paths) is checked before use (PAIRING research source #11, Home
     Assistant's backup path traversal). (e) Unencrypted backups still hold k3s's keys (the raw snapshot) and
-    Melissa's settings in the clear: said in the Encryption step's warning (2026-11-28). (f) A periodic `restic check` and telling
+    Melissa's settings in the clear: said in the Encryption step's warning (2026-11-28). Restore
+    review fixes (2026-11-28, built): adopt never lowers encryption from the drive's marker (a typed
+    key with an "unencrypted" marker, or an unencrypted drive on an encrypted device, is refused; the
+    key file is never deleted); a whole restore from unencrypted backups needs an explicit tick and
+    leaves out `auth/` and `providers.toml` (the owner keeps their sign-in); the state is staged,
+    checked (no symlinks or special files) and normalised (owners, modes, no setuid/setgid) before
+    anything stops; Tailscale is logged out only once the state is in; a failed second directory
+    swap rolls the first back; `snapshots.json` names its repository and "latest" is one rule on
+    both sides. Open: whether an unencrypted whole restore should also leave out other state an
+    attacker could plant (agents' settings, schedules); today only sign-ins and provider settings
+    are left out, as asked. (f) A periodic `restic check` and telling
     the owner when backups fail or are overdue. (g) Nix packaging of the root unit (container only
     today). (h) Offsite (M4): a second repository on a VPS (rest-server or sftp) with the same engine.
     (i) Q112 (d): whether backups should keep rotated transcript files. (j) From

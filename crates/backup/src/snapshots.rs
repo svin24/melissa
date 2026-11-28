@@ -44,6 +44,10 @@ pub struct Snapshots {
     pub format: u32,
     /// Unix seconds when root listed the drive.
     pub updated: i64,
+    /// The repository listed (the server ignores a list of another repository than the one
+    /// set up now).
+    #[serde(default)]
+    pub repo_id: Option<String>,
     /// Newest first.
     pub runs: Vec<RunInfo>,
 }
@@ -236,11 +240,34 @@ pub fn load_snapshots(dir: &Path) -> Result<Option<Snapshots>, BackupError> {
     }
     runs.sort_by_key(|r| std::cmp::Reverse(r.time));
     runs.truncate(MAX_RUNS);
+    let repo_id = value
+        .get("repo_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        })
+        .map(str::to_string);
     Ok(Some(Snapshots {
         format: SNAPSHOTS_FORMAT,
         updated,
+        repo_id,
         runs,
     }))
+}
+
+/// The run a whole-device restore takes when no backup is chosen ("the latest"): the newest
+/// with Melissa's state. One rule for the server's page and root.
+pub fn latest_whole(runs: &[RunInfo]) -> Option<&RunInfo> {
+    runs.iter().find(|r| r.state)
+}
+
+/// The run an app's restore takes when no backup is chosen: the newest that holds the app.
+pub fn latest_with_app<'a>(runs: &'a [RunInfo], app: &str) -> Option<&'a RunInfo> {
+    runs.iter().find(|r| r.apps.iter().any(|a| a.name == app))
 }
 
 fn run_ok(r: &RunInfo) -> bool {
@@ -340,13 +367,25 @@ mod tests {
     fn the_list_round_trips() {
         let d = scratch("snapshots");
         assert_eq!(load_snapshots(&d).unwrap(), None);
-        let s = Snapshots {
+        let mut s = Snapshots {
             format: SNAPSHOTS_FORMAT,
             updated: 5,
-            runs: runs_of(&[snap(100, &["item:state"], 1)]),
+            repo_id: Some("abc123".into()),
+            runs: runs_of(&[
+                snap(100, &["item:state"], 1),
+                snap(200, &["app:notes", "part:files"], 2),
+            ]),
         };
         save(&d, &s).unwrap();
-        assert_eq!(load_snapshots(&d).unwrap(), Some(s));
+        assert_eq!(load_snapshots(&d).unwrap(), Some(s.clone()));
+        // One rule for "the latest": the newest with the state, or with the app.
+        assert_eq!(latest_whole(&s.runs).map(|r| r.time), Some(100));
+        assert_eq!(latest_with_app(&s.runs, "notes").map(|r| r.time), Some(200));
+        assert_eq!(latest_with_app(&s.runs, "wiki"), None);
+        // A repository id that isn't one is dropped.
+        s.repo_id = Some("../x".into());
+        save(&d, &s).unwrap();
+        assert_eq!(load_snapshots(&d).unwrap().unwrap().repo_id, None);
         use std::os::unix::fs::MetadataExt;
         assert_eq!(
             d.join(SNAPSHOTS_FILE).metadata().unwrap().mode() & 0o777,

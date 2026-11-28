@@ -6,10 +6,10 @@ use maud::{html, Markup};
 use super::pages::{frame_head, Flash};
 use crate::{
     components::{
-        action_button, actions, announce_oob, announcer, busy_button, check_box, danger_confirm,
-        disclosure, facts, inline_form, inline_select_with, key_block, link_button, live_region,
-        narrow_only, notice, plain_action, post_button, progress_bar, radio_list, reload_on_back,
-        section_steps, select_field, select_field_at, setting_card, setting_card_with, setting_row,
+        actions, announce_oob, announcer, busy_button, check_box, danger_confirm, disclosure,
+        facts, inline_form, inline_select_with, key_block, link_button, live_region, narrow_only,
+        notice, plain_action, post_button, progress_bar, radio_list, reload_on_back, section_steps,
+        select_field, select_field_at, setting_card, setting_card_with, setting_row,
         setting_row_with, settings_head, settings_head_busy, settings_tools_oob, setup_submit,
         status_badge, toggle, wide_only, Btn, Choice, DangerConfirm, Glyph, KeyBlock, Mark,
         RadioRow, SettingsHead, Toggle, Tone,
@@ -176,6 +176,8 @@ pub struct RestoreCard {
     pub error: Option<String>,
     /// The Restore everything form was refused: why.
     pub whole_error: Option<String>,
+    /// The backups aren't encrypted: Restore everything needs this tick (field name, words).
+    pub plain: Option<(&'static str, &'static str)>,
 }
 
 pub struct NormalView {
@@ -239,8 +241,8 @@ pub struct BackupsView {
 /// app, one confirmation for the whole list, then each app's progress and outcome.
 pub struct ReinstallView {
     pub rows: Vec<ReinstallRow>,
-    /// The question of the one confirmation ("Re-install these 3 apps: …?"), when it can be asked.
-    pub confirm: Option<String>,
+    /// The one confirmation, when it can be asked.
+    pub confirm: Option<ReinstallConfirm>,
     /// Where the confirmation posts (with the list it was asked for).
     pub action: String,
     /// Why it can't be asked now (fixed words).
@@ -253,6 +255,20 @@ pub struct ReinstallView {
     pub working: bool,
     /// The region polls itself.
     pub live: bool,
+}
+
+/// The one confirmation of a re-install: every app with its spec in a deploy confirmation's
+/// words, RESTORE typed, and a tick per app that would run without gVisor from backups that
+/// aren't encrypted.
+pub struct ReinstallConfirm {
+    /// "Re-install these 3 apps: …?"
+    pub question: String,
+    /// App name, what its spec does (`AppSpec::summary`).
+    pub apps: Vec<(String, String)>,
+    /// Field name, label: the ticks (each its own app's).
+    pub allow: Vec<(String, String)>,
+    /// The backups aren't encrypted.
+    pub plain: bool,
 }
 
 pub struct ReinstallRow {
@@ -292,14 +308,42 @@ pub fn reinstall_region(v: &ReinstallView) -> Markup {
                             p.quiet { "Melissa installs one app at a time, then puts its data back. You can close this page." }
                         }
                         @if let Some(b) = v.blocked { p.quiet { (b) } }
-                        @if let Some(q) = &v.confirm {
-                            (actions(action_button(Btn::secondary(), &v.action, REINSTALL_ID, "Re-install apps", q)))
+                        @if let Some(c) = &v.confirm {
+                            (reinstall_confirm(c, &v.action, v.error))
                         }
                     }),
                 ))
             },
         ),
     )
+}
+
+/// Words of the re-install confirmation for backups that aren't encrypted.
+pub const REINSTALL_PLAIN: &str = "These backups aren\u{2019}t encrypted, so anyone who had the drive could have changed these settings. Check each app above. An app that would run without the gVisor sandbox needs its own tick; without it, Melissa leaves that app out.";
+
+fn reinstall_confirm(c: &ReinstallConfirm, action: &str, error: Option<&str>) -> Markup {
+    let mut facts: Vec<(&str, &str)> = vec![("Re-install", c.question.as_str())];
+    facts.extend(c.apps.iter().map(|(n, w)| (n.as_str(), w.as_str())));
+    facts.push((
+        "Then",
+        "Melissa puts each app\u{2019}s data back from the backup, one app at a time",
+    ));
+    if c.plain {
+        facts.push(("Not encrypted", REINSTALL_PLAIN));
+    }
+    danger_confirm(&DangerConfirm {
+        label: "Re-install apps",
+        facts: &facts,
+        fields: (!c.allow.is_empty()).then(|| {
+            html! {
+                @for (name, label) in &c.allow { (check_box(name, label, false)) }
+            }
+        }),
+        word: super::backups::RESTORE_WORD,
+        action,
+        target: REINSTALL_ID,
+        error,
+    })
 }
 
 impl BackupsView {
@@ -763,15 +807,26 @@ fn restore_card(r: &RestoreCard) -> Markup {
                     } @else {
                         (danger_confirm(&DangerConfirm {
                             label: WHOLE,
-                            facts: &[
+                            facts: if r.plain.is_some() { &[
+                                ("Replaced", "Melissa\u{2019}s settings and chats, with the copies from that backup"),
+                                ("Not replaced", "People, passwords, sign-ins and AI provider settings: the backup isn\u{2019}t encrypted, so Melissa keeps this device\u{2019}s"),
+                                ("Apps", "The cluster starts fresh, without apps. Afterwards Melissa lists the backup\u{2019}s apps and, once you say yes, installs each again with its data"),
+                                ("Lost", "Everything changed since that backup"),
+                                ("Meanwhile", "Melissa stops and starts again: this page goes away for a few minutes. Sign in afterwards with your password now"),
+                                ("Kept", "A safety copy of Melissa\u{2019}s settings and of the old cluster with its apps, for 7 days"),
+                                ("Tailscale", "Needs signing in again"),
+                            ] } else { &[
                                 ("Replaced", "Melissa\u{2019}s settings, people and chats, with the copies from that backup"),
                                 ("Apps", "The cluster starts fresh, without apps. Afterwards Melissa lists the backup\u{2019}s apps and, once you say yes, installs each again with its data"),
                                 ("Lost", "Everything changed since that backup"),
                                 ("Meanwhile", "Melissa stops and starts again: this page goes away for a few minutes. Sign in afterwards with the password from then"),
                                 ("Kept", "A safety copy of Melissa\u{2019}s settings and of the old cluster with its apps, for 7 days"),
                                 ("Tailscale", "Needs signing in again"),
-                            ],
-                            fields: Some(backup_field.clone()),
+                            ] },
+                            fields: Some(html! {
+                                (backup_field)
+                                @if let Some((name, words)) = r.plain { (check_box(name, words, true)) }
+                            }),
                             word: super::backups::RESTORE_WORD,
                             action: RESTORE_ALL_URL,
                             target: BACKUPS_ID,

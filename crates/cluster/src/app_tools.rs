@@ -506,16 +506,22 @@ impl Reinstaller {
     }
 
     /// Deploy `app` from `spec` (a backup's, already checked by root; parsed and checked again
-    /// here), as the owner. `agent`: the agent that looked after it, kept only when an agent of
-    /// that id or name exists now; otherwise the workspace is unassigned (the owner's). The
-    /// person it is installed for is the request's ([`melissa_agent::requester`]): the caller
-    /// sets it. An app that is deployed already is refused (nothing changes).
+    /// here). Who deploys is the request's person ([`melissa_agent::requester`]: the caller
+    /// runs this as the owner who confirmed). `agent`: the agent that looked after it, kept
+    /// only when an agent of that id or name exists now; otherwise the workspace is unassigned
+    /// (the owner's). `installed_for`: the person it is for (the backup's when they exist,
+    /// chosen by the caller): only the ownership annotation. An app that is deployed already is
+    /// refused (nothing changes).
     pub async fn reinstall(
         &self,
         app: &str,
         spec: &str,
         agent: Option<&str>,
+        installed_for: Option<&str>,
     ) -> Result<(), String> {
+        if installed_for.is_some_and(|p| !melissa_appspec::valid_person_id(p)) {
+            return Err("not a person's id".into());
+        }
         if !valid_app_name(app) {
             return Err(format!("`{app}` is not an app name"));
         }
@@ -541,6 +547,7 @@ impl Reinstaller {
                 Installer {
                     scope: &scope,
                     task: 0,
+                    installed_for,
                 },
                 Mode::New,
             )
@@ -909,6 +916,10 @@ struct Deployer {
 struct Installer<'a> {
     scope: &'a Scope,
     task: TaskId,
+    /// Who a new app is installed for, when not the person asking
+    /// ([`melissa_agent::requester`]): a restore's re-install keeps the backup's person. Only
+    /// the ownership annotation; who deploys stays the requester.
+    installed_for: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1147,7 +1158,10 @@ impl Deployer {
                     owner,
                     installed_by: actor,
                     installed_at: now,
-                    installed_for: melissa_agent::requester(),
+                    installed_for: who
+                        .installed_for
+                        .map(str::to_string)
+                        .or_else(melissa_agent::requester),
                     origin: ORIGIN_SPEC.into(),
                     legacy_owner: None,
                 }
@@ -1519,6 +1533,7 @@ impl Tool for DeployApp {
             Installer {
                 scope: &Scope::User,
                 task: 0,
+                installed_for: None,
             },
             Mode::New,
         ))
@@ -1535,6 +1550,7 @@ impl Tool for DeployApp {
             Installer {
                 scope: &ctx.scope,
                 task,
+                installed_for: None,
             },
             Mode::New,
         ))
@@ -1608,6 +1624,7 @@ impl Tool for UpdateApp {
             Installer {
                 scope: &Scope::User,
                 task: 0,
+                installed_for: None,
             },
             Mode::Update,
         ))
@@ -1624,6 +1641,7 @@ impl Tool for UpdateApp {
             Installer {
                 scope: &ctx.scope,
                 task,
+                installed_for: None,
             },
             Mode::Update,
         ))

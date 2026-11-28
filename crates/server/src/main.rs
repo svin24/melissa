@@ -608,8 +608,9 @@ impl melissa_web::AppReinstall for ServerReinstall {
         app: &'a str,
         spec: &'a str,
         agent: Option<&'a str>,
+        installed_for: Option<&'a str>,
     ) -> melissa_web::ReinstallFuture<'a, ()> {
-        Box::pin(self.0.reinstall(app, spec, agent))
+        Box::pin(self.0.reinstall(app, spec, agent, installed_for))
     }
 }
 

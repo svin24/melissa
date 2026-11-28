@@ -47,7 +47,9 @@ use melissa_agent::AuditLog;
 use melissa_backup::{
     config::{ConfigRequest, Day, Retention, Schedule, MAX_CONFIG_BYTES},
     request::{Request, Requester, CONFIG_REQUEST},
-    snapshots::{compare_versions, load_snapshots, RunInfo, Snapshots},
+    snapshots::{
+        compare_versions, latest_whole, latest_with_app, load_snapshots, RunInfo, Snapshots,
+    },
     status::{Report, Status},
 };
 use melissa_hoststatus::{Drive, DriveRequest, Drives, Reason};
@@ -308,7 +310,8 @@ impl Facts {
                 .is_ok_and(|m| m.is_file());
         let waiting = env.waiting();
         let snapshots = match load_snapshots(&env.status_dir) {
-            Ok(s) => s,
+            // Only a list of the repository set up now (an older drive's list is never shown).
+            Ok(s) => s.filter(|s| s.repo_id.is_some() && s.repo_id == status.repo_id),
             Err(e) => {
                 tracing::warn!("backup list: {e}");
                 None
@@ -387,16 +390,27 @@ impl Facts {
         self.waiting
             .iter()
             .find_map(|n| match Request::from_name(n) {
-                Some(Request::RestoreAll { at }) => Some(at),
+                Some(Request::RestoreAll { at, .. }) => Some(at),
                 _ => None,
             })
     }
 
-    /// The run of `at` (latest: `None`) in root's list.
+    /// The run of `at` (latest: `None`, the newest with Melissa's state: root's rule for a
+    /// whole restore, [`latest_whole`]) in root's list.
     fn run(&self, at: Option<i64>) -> Option<&RunInfo> {
         let runs = &self.snapshots.as_ref()?.runs;
         match at {
-            None => runs.first(),
+            None => latest_whole(runs),
+            Some(t) => runs.iter().find(|r| r.time == t),
+        }
+    }
+
+    /// The run of `at` for `app` (latest: `None`, the newest that holds it: root's rule for an
+    /// app's restore, [`latest_with_app`]).
+    fn app_run(&self, app: &str, at: Option<i64>) -> Option<&RunInfo> {
+        let runs = &self.snapshots.as_ref()?.runs;
+        match at {
+            None => latest_with_app(runs, app),
             Some(t) => runs.iter().find(|r| r.time == t),
         }
     }
@@ -649,6 +663,7 @@ fn backup_step_words(step: &str, apps: &[String]) -> String {
 pub(crate) fn restore_all_step_words(step: &str) -> String {
     use melissa_backup::run::whole as w;
     match step {
+        w::STEP_FETCHING => "Reading and checking the backup\u{2026}".into(),
         w::STEP_STOPPING => "Stopping Melissa\u{2026}".into(),
         w::STEP_STATE => "Putting back Melissa's settings, people and chats\u{2026}".into(),
         w::STEP_CLUSTER => "Starting a fresh cluster\u{2026}".into(),
@@ -1393,6 +1408,7 @@ fn normal(
             runs: run_choices(f, now, hours, release),
             error: opts.restore_error,
             whole_error: opts.whole_error,
+            plain: (!f.status.encrypted).then_some((PLAIN_FIELD, PLAIN_TICK)),
         },
     };
     (view, head, busy)
@@ -2349,11 +2365,17 @@ pub(super) async fn restore(
     let f = Facts::read(env);
     let app = form.app.trim();
     let at = parse_at(&f, &form.at);
+    // On root's list, "latest" is sent as the run it means there (the same rule as root's).
+    let mut chosen = at.ok().flatten();
     let known = match (&at, &f.snapshots) {
         (Err(()), _) => false,
-        (Ok(at), Some(_)) => f
-            .run(*at)
-            .is_some_and(|r| r.apps.iter().any(|a| a.name == app)),
+        (Ok(at), Some(_)) => match f.app_run(app, *at) {
+            Some(r) if r.apps.iter().any(|a| a.name == app) => {
+                chosen = Some(r.time);
+                true
+            }
+            _ => false,
+        },
         (Ok(_), None) => f.status.last_backup.as_ref().is_some_and(|r| {
             r.items.iter().any(|i| {
                 i.ok && !i.snapshots.is_empty() && i.item.strip_prefix("app:") == Some(app)
@@ -2389,7 +2411,7 @@ pub(super) async fn restore(
         &ui,
         &[Request::RestoreApp {
             app: app.to_string(),
-            at: at.ok().flatten(),
+            at: chosen,
         }],
     )
     .err()
@@ -2412,12 +2434,21 @@ pub(super) struct RestoreAllForm {
     at: String,
     #[serde(default)]
     confirm: String,
+    /// The tick for a backup that isn't encrypted ([`PLAIN_FIELD`]).
+    #[serde(default)]
+    unencrypted: Option<String>,
 }
+
+/// The tick a whole restore from backups that aren't encrypted needs.
+pub(crate) const PLAIN_FIELD: &str = "unencrypted";
+/// Its words.
+pub(crate) const PLAIN_TICK: &str = "This backup isn\u{2019}t encrypted, so anyone who had the drive could have changed it. Restore it anyway. Melissa keeps the people, passwords and sign-ins she has now, and her AI provider settings.";
 
 /// Why a whole-device restore wasn't asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WholeRefused {
     Confirm,
+    Plain,
     Choose,
     Listing,
     NoState,
@@ -2427,8 +2458,9 @@ pub(crate) enum WholeRefused {
 }
 
 impl WholeRefused {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Confirm,
+        Self::Plain,
         Self::Choose,
         Self::Listing,
         Self::NoState,
@@ -2440,6 +2472,7 @@ impl WholeRefused {
     pub(crate) fn words(self) -> &'static str {
         match self {
             Self::Confirm => "Type RESTORE to confirm.",
+            Self::Plain => "This backup isn't encrypted. Tick the box to restore it anyway.",
             Self::Choose => "Choose a backup from the list.",
             Self::Listing => "Melissa is still reading the list of backups. Try again in a minute.",
             Self::NoState => {
@@ -2457,6 +2490,7 @@ impl WholeRefused {
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::Confirm => "confirm",
+            Self::Plain => "plain",
             Self::Choose => "choose",
             Self::Listing => "listing",
             Self::NoState => "no-state",
@@ -2468,15 +2502,21 @@ impl WholeRefused {
 }
 
 /// Why a whole-device restore can't be asked for now (Settings and the first-run page), or the
-/// backup to restore (`None`: the latest).
+/// request to send: the backup chosen ("latest" resolved by root's rule, [`latest_whole`], and
+/// sent as its time) and, for backups that aren't encrypted, the owner's tick.
 pub(crate) fn check_restore_all(
     f: &Facts,
     confirm: &str,
     at: &str,
+    plain_ok: bool,
     release: &str,
-) -> Result<Option<i64>, WholeRefused> {
+) -> Result<Request, WholeRefused> {
     if confirm.trim() != RESTORE_WORD {
         return Err(WholeRefused::Confirm);
+    }
+    let unencrypted = !f.status.encrypted;
+    if unencrypted && !plain_ok {
+        return Err(WholeRefused::Plain);
     }
     let at = parse_at(f, at).map_err(|()| WholeRefused::Choose)?;
     let run = f.run(at).ok_or(WholeRefused::Listing)?;
@@ -2489,7 +2529,10 @@ pub(crate) fn check_restore_all(
     if !f.backup_drive().is_some_and(|d| d.connected) || !f.set_up() {
         return Err(WholeRefused::Plug);
     }
-    Ok(at)
+    Ok(Request::RestoreAll {
+        at: Some(run.time),
+        unencrypted,
+    })
 }
 
 /// `POST /ui/settings/backups/restore-all` (`at`, `confirm` = RESTORE; password again): put the
@@ -2514,8 +2557,9 @@ pub(super) async fn restore_all(
     };
     let f = Facts::read(env);
     let release = ui.settings.parts().release.version.clone();
-    let at = match check_restore_all(&f, &form.confirm, &form.at, &release) {
-        Ok(at) => at,
+    let plain_ok = form.unencrypted.as_deref() == Some("on");
+    let request = match check_restore_all(&f, &form.confirm, &form.at, plain_ok, &release) {
+        Ok(r) => r,
         Err(why) => {
             return answer(
                 &ui,
@@ -2529,9 +2573,7 @@ pub(super) async fn restore_all(
             .await;
         }
     };
-    let flash = ask(&ui, &[Request::RestoreAll { at }])
-        .err()
-        .and_then(|()| failed_flash());
+    let flash = ask(&ui, &[request]).err().and_then(|()| failed_flash());
     answer(
         &ui,
         &headers,

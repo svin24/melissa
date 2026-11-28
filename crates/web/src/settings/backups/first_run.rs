@@ -33,11 +33,11 @@ use serde::Deserialize;
 use super::{
     ask, check_restore_all, drive_name, list_if_missing, moment, rescan_if_old, run_facts,
     size_words, use_drive, whole_refusal, whole_restoring, BackupEnv, DriveRefused, Facts,
-    WholeRefused, RESTORE_SHOWN_SECS, RESTORE_WORD,
+    WholeRefused, PLAIN_FIELD, PLAIN_TICK, RESTORE_SHOWN_SECS, RESTORE_WORD,
 };
 use crate::{
     components::{
-        busy_button, csrf_field, facts, link_button, live_region, notice, post_button,
+        busy_button, check_box, csrf_field, facts, link_button, live_region, notice, post_button,
         progress_bar, radio_list, setup_actions_with, setup_page, setup_submit, status_badge,
         text_field, text_field_checked, Btn, Glyph, Mark, PostAction, RadioRow, SetupActions, Tone,
     },
@@ -350,6 +350,7 @@ fn backup_step(
             disabled: !ok,
         })
         .collect();
+    let plain = !f.status.encrypted;
     let what: [(&str, Markup); 5] = [
         (
             "Comes back",
@@ -359,10 +360,17 @@ fn backup_step(
             "Apps",
             html! { "Afterwards: Melissa lists them and, once you say yes, installs each again with its data" },
         ),
-        (
-            "Sign in",
-            html! { "With the owner password from then: the backup\u{2019}s accounts replace the one you just made" },
-        ),
+        if plain {
+            (
+                "Sign in",
+                html! { "With the account you just made: from a backup that isn\u{2019}t encrypted, Melissa keeps this device\u{2019}s people, passwords and AI provider settings" },
+            )
+        } else {
+            (
+                "Sign in",
+                html! { "With the owner password from then: the backup\u{2019}s accounts replace the one you just made" },
+            )
+        },
         ("Tailscale", html! { "Needs signing in again" }),
         (
             "Kept",
@@ -378,6 +386,7 @@ fn backup_step(
                 (csrf_field())
                 (radio_list("at", "Backup", true, &rows))
                 (facts(&what))
+                @if plain { (check_box(PLAIN_FIELD, PLAIN_TICK, true)) }
                 (text_field("confirm", &format!("Type {RESTORE_WORD} to confirm"), "", "", "text", None))
             }
         }
@@ -719,6 +728,9 @@ pub(crate) struct StartForm {
     at: String,
     #[serde(default)]
     confirm: String,
+    /// The tick for backups that aren't encrypted.
+    #[serde(default)]
+    unencrypted: Option<String>,
 }
 
 /// `POST /ui/setup/restore/start` (`at`, `confirm` = RESTORE): restore the whole device from
@@ -733,11 +745,12 @@ pub(crate) async fn start(State(ui): State<Ui>, Form(form): Form<StartForm>) -> 
         return back(Some(WholeRefused::Choose.code()));
     }
     let release = ui.settings.parts().release.version.clone();
-    let at = match check_restore_all(&f, &form.confirm, &form.at, &release) {
-        Ok(at) => at,
+    let plain_ok = form.unencrypted.as_deref() == Some("on");
+    let request = match check_restore_all(&f, &form.confirm, &form.at, plain_ok, &release) {
+        Ok(r) => r,
         Err(why) => return back(Some(why.code())),
     };
-    match ask(&ui, &[Request::RestoreAll { at }]) {
+    match ask(&ui, &[request]) {
         Ok(()) => back(None),
         Err(()) => back(Some("failed")),
     }

@@ -2255,3 +2255,13 @@ everywhere modern hardware is"); nothing else. Why: "modern Linux devices with m
   yes. Alternatives: root renders and applies the apps itself (a second deploy path in root), the owner
   installs each app again by hand (the previous state), a confirmation per app (many prompts for one decision).
   PLAN question 113 (d).
+- **2026-11-28 — A drive never lowers a device's security on restore.** The drive's marker is untrusted: adopt
+  refuses a typed key with an "unencrypted" marker and an unencrypted drive on a device set up with encryption,
+  and never deletes the key. A whole restore from unencrypted backups needs an explicit tick and leaves out
+  `auth/` and `providers.toml` (the owner keeps their current sign-in); restored state is staged, checked and
+  normalised (owners, modes, no setuid/setgid, no links) before anything stops. The re-install confirmation shows
+  each app's spec in a deploy confirmation's words, needs a per-app tick for isolation `standard` from
+  unencrypted backups, and deploys as the owner who confirmed. Why: an attacker with the drive could otherwise
+  plant their own accounts or a weaker app and have the owner install them with one click. Alternatives: refuse
+  unencrypted whole restores entirely (loses the only recovery path for owners who chose no encryption), trust
+  the marker (the review's finding). PLAN question 113 (e).

@@ -35,6 +35,11 @@ pub struct Reinstall {
     pub created: i64,
     /// The run the device was restored from: each app's data comes from it.
     pub time: i64,
+    /// The backups are encrypted. When they aren't (or it isn't said), anyone who had the drive
+    /// could have changed the specs: the server asks again for each app that would run without
+    /// gVisor.
+    #[serde(default)]
+    pub encrypted: bool,
     pub apps: Vec<ReinstallApp>,
     /// Apps of the run that can't be offered, with why (fixed words).
     #[serde(default)]
@@ -178,10 +183,15 @@ pub fn load_reinstall(dir: &Path) -> Result<Option<Reinstall>, BackupError> {
             ..l
         })
         .collect();
+    let encrypted = value
+        .get("encrypted")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     Ok(Some(Reinstall {
         format: REINSTALL_FORMAT,
         created,
         time,
+        encrypted,
         apps,
         left_out,
     }))
@@ -283,6 +293,7 @@ mod tests {
             format: 0,
             created: 9,
             time: 1000,
+            encrypted: true,
             apps: vec![ReinstallApp {
                 name: "notes".into(),
                 spec: SPEC.into(),

@@ -5,17 +5,26 @@
 //! (`running.step`) before it starts, so the page can follow while the server is down:
 //!
 //! 1. Checks, before anything stops: the run exists and has `item:state`; it was not made by a
-//!    newer Melissa than this one (an unknown release is allowed and noted in the report).
-//! 2. [`STEP_STOPPING`]: Tailscale logged out, the server, Tailscale and k3s stopped and k3s's
-//!    leftovers killed, as the factory reset does ([`melissa_settings::factory_reset`]).
-//! 3. [`STEP_STATE`]: [`Device::restore_state`] (replaced directories kept 7 days).
-//! 4. [`STEP_CLUSTER`]: k3s's directory moved aside as a 7-day safety copy, the cluster and
+//!    newer Melissa than this one (an unknown release is allowed and noted in the report);
+//!    backups that aren't encrypted need the owner's explicit yes (`restore-all-unencrypted`).
+//! 2. [`STEP_FETCHING`]: Melissa's state downloaded into staging and checked
+//!    ([`Device::stage_state`]), still before anything stops: a bad backup changes nothing.
+//! 3. [`STEP_STOPPING`]: the server and k3s stopped and k3s's leftovers killed, as the factory
+//!    reset does ([`melissa_settings::factory_reset`]). Tailscale keeps running for now.
+//! 4. [`STEP_STATE`]: [`Device::place_state`] (replaced directories kept 7 days; a part that
+//!    fails puts the earlier ones back). Only once the state is in place: Tailscale logged out
+//!    and stopped.
+//! 5. [`STEP_CLUSTER`]: k3s's directory moved aside as a 7-day safety copy, the cluster and
 //!    Tailscale identity removed ([`FRESH_CLUSTER_WIPE`]), k3s started.
-//! 5. [`STEP_STARTING`]: the server started (and Tailscale, if it ran). Whatever failed after
+//! 6. [`STEP_STARTING`]: the server started (and Tailscale, if it ran). Whatever failed after
 //!    the server was stopped, this step always runs.
-//! 6. `restoring app <name>` for each app of the run: restored from that run when it is
-//!    deployed again; an app that isn't (the fresh cluster has none) is reported as such.
-//! 7. [`STEP_DONE`].
+//! 7. `restoring app <name>` for each app of the run: restored from that run when it is
+//!    deployed; an app that isn't (the fresh cluster has none) is listed for the server to
+//!    offer re-installing (`reinstall.json`).
+//! 8. [`STEP_DONE`].
+//!
+//! From backups that aren't encrypted, the people, passwords and sessions and the AI provider
+//! settings are left out ([`crate::inventory::PLAIN_LEFT_OUT`]): this device keeps its own.
 //!
 //! A run killed in the middle leaves [`MARKER_FILE`]: the next start of the unit starts
 //! Melissa again and records the restore as cut short.
@@ -29,12 +38,12 @@ use melissa_settings::factory_reset::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{app_tag, fail, Device, FILES_TAG, STATE_TAG};
+use super::{app_tag, fail, Device, StagedState, FILES_TAG, STATE_TAG};
 use crate::{
     apps::{Cluster, EXPORT_FILE},
     at, fsutil,
     reinstall::{self, LeftOut, Reinstall, ReinstallApp, REINSTALL_FILE},
-    snapshots::{compare_versions, runs_of},
+    snapshots::{compare_versions, latest_whole, runs_of},
     status::{ItemResult, Report},
     BackupError,
 };
@@ -44,6 +53,7 @@ pub const K3S_DIR: &str = "/var/lib/rancher/k3s";
 /// `running.action` while it runs.
 pub const ACTION: &str = "restore-all";
 /// `running.step` values, in order (the page words them).
+pub const STEP_FETCHING: &str = "reading the backup";
 pub const STEP_STOPPING: &str = "stopping Melissa";
 pub const STEP_STATE: &str = "restoring Melissa's settings and data";
 pub const STEP_CLUSTER: &str = "starting a fresh cluster";
@@ -57,6 +67,9 @@ const TAILSCALE_UNIT: &str = "melissa-tailscaled.service";
 /// The report's words for an app the fresh cluster doesn't have yet.
 pub const NOT_INSTALLED: &str = "not installed on the fresh cluster: deploy it again from \
                                  its spec in the backup, then restore it from this backup";
+/// The refusal of a whole restore from backups that aren't encrypted, without the owner's yes.
+pub const PLAIN_NOT_CONFIRMED: &str = "these backups aren't encrypted, so anyone who had the \
+                                       drive could have changed them: confirm that first";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Marker {
@@ -69,13 +82,16 @@ struct Plan {
     time: i64,
     apps: Vec<String>,
     notes: Vec<String>,
+    /// The backups are encrypted (else the device keeps its sign-ins and providers).
+    encrypted: bool,
 }
 
 impl Device<'_> {
     /// Restore the whole device from the run at `at_time` (the latest with Melissa's state
-    /// when `None`). The report has one item per part (`item:state`, `cluster`, `start`,
+    /// when `None`, [`latest_whole`]). `unencrypted_ok`: the owner confirmed backups that
+    /// aren't encrypted. The report has one item per part (`item:state`, `cluster`, `start`,
     /// `app:<name>`).
-    pub fn restore_all(&self, at_time: Option<i64>, trigger: &str) -> Report {
+    pub fn restore_all(&self, at_time: Option<i64>, unencrypted_ok: bool, trigger: &str) -> Report {
         let started = crate::now();
         let mut report = Report {
             trigger: trigger.into(),
@@ -88,21 +104,34 @@ impl Device<'_> {
                 BackupError::Failed("this device's services can't be reached from here".into()),
             );
         };
-        let plan = match self.plan_restore_all(at_time) {
+        let plan = match self.plan_restore_all(at_time, unencrypted_ok) {
             Ok(p) => p,
             Err(e) => return fail(report, e),
         };
-        if let Err(e) = self.write_marker(started, plan.time) {
-            return fail(report, e);
-        }
         let say = |step: &str| {
             tracing::info!("backup: restore of the whole device: {step}");
             self.running(ACTION, started, step);
         };
+        // Downloaded and checked before anything stops.
+        say(STEP_FETCHING);
+        let staged = match self.stage_state(Some(plan.time), !plan.encrypted, &self.root) {
+            Ok(s) => s,
+            Err(e) => {
+                report
+                    .items
+                    .push(ItemResult::failed(STATE_TAG, e.to_string()));
+                return fail(report, e);
+            }
+        };
+        if let Err(e) = self.write_marker(started, plan.time) {
+            staged.clean();
+            return fail(report, e);
+        }
         let tailscale_ran = host.unit_active(TAILSCALE_UNIT);
 
         say(STEP_STOPPING);
-        let offline = self.restore_offline(host, &plan, &say, &mut report.items);
+        let offline = self.restore_offline(host, &plan, &staged, &say, &mut report.items);
+        staged.clean();
 
         // Whatever happened: Melissa runs again.
         say(STEP_STARTING);
@@ -139,8 +168,15 @@ impl Device<'_> {
         report
     }
 
-    fn plan_restore_all(&self, at_time: Option<i64>) -> Result<Plan, BackupError> {
+    fn plan_restore_all(
+        &self,
+        at_time: Option<i64>,
+        unencrypted_ok: bool,
+    ) -> Result<Plan, BackupError> {
         let config = self.config()?;
+        if !config.encrypted && !unencrypted_ok {
+            return Err(BackupError::Invalid(PLAIN_NOT_CONFIRMED.into()));
+        }
         let repo = self.open(&config)?;
         let runs = runs_of(&self.engine.snapshots(&repo, &[])?);
         let run = match at_time {
@@ -148,7 +184,7 @@ impl Device<'_> {
                 .into_iter()
                 .find(|r| r.time == t)
                 .ok_or_else(|| BackupError::Invalid(format!("there is no backup from {t}")))?,
-            None => runs.into_iter().find(|r| r.state).ok_or_else(|| {
+            None => latest_whole(&runs).cloned().ok_or_else(|| {
                 BackupError::Invalid(
                     "there is no backup of Melissa's settings and data to restore".into(),
                 )
@@ -189,31 +225,50 @@ impl Device<'_> {
             .map(|a| a.name)
             .filter(|a| valid_app_name(a))
             .collect();
+        if !config.encrypted {
+            notes.push(
+                "the backups aren't encrypted: this device kept its people, passwords and \
+                 AI provider settings"
+                    .into(),
+            );
+        }
         Ok(Plan {
             time: run.time,
             apps,
             notes,
+            encrypted: config.encrypted,
         })
     }
 
-    /// Steps 2 to 4 (the server is down meanwhile).
+    /// Steps 3 to 5 (the server is down meanwhile).
     fn restore_offline(
         &self,
         host: &dyn Host,
         plan: &Plan,
+        staged: &StagedState,
         say: &dyn Fn(&str),
         items: &mut Vec<ItemResult>,
     ) -> Result<(), BackupError> {
-        if let Err(e) = host.tailscale_logout() {
-            tracing::warn!("backup: Tailscale not logged out: {e}");
-        }
-        host.stop_units(RESTORE_STOP)
+        // Tailscale keeps running (and signed in) until the restored state is in place.
+        let first: Vec<&str> = RESTORE_STOP
+            .iter()
+            .copied()
+            .filter(|u| *u != TAILSCALE_UNIT)
+            .collect();
+        host.stop_units(&first)
             .map_err(|e| BackupError::Failed(format!("stopping Melissa: {e}")))?;
         kill_leftovers(host);
 
         say(STEP_STATE);
-        match self.restore_state(Some(plan.time), &self.root) {
+        match self.place_state(staged, &self.root) {
             Ok(_) => {
+                if let Err(e) = host.tailscale_logout() {
+                    tracing::warn!("backup: Tailscale not logged out: {e}");
+                }
+                if RESTORE_STOP.contains(&TAILSCALE_UNIT) {
+                    host.stop_units(&[TAILSCALE_UNIT])
+                        .map_err(|e| BackupError::Failed(format!("stopping Tailscale: {e}")))?;
+                }
                 let mut notes = plan.notes.clone();
                 notes.push(format!(
                     "the replaced data is kept for {} days next to it",
@@ -298,6 +353,7 @@ impl Device<'_> {
         let mut list = Reinstall {
             created: crate::now(),
             time: plan.time,
+            encrypted: plan.encrypted,
             ..Reinstall::default()
         };
         for app in &plan.apps {

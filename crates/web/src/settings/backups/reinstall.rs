@@ -4,17 +4,27 @@
 //! Root checks each backed-up app's saved settings (`app.json`: strict parse, names and paths,
 //! the spec) and writes the checked list to its status directory
 //! (`melissa_backup::reinstall`). Here the owner sees ONE confirmation for the whole list, with
-//! the password again (the route is sensitive, `crate::auth::sensitive`). On yes each app goes
-//! through the normal deploy path ([`AppReinstall`], the server's `melissa_cluster::Reinstaller`:
-//! the spec's checks, isolation and gVisor, ports, the disk check), Melissa waits until its
-//! volumes are bound, then asks root for `restore-<app>@<t>` and waits for its outcome. One app
-//! after another; a failure on one never stops the others; every outcome is shown.
+//! the password again (the route is sensitive, `crate::auth::sensitive`) and RESTORE typed. It
+//! shows each app's spec in the words a normal deploy confirmation uses
+//! ([`melissa_appspec::AppSpec::summary`]: images, ports reachable from the network, storage,
+//! what it may reach, its isolation, its backup and the command a restore runs in it). From
+//! backups that aren't encrypted, an app that would run without gVisor (isolation `standard`)
+//! needs its own tick too; one without it is left out.
+//!
+//! On yes each app goes through the normal deploy path ([`AppReinstall`], the server's
+//! `melissa_cluster::Reinstaller`: the spec's checks, isolation and gVisor, ports, the disk
+//! check), as the owner who confirmed; Melissa waits until its volumes are bound, then asks
+//! root for `restore-<app>@<t>` (whose dump goes through the restore command of the spec just
+//! shown and deployed) and waits for its outcome. One app after another; a failure on one
+//! never stops the others; every outcome is shown.
 //!
 //! The person an app was installed for comes from the backup only when that person exists
-//! after the restore, otherwise the owner; its agent only when that agent exists (the deploy
-//! path checks it; otherwise the workspace is the owner's).
+//! after the restore, otherwise the owner: it only sets the ownership annotation, never who
+//! deploys. Its agent is kept only when that agent exists (otherwise the workspace is the
+//! owner's).
 
 use std::{
+    collections::HashMap,
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -22,24 +32,29 @@ use std::{
 };
 
 use axum::{
-    extract::{Query, State},
+    extract::{Form, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use melissa_appspec::valid_app_name;
-use melissa_backup::{reinstall::load_reinstall, request::Request};
+use melissa_appspec::{valid_app_name, AppSpec, Isolation};
+use melissa_backup::{
+    reinstall::{load_reinstall, ReinstallApp},
+    request::Request,
+};
 use serde::Deserialize;
 
-use super::{busy_flash, no_store, BackupEnv, Facts};
+use super::{busy_flash, no_store, BackupEnv, Facts, RESTORE_WORD};
 use crate::{
     components::Tone,
     is_htmx,
-    settings::backup_pages::{self as bp, ReinstallRow, ReinstallView},
+    settings::backup_pages::{self as bp, ReinstallConfirm, ReinstallRow, ReinstallView},
     ui::Ui,
 };
 
 /// The list is offered this long after the whole restore wrote it.
 const SHOWN_SECS: i64 = 7 * 86_400;
+/// The tick for an app that would run without gVisor, from backups that aren't encrypted.
+const ALLOW_PREFIX: &str = "standard-";
 
 /// What [`AppReinstall`] returns: errors are for the log only (never shown).
 pub type ReinstallFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
@@ -50,13 +65,15 @@ pub trait AppReinstall: Send + Sync {
     fn installed<'a>(&'a self, app: &'a str) -> ReinstallFuture<'a, bool>;
     /// Are all of `app`'s volumes bound (a restore can find where their data goes)?
     fn volumes_ready<'a>(&'a self, app: &'a str) -> ReinstallFuture<'a, bool>;
-    /// Deploy `app` from `spec` as the owner; `agent` kept only when it exists. The person it
-    /// is for is the task-local `melissa_agent::PERSON_ID` (set by the caller).
+    /// Deploy `app` from `spec`, as the task-local `melissa_agent::PERSON_ID` (the owner who
+    /// confirmed; set by the caller). `agent` kept only when it exists; `installed_for` only
+    /// sets who it is for (the ownership annotation).
     fn reinstall<'a>(
         &'a self,
         app: &'a str,
         spec: &'a str,
         agent: Option<&'a str>,
+        installed_for: Option<&'a str>,
     ) -> ReinstallFuture<'a, ()>;
 }
 
@@ -115,12 +132,34 @@ impl Reinstalls {
         self
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Job>> {
+        self.job.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn job(&self) -> Option<Job> {
-        self.job.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.lock().clone()
+    }
+
+    /// Take the one job slot for `list`, before anything is awaited: a second confirmation
+    /// sent meanwhile (a double click, another tab) finds it taken. `None`: a job runs.
+    fn claim(&self, list: i64) -> Option<Claim<'_>> {
+        let mut job = self.lock();
+        if job.as_ref().is_some_and(|j| !j.done) {
+            return None;
+        }
+        let before = job.replace(Job {
+            list,
+            rows: Vec::new(),
+            done: false,
+        });
+        Some(Claim {
+            owner: self,
+            before: Some(before),
+        })
     }
 
     fn set(&self, i: usize, step: Step) {
-        if let Some(j) = self.job.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(j) = self.lock().as_mut() {
             if let Some(r) = j.rows.get_mut(i) {
                 r.1 = step;
             }
@@ -128,8 +167,32 @@ impl Reinstalls {
     }
 
     fn finish(&self) {
-        if let Some(j) = self.job.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(j) = self.lock().as_mut() {
             j.done = true;
+        }
+    }
+}
+
+/// The claimed job slot: given back as it was unless the job starts ([`Claim::start`]).
+struct Claim<'a> {
+    owner: &'a Reinstalls,
+    /// What was there before (`None` once started).
+    before: Option<Option<Job>>,
+}
+
+impl Claim<'_> {
+    fn start(mut self, rows: Vec<(String, Step)>) {
+        if let Some(j) = self.owner.lock().as_mut() {
+            j.rows = rows;
+        }
+        self.before = None;
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if let Some(before) = self.before.take() {
+            *self.owner.lock() = before;
         }
     }
 }
@@ -149,6 +212,8 @@ pub(crate) enum Step {
     Listed,
     /// Its saved settings didn't pass root's checks: never offered.
     LeftOut,
+    /// Would run without gVisor from backups that aren't encrypted, and wasn't ticked.
+    NotConfirmed,
     Waiting,
     Installing,
     Restoring,
@@ -171,6 +236,10 @@ impl Step {
             Self::LeftOut => (
                 "Its saved settings didn\u{2019}t pass Melissa\u{2019}s checks. Install it again from Apps.",
                 ("Can\u{2019}t re-install", Tone::Caution, false),
+            ),
+            Self::NotConfirmed => (
+                "Left out: it would run without the gVisor sandbox, and that wasn\u{2019}t confirmed. Install it again from Apps.",
+                ("Not installed", Tone::Caution, false),
             ),
             Self::Waiting => ("Next in line.", ("Waiting", Tone::Neutral, false)),
             Self::Installing => (
@@ -230,6 +299,17 @@ fn question(names: &[&str]) -> String {
     }
 }
 
+/// The spec in the words of a deploy confirmation (`deploy_app`'s card says the same).
+fn spec_words(spec: &AppSpec) -> String {
+    spec.summary().join("; ")
+}
+
+/// Would `app` run without gVisor, from backups that aren't encrypted? Then it needs its own
+/// tick.
+fn needs_tick(encrypted: bool, spec: &AppSpec) -> bool {
+    !encrypted && spec.isolation() == Isolation::Standard
+}
+
 /// The card, when a whole restore listed apps (`None`: nothing to show).
 pub(crate) async fn view(
     _ui: &Ui,
@@ -276,13 +356,16 @@ pub(crate) async fn view(
         return None;
     }
     let mut rows = Vec::new();
-    let mut pending: Vec<&str> = Vec::new();
+    let mut pending: Vec<(&ReinstallApp, AppSpec)> = Vec::new();
     let mut unreachable = false;
     for a in &list.apps {
+        let Ok(spec) = AppSpec::from_text(&a.spec) else {
+            continue;
+        };
         match apps.installed(&a.name).await {
             Ok(false) => {
-                pending.push(&a.name);
                 rows.push(Step::Listed.row(&a.name));
+                pending.push((a, spec));
             }
             Ok(true) => {}
             Err(e) => {
@@ -304,8 +387,29 @@ pub(crate) async fn view(
     } else {
         None
     };
+    let confirm = (blocked.is_none() && !pending.is_empty()).then(|| {
+        let names: Vec<&str> = pending.iter().map(|(a, _)| a.name.as_str()).collect();
+        ReinstallConfirm {
+            question: question(&names),
+            apps: pending
+                .iter()
+                .map(|(a, s)| (a.name.clone(), spec_words(s)))
+                .collect(),
+            allow: pending
+                .iter()
+                .filter(|(_, s)| needs_tick(list.encrypted, s))
+                .map(|(a, _)| {
+                    (
+                        format!("{ALLOW_PREFIX}{}", a.name),
+                        format!("Run {} without the gVisor sandbox", a.name),
+                    )
+                })
+                .collect(),
+            plain: !list.encrypted,
+        }
+    });
     Some(ReinstallView {
-        confirm: (blocked.is_none() && !pending.is_empty()).then(|| question(&pending)),
+        confirm,
         rows,
         action,
         blocked,
@@ -343,79 +447,110 @@ struct Item {
     name: String,
     spec: String,
     agent: Option<String>,
-    /// The person it is installed for: the backup's when that person exists, else the owner.
-    person: String,
+    /// Who it is for: the backup's person when they exist, else the owner. Only the
+    /// ownership annotation.
+    installed_for: String,
+    /// Left out: it would run without gVisor from unencrypted backups, and wasn't ticked.
+    unconfirmed: bool,
 }
 
-/// `POST /ui/settings/backups/reinstall?list=<created>` (owner, password again): re-install
-/// every listed app that is still missing, then restore its data, one after another.
+/// `POST /ui/settings/backups/reinstall?list=<created>` (owner, password again, RESTORE typed,
+/// a tick per app that would run without gVisor from unencrypted backups): re-install every
+/// listed app that is still missing, then restore its data, one after another.
 pub(crate) async fn start(
     State(ui): State<Ui>,
     headers: HeaderMap,
     Query(q): Query<StartQuery>,
+    Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let Some(env) = ui.settings.parts().backups.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let shown = &ui;
-    let refuse = |why: &'static str| async move { region(view(shown, env, Some(why)).await) };
     let Some(apps) = env.reinstalls.apps.clone() else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(owner) = crate::auth::signed_in().filter(|p| p.is_owner()) else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    let list = match load_reinstall(&env.status_dir) {
-        Ok(Some(l)) if l.created == q.list => l,
-        _ => return refuse("The list changed. Look at it again, then confirm.").await,
+    // The slot first, before anything is awaited: a second confirmation finds it taken.
+    let Some(claim) = env.reinstalls.claim(q.list) else {
+        return region(view(&ui, env, Some("Melissa is re-installing apps already.")).await);
     };
-    if env.reinstalls.job().is_some_and(|j| !j.done) {
-        return refuse("Melissa is re-installing apps already.").await;
-    }
-    if busy_flash(&Facts::read(env)).is_some() {
-        return refuse("Melissa is backing up or restoring. Try again when it\u{2019}s done.")
-            .await;
-    }
-    let mut items = Vec::new();
-    for a in list.apps {
-        match apps.installed(&a.name).await {
-            Ok(false) => {}
-            Ok(true) => continue,
-            Err(e) => {
-                tracing::warn!(app = %a.name, "backup: is it installed: {e}");
-                return refuse("Melissa can\u{2019}t reach the apps\u{2019} cluster yet. Try again in a minute.").await;
-            }
+    let refused = |why: &'static str| why;
+    let checked = async {
+        if form.get("confirm").map(|c| c.trim()) != Some(RESTORE_WORD) {
+            return Err(refused("Type RESTORE to confirm."));
         }
-        let person = a
-            .installed_for
-            .filter(|id| ui.auth.person(id).is_some())
-            .unwrap_or_else(|| owner.id.clone());
-        items.push(Item {
-            name: a.name,
-            spec: a.spec,
-            agent: a.agent,
-            person,
-        });
-    }
-    if items.is_empty() {
-        return refuse("Every app from the list is installed already.").await;
-    }
-    {
-        let mut job = env.reinstalls.job.lock().unwrap_or_else(|e| e.into_inner());
-        *job = Some(Job {
-            list: list.created,
-            rows: items
-                .iter()
-                .map(|i| (i.name.clone(), Step::Waiting))
-                .collect(),
-            done: false,
-        });
-    }
+        let list = match load_reinstall(&env.status_dir) {
+            Ok(Some(l)) if l.created == q.list => l,
+            _ => return Err(refused("The list changed. Look at it again, then confirm.")),
+        };
+        if busy_flash(&Facts::read(env)).is_some() {
+            return Err(refused(
+                "Melissa is backing up or restoring. Try again when it\u{2019}s done.",
+            ));
+        }
+        let mut items = Vec::new();
+        for a in list.apps {
+            let Ok(spec) = AppSpec::from_text(&a.spec) else {
+                continue;
+            };
+            match apps.installed(&a.name).await {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(e) => {
+                    tracing::warn!(app = %a.name, "backup: is it installed: {e}");
+                    return Err(refused(
+                        "Melissa can\u{2019}t reach the apps\u{2019} cluster yet. Try again in a minute.",
+                    ));
+                }
+            }
+            let ticked = form
+                .get(&format!("{ALLOW_PREFIX}{}", a.name))
+                .is_some_and(|v| v == "on");
+            let installed_for = a
+                .installed_for
+                .filter(|id| ui.auth.person(id).is_some())
+                .unwrap_or_else(|| owner.id.clone());
+            items.push(Item {
+                unconfirmed: needs_tick(list.encrypted, &spec) && !ticked,
+                name: a.name,
+                spec: a.spec,
+                agent: a.agent,
+                installed_for,
+            });
+        }
+        if items.is_empty() {
+            return Err(refused("Every app from the list is installed already."));
+        }
+        Ok((list.time, items))
+    };
+    let (time, items) = match checked.await {
+        Ok(v) => v,
+        Err(why) => {
+            // Given back before the card is drawn again.
+            drop(claim);
+            return region(view(&ui, env, Some(why)).await);
+        }
+    };
+    claim.start(
+        items
+            .iter()
+            .map(|i| {
+                let s = if i.unconfirmed {
+                    Step::NotConfirmed
+                } else {
+                    Step::Waiting
+                };
+                (i.name.clone(), s)
+            })
+            .collect(),
+    );
     tracing::info!(
         apps = items.len(),
         "backup: re-installing the apps of a whole restore"
     );
-    tokio::spawn(run(env.clone(), apps, items, list.time));
+    tokio::spawn(run(env.clone(), apps, owner.id.clone(), items, time));
     let v = view(&ui, env, None).await;
     if is_htmx(&headers) {
         region(v)
@@ -424,11 +559,29 @@ pub(crate) async fn start(
     }
 }
 
-/// The job: each app in turn; a failure goes on to the next.
-async fn run(env: BackupEnv, apps: Arc<dyn AppReinstall>, items: Vec<Item>, time: i64) {
+/// The job: each app in turn, deployed as the owner who confirmed; a failure goes on to the
+/// next.
+async fn run(
+    env: BackupEnv,
+    apps: Arc<dyn AppReinstall>,
+    owner: String,
+    items: Vec<Item>,
+    time: i64,
+) {
     for (i, item) in items.iter().enumerate() {
+        if item.unconfirmed {
+            continue;
+        }
         env.reinstalls.set(i, Step::Installing);
-        let step = one(&env, &*apps, item, time, |s| env.reinstalls.set(i, s)).await;
+        let step = melissa_agent::PERSON_ID
+            .scope(
+                owner.clone(),
+                melissa_agent::PERSON_IS_OWNER.scope(
+                    true,
+                    one(&env, &*apps, item, time, |s| env.reinstalls.set(i, s)),
+                ),
+            )
+            .await;
         tracing::info!(app = %item.name, outcome = ?step, "backup: re-install");
         env.reinstalls.set(i, step);
     }
@@ -452,11 +605,15 @@ async fn one(
             return Step::NotInstalled;
         }
     }
-    let deploy = melissa_agent::PERSON_ID.scope(
-        item.person.clone(),
-        apps.reinstall(name, &item.spec, item.agent.as_deref()),
-    );
-    if let Err(e) = deploy.await {
+    let deployed = apps
+        .reinstall(
+            name,
+            &item.spec,
+            item.agent.as_deref(),
+            Some(&item.installed_for),
+        )
+        .await;
+    if let Err(e) = deployed {
         tracing::warn!(app = name, "backup: re-install: {e}");
         return Step::NotInstalled;
     }
@@ -525,5 +682,19 @@ mod tests {
             question(&["notes", "wiki"]),
             "Re-install these 2 apps: notes, wiki?"
         );
+    }
+
+    #[test]
+    fn the_job_slot_is_taken_once_and_given_back_when_refused() {
+        let r = Reinstalls::default();
+        let first = r.claim(1).unwrap();
+        assert!(r.claim(1).is_none(), "a second confirmation finds it taken");
+        drop(first);
+        assert!(r.job().is_none(), "given back as it was");
+        let c = r.claim(2).unwrap();
+        c.start(vec![("notes".into(), Step::Waiting)]);
+        assert!(r.claim(2).is_none());
+        r.finish();
+        assert!(r.claim(3).is_some(), "a finished job doesn't hold it");
     }
 }

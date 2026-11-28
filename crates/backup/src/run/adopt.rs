@@ -115,6 +115,16 @@ impl Device<'_> {
             }
             Err(e) => return failed(now, AdoptError::NotMelissa, e.to_string()),
         };
+        // A key typed for backups whose marker says they aren't encrypted: someone may have
+        // swapped the drive's contents. Never ignore the key and go on without encryption.
+        if !m.encrypted && req.key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+            return failed(
+                now,
+                AdoptError::NotMelissa,
+                "The backups on this drive aren't encrypted, but a recovery key was entered. \
+                 Melissa won't use them.",
+            );
+        }
         let mut wrong = self.wrong_keys(now);
         let key = if m.encrypted {
             if wrong.len() >= MAX_WRONG_KEYS {
