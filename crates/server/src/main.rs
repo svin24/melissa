@@ -473,6 +473,35 @@ async fn main() -> anyhow::Result<()> {
         node = tailscale.node_name(),
         "tailscale"
     );
+    // Needs attention (owner, 2026-11-28): dismissals and history in the state directory;
+    // the backups' status from the root unit's status file, the disk from drives.json or
+    // statvfs. The server's web router runs its check about once a minute.
+    let attention = melissa_web::Attention::open(
+        dirs.state.join("attention.json"),
+        melissa_web::Sources {
+            backup: Some(Arc::new(backup::attention_facts)),
+            disk: Some(melissa_settings::disk::DiskProbe::system()),
+        },
+    );
+    // deploy_app refuses, before asking, an install that would fill the system disk
+    // (drives.json from the host helper, else statvfs on k3s's data directory); the owner
+    // sees "<app> didn't install" in Needs attention.
+    let mut disk_check = melissa_cluster::DiskCheck::system();
+    disk_check.on_refused = Some({
+        let attention = attention.clone();
+        Arc::new(move |r: &melissa_cluster::SpaceRefusal| {
+            attention.install_refused(
+                &melissa_web::InstallRefused {
+                    app: r.app.clone(),
+                    needed: r.needed,
+                    free: r.free,
+                    total: r.total,
+                    drive: r.drive.clone(),
+                },
+                melissa_web::attention::now_secs(),
+            );
+        })
+    });
     let app_settings = AppSettings {
         domain: config.apps.domain.clone(),
         addresses: config.apps.addresses.clone(),
@@ -487,9 +516,7 @@ async fn main() -> anyhow::Result<()> {
         tailscale: Some(tailscale.clone()),
         // Fingerprints of generated app secrets, so app output can hide them (0600 files).
         secret_prints: Some(SecretPrints::in_dir(dirs.state.join("app-secret-prints"))),
-        // deploy_app refuses, before asking, an install that would fill the system disk
-        // (drives.json from the host helper, else statvfs on k3s's data directory).
-        disk: Some(melissa_cluster::DiskCheck::system()),
+        disk: Some(disk_check),
     };
     tools.extend(app_tools(app_settings.clone(), Some(apps.clone())));
     tools.extend(network_tools(
@@ -529,6 +556,7 @@ async fn main() -> anyhow::Result<()> {
                 tailscale,
                 setup_passwords,
                 kubeconfigs,
+                attention,
                 providers: ProviderSetup {
                     path: providers_path,
                     file: provider_file,
@@ -552,6 +580,8 @@ struct Startup {
     setup_passwords: Arc<dyn melissa_web::SetupPasswords>,
     /// Where the lead agent looks for cluster credentials (any present = k3s is there).
     kubeconfigs: Vec<PathBuf>,
+    /// Needs attention's store (the deploy check records refused installs in it).
+    attention: melissa_web::Attention,
     providers: ProviderSetup,
 }
 
@@ -1140,6 +1170,7 @@ async fn serve(
         )),
         // First-run setup after the claim (device name, provider, model, extras).
         onboarding: true,
+        attention: start.attention,
     });
     let app = melissa_web::router_with_settings(board, mcp, lead.clone(), settings, auth);
     // The host's CLI (`chat`, `ask`, `confirm`, ...) talks over a local socket that only root

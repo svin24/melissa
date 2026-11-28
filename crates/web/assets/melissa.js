@@ -2243,7 +2243,7 @@
   // extension closes their EventSource); the new chat opens its own. What doesn't come back as
   // a part of a page (an error, a redirect to sign in, another kind of page) loads as a whole
   // page. Without script every link is a plain page load.
-  var PAGE_PATHS = /^\/(chat|approvals|chats(\/\d+)?|agents\/[^/?#]+)?(\?|$)/;
+  var PAGE_PATHS = /^\/(chat|approvals|attention|chats(\/\d+)?|agents\/[^/?#]+)?(\?|$)/;
 
   function here() {
     return window.location.pathname + window.location.search;

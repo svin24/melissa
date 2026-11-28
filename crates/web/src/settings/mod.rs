@@ -206,6 +206,8 @@ pub struct SettingsParts {
     /// First-run setup sends the owner through its steps (`setup.rs`); off in routers built
     /// for tests, which open the chat directly.
     pub onboarding: bool,
+    /// Needs attention: its store and where it looks (`crate::attention`).
+    pub attention: crate::attention::Attention,
 }
 
 /// The Settings context. Cheap to clone.
@@ -267,7 +269,28 @@ impl Settings {
             tailscale: None,
             factory_reset: None,
             onboarding: false,
+            attention: crate::attention::Attention::in_memory(crate::attention::Sources::none()),
         })
+    }
+
+    /// Needs attention's store.
+    pub(crate) fn attention(&self) -> &crate::attention::Attention {
+        &self.inner.parts.attention
+    }
+
+    /// What the host's update helper reports now.
+    pub(crate) fn update_state(&self) -> melissa_settings::updates::UpdateState {
+        self.inner.parts.updates.state()
+    }
+
+    /// The provider (Settings → Providers' id) of a backend.
+    pub(crate) fn provider_of(&self, backend: &str) -> Option<String> {
+        self.inner
+            .parts
+            .backends
+            .iter()
+            .find(|b| b.name == backend)
+            .map(|b| b.provider.clone())
     }
 
     /// The setup password card's server side, if this device has a cluster.

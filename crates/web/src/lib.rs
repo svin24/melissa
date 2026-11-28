@@ -8,6 +8,7 @@ mod agents;
 mod api;
 mod app_list;
 mod apps;
+pub mod attention;
 pub mod auth;
 pub mod components;
 mod details;
@@ -49,6 +50,7 @@ use melissa_agent::{
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 
+pub use attention::{Attention, BackupFacts, BackupRun, InstallRefused, Sources};
 pub use auth::{bind_host, pages::log_setup_code, serve_host, Auth, Gate, Viewer};
 pub use axum::Router;
 pub use front::{serve, Front};
@@ -127,6 +129,10 @@ pub fn router_with_settings(
     )
     .with_board(board.clone())
     .with_auth(auth.clone());
+    // Needs attention's periodic check (the server's store only; not in tests).
+    if ui.settings.attention().watching() {
+        attention::watch(ui.clone());
+    }
     let gate = Gate::new(auth);
     let app = ui_routes(board, Some(ui.clone()))
         .merge(ui::routes(ui.clone()))
@@ -630,6 +636,7 @@ mod tests {
 
         mod about;
         mod apps;
+        mod attention;
         mod auth;
         mod details;
         mod mobile;
@@ -986,6 +993,8 @@ mod tests {
             tailscale: Option<melissa_settings::tailscale::TailscaleControl>,
             /// First-run setup on (its own tests; the others open the chat directly).
             onboarding: bool,
+            /// Needs attention (in memory; its tests give it sources).
+            attention: crate::attention::Attention,
         }
 
         impl SettingsFixture {
@@ -1008,6 +1017,9 @@ mod tests {
                     setup: None,
                     tailscale: None,
                     onboarding: false,
+                    attention: crate::attention::Attention::in_memory(
+                        crate::attention::Sources::none(),
+                    ),
                 }
             }
 
@@ -1136,6 +1148,7 @@ mod tests {
                         Some(melissa_agent::AuditLog::new(self.dir.join("audit.jsonl"))),
                     )),
                     onboarding: self.onboarding,
+                    attention: self.attention.clone(),
                 })
             }
 

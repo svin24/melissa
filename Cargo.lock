@@ -1445,6 +1445,7 @@ dependencies = [
  "melissa-appspec",
  "melissa-auth",
  "melissa-settings",
+ "melissa-statefile",
  "melissa-voice",
  "pulldown-cmark",
  "rust-embed",

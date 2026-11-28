@@ -585,12 +585,13 @@ pub fn update_tab_state(update: &UpdateHint, oob: bool) -> Markup {
     }
 }
 
-/// The sections bar at the bottom of the sidebar: Settings, Apps, Usage and resources, and
-/// Updates (with a dot when one is available). One bar for every width: above 760px small
-/// muted icons with Updates alone on the right (the words are for screen readers); on the
-/// phone's agent list a tab bar with the words under the icons (CSS). The links open the
-/// panels (melissa.js); without script they are pages.
-pub fn section_bar(current: Nav, update: &UpdateHint) -> Markup {
+/// The sections bar at the bottom of the sidebar: the status item (Needs attention, owner
+/// 2026-11-28), Settings, Apps, Usage and resources, and Updates (with a dot when one is
+/// available). One bar for every width: above 760px small muted icons with Updates alone on
+/// the right (the words are for screen readers); on the phone's agent list a tab bar with the
+/// words under the icons (CSS). The links open the panels (melissa.js); without script they
+/// are pages.
+pub fn section_bar(current: Nav, update: &UpdateHint, status: &super::StatusHint) -> Markup {
     let tab = |href: &str, label: &str, title: &str, icon: Glyph, here: bool| {
         html! {
             a.tab href=(href) title=(title) aria-current=[here.then_some("page")] {
@@ -601,6 +602,7 @@ pub fn section_bar(current: Nav, update: &UpdateHint) -> Markup {
     };
     html! {
         nav.tab-bar aria-label="Sections" {
+            (super::status_tab(status, current == Nav::Attention, false))
             (tab("/settings", "Settings", "Settings", Glyph::Gear, current == Nav::Settings))
             (tab("/cluster", "Apps", "Apps", Glyph::Hexagon, current == Nav::Cluster))
             (tab("/usage", "Usage", "Usage and resources", Glyph::Chart, current == Nav::Usage))
@@ -727,12 +729,12 @@ mod tests {
 
     #[test]
     fn the_current_panel_is_marked_in_the_sections_bar() {
-        let html = section_bar(Nav::Usage, &UpdateHint::NONE).into_string();
+        let html = section_bar(Nav::Usage, &UpdateHint::NONE, &Default::default()).into_string();
         assert!(
             html.contains("href=\"/usage\" title=\"Usage and resources\" aria-current=\"page\"")
         );
         assert!(!html.contains("href=\"/settings\" title=\"Settings\" aria-current"));
-        let html = section_bar(Nav::Settings, &UpdateHint::NONE).into_string();
+        let html = section_bar(Nav::Settings, &UpdateHint::NONE, &Default::default()).into_string();
         assert!(html.contains("href=\"/settings\" title=\"Settings\" aria-current=\"page\""));
     }
 

@@ -1895,6 +1895,50 @@ details.menu-confirm > summary::-webkit-details-marker {
   box-shadow: 0 0 0 2px var(--color-bg-surface);
 }
 
+/* The status item (Needs attention, owner 2026-11-28; Penpot "Draft — Needs attention &
+   alerts" board B): first in the bar. A grey dot when nothing is open; with open items the
+   dot and the count on a soft fill, honey for warnings, red (caution) when something is
+   broken. The words (title, visually hidden text) carry the meaning. */
+.tab-status {
+  width: auto;
+  min-width: var(--button-height-md);
+  padding-inline: var(--space-2);
+}
+
+.status-mark {
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.tab-status .dot {
+  width: var(--space-2);
+  height: var(--space-2);
+}
+
+.status-count {
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-strong);
+  line-height: 1;
+}
+
+.tab-status[data-status="warn"] {
+  background: var(--color-attention-soft);
+  color: var(--color-attention-text);
+}
+
+.tab-status[data-status="warn"] .dot {
+  background: var(--color-attention-fg);
+}
+
+.tab-status[data-status="broken"] {
+  background: var(--color-caution-soft);
+  color: var(--color-caution-text);
+}
+
+.tab-status[data-status="broken"] .dot {
+  background: var(--color-caution-text);
+}
+
 /* Wider than a phone the words are for screen readers only. */
 @media (min-width: 761px) {
   .tab-label {
@@ -5195,6 +5239,61 @@ main:empty {
   display: none;
 }
 
+/* Needs attention's rows: a setting row with a mark in front (red when broken, honey for a
+   warning, the asking agent for an approval). Under the text on a phone, the action keeps
+   to the text's edge. */
+.attention-page .setting-group + .setting-group,
+.attention-page .setting-group + .disclosure {
+  margin-top: var(--space-4);
+}
+
+.attention-mark {
+  flex: none;
+  display: inline-flex;
+  align-self: center;
+}
+
+.attention-mark .glyph {
+  width: var(--size-icon-sm);
+  height: var(--size-icon-sm);
+}
+
+.attention-row[data-status="broken"] .attention-mark {
+  color: var(--color-caution-text);
+}
+
+.attention-row[data-status="warn"] .attention-mark {
+  color: var(--color-attention-fg);
+}
+
+.attention-row {
+  column-gap: var(--space-3);
+}
+
+.attention-history {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: var(--space-1);
+}
+
+@media (max-width: 760px) {
+  .attention-row .attention-mark {
+    align-self: flex-start;
+    margin-top: var(--space-2);
+  }
+
+  .attention-row .setting-text {
+    flex-basis: calc(100% - var(--size-icon-sm) - var(--space-3));
+  }
+
+  .attention-row .setting-control {
+    margin-left: calc(var(--size-icon-sm) + var(--space-3));
+    justify-content: flex-start;
+  }
+}
+
 .setting-control .toggle,
 .setting-control form {
   margin: 0;
@@ -7220,7 +7319,7 @@ ol.steps > li::marker {
     bottom: 0;
     z-index: 20;
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     align-items: stretch;
     gap: 0;
     padding: 0.25rem calc(0.5rem + env(safe-area-inset-right)) calc(0.25rem + env(safe-area-inset-bottom))
@@ -7260,6 +7359,17 @@ ol.steps > li::marker {
   .tab .update-dot {
     top: -2px;
     right: -4px;
+  }
+
+  /* The status item as the first tab: the dot and count above the word, no fill. */
+  .tab-status,
+  .tab-status[data-status] {
+    padding-inline: 0;
+    background: none;
+  }
+
+  .status-mark {
+    min-height: var(--size-icon-md);
   }
 
   /* --- A chat (and every other page): no sidebar, a back button in the header. --- */
