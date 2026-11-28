@@ -156,6 +156,14 @@ const OWNER_PREFIXES: &[&str] = &[
     "/settings/reset",
     "/ui/settings/reset",
     "/api/settings/reset",
+    // Backups: the recovery key, the drive, restores (the owner's alone, not admins').
+    "/settings/backups",
+    "/ui/settings/backups",
+    // Restoring the whole device on first run.
+    "/setup/restore",
+    "/ui/setup/restore",
+    // Plan usage (the providers' usage with the agents' sign-ins) and what agents said to
+    // each other are the owner's and admins' (Need::Manager): not on a member's list.
 ];
 
 /// What `path` needs. Members get only what [`member_path`] names; everything else is the
@@ -199,6 +207,9 @@ pub(crate) fn member_path<'a>(method: &Method, path: &'a str) -> Option<MemberPa
             true,
             [""] | ["chat"] | ["settings"] | ["settings", "account"] | ["settings", "about"],
         ) => free,
+        // Settings → Help: a member's view (topics only; checks and diagnostics are the
+        // owner's, refused in the handler).
+        (true, ["settings", "help"] | ["ui", "settings", "help"]) => free,
         (_, ["ui", "account", ..]) | (_, ["ui", "push", ..]) | (false, ["logout"]) => free,
         (_, ["reauth"]) => free,
         // Voice input in the composer.
@@ -286,6 +297,16 @@ pub(crate) fn sensitive(method: &Method, path: &str) -> bool {
             "/api/people",
             "/ui/settings/reset",
             "/api/settings/reset",
+            // Restoring replaces an app's data, or the whole device's.
+            "/ui/settings/backups/restore",
+            "/ui/settings/backups/restore-all",
+            // Re-installing a whole restore's apps (one confirmation for the list).
+            "/ui/settings/backups/reinstall",
+            // The first-run restore: the recovery key typed in, the whole device replaced.
+            "/ui/setup/restore",
+            // The recovery key opens every backup: shown, copied or downloaded only after the
+            // password again.
+            "/ui/settings/backups/recovery-key",
         ]
         .iter()
         .any(|p| under(path, p))

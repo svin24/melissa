@@ -671,7 +671,7 @@ pub(crate) fn backup_items(b: &BackupFacts, now: u64) -> Vec<Item> {
 }
 
 /// "today", "yesterday", "9 days ago".
-fn days_ago(now: u64, at: u64) -> String {
+pub(crate) fn days_ago(now: u64, at: u64) -> String {
     match now.saturating_sub(at) / 86_400 {
         0 => "today".into(),
         1 => "yesterday".into(),
@@ -778,7 +778,7 @@ pub(crate) fn signed_out_backend(
 }
 
 /// Who uses a signed-out provider: "Melissa", "Melissa and 2 helpers", "Research".
-fn who_words(lead: Option<&str>, helpers: &[String]) -> String {
+pub(crate) fn who_words(lead: Option<&str>, helpers: &[String]) -> String {
     match (lead, helpers) {
         (Some(l), []) => l.to_string(),
         (Some(l), [_]) => format!("{l} and 1 helper"),

@@ -34,6 +34,10 @@ base64 = "0.22"
 # DST-aware) on jiff time zones; maintained, and no chrono needed.
 croner = { version = "4", default-features = false, features = ["jiff"] }
 bytes = "1"
+# One pass over Melissa's own executable for Settings → Help's diagnostics (is a log message text
+# that ships in the binary, so it can't be anyone's data?). MIT OR Unlicense; already in the
+# build through regex, so no new crates.
+aho-corasick = "1"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 axum = "0.8"
 http-body-util = "0.1"
@@ -85,4 +89,12 @@ expect_used = "warn"
 opt-level = 3
 
 [profile.dev.package.blake2]
+opt-level = 3
+
+# The diagnostics' one pass over the executable (hundreds of MB unoptimised with debug info) takes
+# half a minute with an unoptimised searcher; well under a second optimised.
+[profile.dev.package.aho-corasick]
+opt-level = 3
+
+[profile.dev.package.memchr]
 opt-level = 3

@@ -230,5 +230,7 @@ pub fn read(path: &Path) -> Result<Option<Drives>, HostStatusError> {
     parse(&text).map(Some)
 }
 
+pub mod network;
+
 #[cfg(test)]
 mod tests;

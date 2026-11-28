@@ -1331,12 +1331,14 @@ dependencies = [
  "melissa-appspec",
  "melissa-cluster",
  "melissa-settings",
+ "melissa-version",
  "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1472,6 +1474,7 @@ dependencies = [
 name = "melissa-web"
 version = "0.0.2"
 dependencies = [
+ "aho-corasick",
  "axum",
  "base64 0.22.1",
  "futures",
@@ -1483,6 +1486,8 @@ dependencies = [
  "melissa-agent",
  "melissa-appspec",
  "melissa-auth",
+ "melissa-backup",
+ "melissa-hoststatus",
  "melissa-push",
  "melissa-settings",
  "melissa-statefile",
@@ -1496,6 +1501,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

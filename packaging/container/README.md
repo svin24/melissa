@@ -421,6 +421,13 @@ are never backed up):
 - `melissa-server backup adopt <dir>`: use backups already on a drive (asks for the key).
 - A restore keeps the data it replaced next to it as `<volume>.pre-restore-<UTC time>` for 7 days.
 
+### Network facts for Settings → Help (host side)
+`sudo /usr/local/libexec/melissa/melissa-host-update network` writes
+`/var/lib/melissa-container/status/network.json` (read inside at `/run/melissa-update/network.json`):
+`UI_BIND` and `UI_PORT` from `install.env`, whether firewalld runs and with `StrictForwardPorts`, and
+whether ufw is active. It only reads, never changes the firewall. It is written at every start and on the
+server's `network-check` request (Settings → Help, Check again).
+
 ### Backup drives (host side)
 The container never touches the host's devices; `melissa-host-update` (root on the host) does:
 - `sudo /usr/local/libexec/melissa/melissa-host-update drives` writes

@@ -4064,3 +4064,93 @@ async fn a_deploy_that_would_fill_the_disk_is_refused_before_asking() {
     assert!(fake.state().applied.is_empty(), "nothing applied");
     assert_eq!(*refused.lock().unwrap(), 1);
 }
+
+/// Reinstalling after a whole-device restore (PLAN Q113 (d)): deploy_app's own path as the
+/// owner; the backup's agent kept only when it exists; a bad spec, a deployed app or a full
+/// disk refused before anything is applied.
+#[tokio::test]
+async fn a_restored_app_is_deployed_again_through_the_deploy_path() {
+    use crate::render::{INSTALLED_FOR_ANNOTATION, OWNER_AGENT_LABEL};
+    let spec = minecraft().to_string();
+    // The agent from the backup exists: the workspace is its again. The owner deploys (the
+    // requester); the backup's person is only who it is for.
+    let fake = Arc::new(Fake::default());
+    let r = Reinstaller::new(settings(), Some(fake.clone()));
+    assert!(!r.installed("mc").await.unwrap());
+    melissa_agent::PERSON_ID
+        .scope(
+            "owner-1".to_string(),
+            r.reinstall("mc", &spec, Some(ADA), Some("member-2")),
+        )
+        .await
+        .unwrap();
+    assert!(!fake.state().applied.is_empty());
+    assert_eq!(ns_label(&fake, OWNER_AGENT_LABEL).as_deref(), Some(ADA));
+    assert_eq!(
+        ns_annotation(&fake, INSTALLED_FOR_ANNOTATION).as_deref(),
+        Some("member-2")
+    );
+    assert!(r.installed("mc").await.unwrap() || fake.state().deployment.is_some());
+    // Deployed already: refused, nothing more applied.
+    let before = fake.state().applied.len();
+    assert!(r.reinstall("mc", &spec, None, None).await.is_err());
+    assert_eq!(fake.state().applied.len(), before);
+
+    // An agent that doesn't exist after the restore: unassigned (the owner's); for the owner.
+    let fake = Arc::new(Fake::default());
+    let r = Reinstaller::new(settings(), Some(fake.clone()));
+    melissa_agent::PERSON_ID
+        .scope(
+            "owner-1".to_string(),
+            r.reinstall("mc", &spec, Some("gone-agent"), None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ns_label(&fake, OWNER_AGENT_LABEL), None);
+    assert_eq!(
+        ns_annotation(&fake, INSTALLED_FOR_ANNOTATION).as_deref(),
+        Some("owner-1")
+    );
+    // A person id that isn't one: refused.
+    let fake = Arc::new(Fake::default());
+    let r = Reinstaller::new(settings(), Some(fake.clone()));
+    assert!(r
+        .reinstall("mc", &spec, None, Some("<b>x</b>"))
+        .await
+        .is_err());
+    assert!(fake.state().applied.is_empty());
+
+    // A spec that isn't one, or a name that isn't: nothing applied.
+    let fake = Arc::new(Fake::default());
+    let r = Reinstaller::new(settings(), Some(fake.clone()));
+    assert!(r
+        .reinstall("mc", "{\"containers\": 5}", None, None)
+        .await
+        .is_err());
+    assert!(r.reinstall("../x", &spec, None, None).await.is_err());
+    assert!(fake.state().applied.is_empty());
+
+    // The disk check runs first.
+    use melissa_settings::disk::Space;
+    let gib = 1024 * 1024 * 1024;
+    let full = AppSettings {
+        disk: Some(crate::space::DiskCheck {
+            probe: Arc::new(move || {
+                (
+                    Some(Space {
+                        free: gib,
+                        total: 100 * gib,
+                    }),
+                    None,
+                )
+            }),
+            volume_exists: Arc::new(|_, _| false),
+            on_refused: None,
+        }),
+        ..settings()
+    };
+    let r = Reinstaller::new(full, Some(fake.clone()));
+    let err = r.reinstall("mc", &spec, None, None).await.unwrap_err();
+    assert!(err.contains("not enough space"), "{err}");
+    assert!(fake.state().applied.is_empty());
+}

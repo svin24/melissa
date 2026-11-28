@@ -847,6 +847,41 @@
     });
   });
 
+  // Copy diagnostics (Settings → Help): the text shown under "Show what's copied", exactly;
+  // the disclosure opens so the person sees what left, and "Copied" shows for a few seconds.
+  document.addEventListener("click", function (e) {
+    var button = e.target.closest ? e.target.closest(".copy-text") : null;
+    if (!button || !navigator.clipboard) {
+      return;
+    }
+    var from = document.getElementById(button.dataset.copyFrom || "");
+    if (!from) {
+      return;
+    }
+    navigator.clipboard.writeText(from.textContent).then(function () {
+      var details = from.closest("details");
+      if (details) {
+        details.open = true;
+      }
+      var flag = button.parentElement && button.parentElement.querySelector(".copied-flag > span");
+      if (flag) {
+        flag.hidden = false;
+        setTimeout(function () {
+          flag.hidden = true;
+        }, 4000);
+      }
+    });
+  });
+
+  // A page marked `data-reload-on-back` (Settings → Backups) is loaded again when the browser
+  // brings it back from its back/forward cache: its state may have changed, and a revealed
+  // recovery key must not come back from memory.
+  window.addEventListener("pageshow", function (e) {
+    if (e.persisted && document.querySelector("[data-reload-on-back]")) {
+      window.location.reload();
+    }
+  });
+
   // Copy on a setup password card: the value comes from the server (POST, same origin,
   // no-store) straight into the clipboard; it never goes into the page. Safari wants the
   // clipboard write started inside the click, so a ClipboardItem takes the pending fetch.

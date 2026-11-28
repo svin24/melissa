@@ -59,6 +59,8 @@ pub enum Glyph {
     // Settings → About (2026-11-22).
     Info,
     Heart,
+    // Settings → Help (2026-11-28): a question mark in a circle.
+    Help,
 }
 
 pub fn glyph(g: Glyph) -> Markup {
@@ -140,6 +142,10 @@ pub fn glyph(g: Glyph) -> Markup {
                 Glyph::Info => {
                     circle cx="8" cy="8" r="6.25" {}
                     path d="M8 7.25v3.75M8 4.75v.01" {}
+                }
+                Glyph::Help => {
+                    circle cx="8" cy="8" r="6.25" {}
+                    path d="M6.25 6.4a1.75 1.75 0 1 1 2.6 1.53c-.55.3-.85.7-.85 1.27v.3M8 11.25v.01" {}
                 }
                 // Stroked in the rose identity colour wherever it shows (`.glyph .heart`).
                 Glyph::Heart => {

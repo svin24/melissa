@@ -60,6 +60,10 @@
 //! - `GET /settings/apps`; `POST /ui/settings/apps` (`open_to` = `this_device`, `tailnet` or
 //!   `home_network`): who may open the apps on this device, applied at once (`apps.rs`;
 //!   container install only, else the page says the host's firewall decides).
+//! - `GET /settings/backups[?drive=1]` (`backups.rs`, markup in `backup_pages.rs`): set up
+//!   (drive, encryption with the recovery key shown once, schedule), the status and Back up
+//!   now, the schedule, Restore one app (typed word RESTORE; password again). Only request
+//!   files for root's backup unit and the host helper, see `backups.rs` for the routes.
 //! - `GET /settings/tailscale` (`tailscale.rs`): Melissa's own Tailscale, off by default;
 //!   `GET /ui/settings/tailscale[?waiting=1]` the region (polled while starting; `waiting`:
 //!   204 while a sign-in page is open), `POST /ui/settings/tailscale/{enable|disable}`, and
@@ -77,6 +81,10 @@
 //! - `GET /settings/about` (`about.rs`): version, Melissa's public pages, Sponsor, her license and
 //!   the credits, for everyone signed in; `GET /settings/about/rust-crates` the Rust crates'
 //!   license report as plain text where the image ships one (else 404).
+//! - `GET /settings/help[?topic=<id>]` (`help.rs`): six common problems with what Melissa
+//!   checked and one action each, and Copy diagnostics (owner); members get three topics.
+//!   `GET /ui/settings/help` the region (polled while the checks run), `POST
+//!   /ui/settings/help/check` Check again.
 //! - `GET /settings/permissions`: the "Always allow" rules; `POST
 //!   /ui/settings/permissions/{id}/remove` removes one.
 //! - `POST /ui/settings/developer/bypass` (`enabled=on` or nothing): No permission prompts.
@@ -122,9 +130,12 @@ mod add_provider;
 pub(crate) mod agents;
 mod apply;
 mod apps;
+pub(crate) mod backup_pages;
+pub(crate) mod backups;
 mod developer;
 mod device;
 mod files;
+pub(crate) mod help;
 pub(crate) mod list;
 pub(crate) mod pages;
 mod permissions;
@@ -205,6 +216,9 @@ pub struct SettingsParts {
     pub tailscale: Option<melissa_settings::tailscale::TailscaleControl>,
     /// Factory reset (Settings → Reset); `None`: not on this install (no root unit).
     pub factory_reset: Option<melissa_settings::factory_reset::Requester>,
+    /// Backups (Settings → Backups): root's backup unit and the host's drives; `None`: not on
+    /// this install.
+    pub backups: Option<backups::BackupEnv>,
     /// First-run setup sends the owner through its steps (`setup.rs`); off in routers built
     /// for tests, which open the chat directly.
     pub onboarding: bool,
@@ -236,6 +250,8 @@ struct Inner {
     /// Counts saves in Settings: open chat pages check what they show against the settings
     /// when it moves (see [`Settings::changes`]).
     changes: tokio::sync::watch::Sender<u64>,
+    /// Settings → Help's last checks (`help.rs`).
+    help: help::Cache,
 }
 
 impl Settings {
@@ -249,6 +265,7 @@ impl Settings {
                 watching: Mutex::default(),
                 audited: Mutex::default(),
                 changes: tokio::sync::watch::Sender::new(0),
+                help: help::Cache::default(),
             }),
         }
     }
@@ -274,6 +291,7 @@ impl Settings {
             setup_passwords: None,
             tailscale: None,
             factory_reset: None,
+            backups: None,
             onboarding: false,
             attention: crate::attention::Attention::in_memory(crate::attention::Sources::none()),
             push: None,
@@ -293,6 +311,11 @@ impl Settings {
     /// Who can open each app.
     pub(crate) fn app_people(&self) -> &melissa_settings::app_people::AppPeople {
         &self.inner.parts.app_people
+    }
+
+    /// Settings → Help's last checks.
+    pub(crate) fn help_cache(&self) -> &help::Cache {
+        &self.inner.help
     }
 
     /// Needs attention's store.
@@ -551,6 +574,28 @@ pub(crate) fn ui_routes() -> Router<Ui> {
         .route("/ui/settings/schedules/wait", post(schedules::wait))
         .route(pages::APPS_URL, get(apps::page))
         .route("/ui/settings/apps", post(apps::save))
+        .route(backup_pages::BACKUPS_URL, get(backups::page))
+        .route("/ui/settings/backups", get(backups::region))
+        .route("/ui/settings/backups/scan", post(backups::scan))
+        .route("/ui/settings/backups/drive", post(backups::choose_drive))
+        .route("/ui/settings/backups/encryption", post(backups::encryption))
+        .route("/ui/settings/backups/setup", post(backups::setup))
+        .route(backup_pages::RESTORE_ALL_URL, post(backups::restore_all))
+        .route(backup_pages::REINSTALL_URL, post(backups::reinstall::start))
+        .route(
+            backup_pages::REINSTALL_REGION_URL,
+            get(backups::reinstall::poll),
+        )
+        .route(backup_pages::KEY_URL, post(backups::recovery_key))
+        .route(backup_pages::KEY_REVEAL_URL, post(backups::reveal_key))
+        .route(backup_pages::WITHDRAW_URL, post(backups::withdraw))
+        .route(backup_pages::CANCEL_DRIVE_URL, post(backups::cancel_drive))
+        .route("/ui/settings/backups/key-saved", post(backups::key_saved))
+        .route("/ui/settings/backups/start", post(backups::start))
+        .route("/ui/settings/backups/run", post(backups::run))
+        .route("/ui/settings/backups/when", post(backups::when))
+        .route("/ui/settings/backups/keep", post(backups::keep))
+        .route("/ui/settings/backups/restore", post(backups::restore))
         .route(pages::TAILSCALE_URL, get(tailscale::page))
         .route("/ui/settings/tailscale", get(tailscale::region))
         .route("/ui/settings/tailscale/enable", post(tailscale::enable))
@@ -586,6 +631,9 @@ pub(crate) fn ui_routes() -> Router<Ui> {
         .route(pages::TIME_FORMAT_URL, post(device::save_time_format))
         .route("/ui/settings/updates/{action}", post(updates::action))
         .route("/ui/settings/restart", post(updates::restart))
+        .route(help::HELP_URL, get(help::page))
+        .route(help::REGION_URL, get(help::region))
+        .route(help::CHECK_URL, post(help::check))
         .route(pages::ABOUT_URL, get(about::page))
         .route(pages::RUST_LICENSES_URL, get(about::rust_licenses))
         .route(pages::RESET_URL, get(reset::page))

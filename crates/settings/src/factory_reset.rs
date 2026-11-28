@@ -228,6 +228,65 @@ pub const BACKUP_ELSEWHERE: &[&str] = &[
     "/var/lib/melissa-container/backup-status",
 ];
 
+// --- a whole-device restore's fresh cluster (melissa_backup) ---------------------------------
+//
+// A restored device keeps its name and settings and gets a fresh cluster and Tailscale identity
+// (owner decision 2026-11-28, PLAN Q113a). The restore reuses the reset's stop, kill, unmount and
+// removal on these parts of [`WIPE`] and [`EMPTY`] (checked by the tests); k3s's own directory
+// (`/var/lib/rancher/k3s`) is moved aside by the restore as a 7-day safety copy instead.
+
+/// Removed for a fresh cluster and Tailscale identity.
+pub const FRESH_CLUSTER_WIPE: &[&str] = &[
+    "/var/lib/melissa-tailscale",
+    "/var/lib/melissa-container/cluster",
+    "/var/lib/rancher/k3s.single-node-backup",
+    "/var/lib/rancher/k3s.agent-backup",
+    "/run/melissa-cluster",
+    "/var/lib/kubelet",
+    "/var/lib/cni",
+    "/run/k3s",
+    "/var/lib/melissa-container/etc-melissa/cluster.toml",
+    "/var/lib/melissa-container/etc-melissa/cluster-join.token",
+    "/var/lib/melissa-container/etc-melissa/cluster-invitation.token",
+    "/var/lib/melissa-container/etc-melissa/cluster-request.json",
+    "/var/lib/melissa-container/etc-melissa/cluster-answer.json",
+];
+
+/// Emptied for a fresh cluster (the server's credentials for the old one).
+pub const FRESH_CLUSTER_EMPTY: &[&str] = &["/run/melissa-kube"];
+
+/// Stopped before a whole-device restore (as [`STOP`]).
+pub const RESTORE_STOP: &[&str] = STOP;
+
+/// Started for the fresh cluster, before the server (the rest of [`START`]).
+pub const CLUSTER_START: &[&str] = &[
+    "melissa-app-access.service",
+    "k3s.service",
+    "melissa-kubeconfig.service",
+];
+
+/// Remove (`whole`) or empty each of `targets` (constants such as [`FRESH_CLUSTER_WIPE`]) under
+/// `root`, as the reset does: mounts below are unmounted first, no symlink is followed, a target
+/// whose directory isn't where the list says is refused. Goes on past failures, reports them all.
+pub fn clear_targets(
+    root: &Path,
+    host: &dyn Host,
+    targets: &[&str],
+    whole: bool,
+) -> Result<(), ResetError> {
+    let mut problems = Vec::new();
+    for target in targets {
+        if let Err(e) = clear(root, host, target, whole) {
+            problems.push(format!("{target}: {e}"));
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(ResetError::Incomplete(problems.join("; ")))
+    }
+}
+
 /// What the owner reads before confirming (short; the page and the CLI use the same words).
 pub const ERASED: &str =
     "People, helpers, chats, files, apps and their data, provider sign-ins and keys, settings, logs";
@@ -726,7 +785,7 @@ fn clear(root: &Path, host: &dyn Host, target: &str, whole: bool) -> Result<(), 
 
 /// Unmount everything mounted at (when `including`) or below `path`, deepest first; fail if
 /// anything stays mounted there (removing would reach into another file system).
-pub(crate) fn unmount_below(host: &dyn Host, path: &Path, including: bool) -> Result<(), String> {
+pub fn unmount_below(host: &dyn Host, path: &Path, including: bool) -> Result<(), String> {
     let under = |mounts: Vec<PathBuf>| -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = mounts
             .into_iter()

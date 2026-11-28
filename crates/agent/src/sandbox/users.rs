@@ -478,16 +478,21 @@ impl Setup {
         let write = |name: &str, text: &str| -> io::Result<PathBuf> {
             use std::{
                 hash::{Hash, Hasher},
+                io::Write,
                 os::unix::fs::PermissionsExt,
             };
             let mut h = std::collections::hash_map::DefaultHasher::new();
             text.hash(&mut h);
             let path = self.dir.join(format!("{name}-{:016x}", h.finish()));
             if !path.exists() {
-                let tmp = path.with_extension("tmp");
-                std::fs::write(&tmp, text)?;
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
-                std::fs::rename(&tmp, &path)?;
+                // Other processes sharing this state dir (parallel escape tests; a server and a
+                // CLI) may write the same file at once: each through its own temporary file
+                // (one fixed `.tmp` name let one rename the other's away: NotFound). The mode is
+                // set on the file, not left to the umask.
+                melissa_statefile::write_atomic_with(&path, 0o644, |f| {
+                    f.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+                    f.write_all(text.as_bytes())
+                })?;
             }
             Ok(path)
         };
@@ -701,7 +706,8 @@ fn save_table(path: &Path, table: &Table) -> io::Result<()> {
 
 /// The state directory takes ACLs (a throw-away file, granted to an id of the range).
 fn acl_works(state: &Path, uid: u32) -> Result<(), String> {
-    let file = state.join(".agent-users-acl-check");
+    // Per process: another one sharing the state dir must not remove it mid-check.
+    let file = state.join(format!(".agent-users-acl-check.{}", std::process::id()));
     let _ = std::fs::remove_file(&file);
     let res = std::fs::write(&file, b"")
         .and_then(|()| acl::grant(&file, uid, R, Follow::No))

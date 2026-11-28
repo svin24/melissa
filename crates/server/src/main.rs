@@ -298,12 +298,18 @@ async fn main() -> anyhow::Result<()> {
         Command::Serve { demo: false } | Command::Tool { .. } => "info",
         _ => "warn",
     };
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level)),
-        )
-        .init();
+    // Warnings and errors are also kept in memory (the last 200, nowhere else) for Settings →
+    // Help's diagnostics, field by field: only allowed fields and fixed messages are copied.
+    {
+        use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+        tracing_subscriber::registry()
+            .with(
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level)),
+            )
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .with(melissa_web::diagnostics::log_tail().layer())
+            .init();
+    }
 
     let dirs = Dirs::from_env()?;
     // Only the daemon (and an offline tool run, which opens the same state) migrates: client
@@ -535,6 +541,10 @@ async fn main() -> anyhow::Result<()> {
     }
     // Who owns which workspace, for the scope check before every workspace-changing tool call; also
     // the list of workspaces and the reassign path.
+    // Re-installing a whole restore's apps through the deploy path (Settings → Backups).
+    let reinstall: Arc<dyn melissa_web::AppReinstall> = Arc::new(ServerReinstall(
+        melissa_cluster::Reinstaller::new(app_settings.clone(), Some(apps.clone())),
+    ));
     let workspaces = Arc::new(Workspaces::new(app_settings, Some(apps)));
     if matches!(command, Command::Serve { .. }) {
         tokio::spawn(relabel_old_namespaces(workspaces.clone()));
@@ -558,6 +568,7 @@ async fn main() -> anyhow::Result<()> {
                 setup_passwords,
                 kubeconfigs,
                 attention,
+                reinstall,
                 providers: ProviderSetup {
                     path: providers_path,
                     file: provider_file,
@@ -583,7 +594,30 @@ struct Startup {
     kubeconfigs: Vec<PathBuf>,
     /// Needs attention's store (the deploy check records refused installs in it).
     attention: melissa_web::Attention,
+    /// The deploy path for a whole restore's apps (PLAN Q113 (d)).
+    reinstall: Arc<dyn melissa_web::AppReinstall>,
     providers: ProviderSetup,
+}
+
+/// [`melissa_web::AppReinstall`] over the cluster's deploy path.
+struct ServerReinstall(melissa_cluster::Reinstaller);
+
+impl melissa_web::AppReinstall for ServerReinstall {
+    fn installed<'a>(&'a self, app: &'a str) -> melissa_web::ReinstallFuture<'a, bool> {
+        Box::pin(self.0.installed(app))
+    }
+    fn volumes_ready<'a>(&'a self, app: &'a str) -> melissa_web::ReinstallFuture<'a, bool> {
+        Box::pin(self.0.volumes_ready(app))
+    }
+    fn reinstall<'a>(
+        &'a self,
+        app: &'a str,
+        spec: &'a str,
+        agent: Option<&'a str>,
+        installed_for: Option<&'a str>,
+    ) -> melissa_web::ReinstallFuture<'a, ()> {
+        Box::pin(self.0.reinstall(app, spec, agent, installed_for))
+    }
 }
 
 /// The provider settings as loaded, for the Settings pages.
@@ -1174,6 +1208,9 @@ async fn serve(
         factory_reset: melissa_settings::factory_reset::Requester::system(Some(
             audit_for_auth.clone(),
         )),
+        // The container's root backup unit (Settings → Backups); elsewhere none.
+        backups: melissa_web::BackupEnv::system(Some(audit_for_auth.clone()))
+            .map(|b| b.with_reinstall(start.reinstall.clone())),
         // First-run setup after the claim (device name, provider, model, extras).
         onboarding: true,
         attention: start.attention,

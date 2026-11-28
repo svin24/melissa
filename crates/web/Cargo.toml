@@ -10,6 +10,11 @@ description = "Melissa web UI: axum + maud, fixed component library, embedded ht
 melissa-agent = { workspace = true }
 melissa-appspec = { workspace = true }
 melissa-auth = { workspace = true }
+# Settings → Backups: the request files and status of the root backup unit, and the host's
+# drive list (both workspace crates, already in the server).
+melissa-backup = { workspace = true }
+# Settings → Help reads the host helper's network.json (firewall facts only root can read).
+melissa-hoststatus = { workspace = true }
 # Web Push for alerts (Settings → Account, Notifications on this device).
 melissa-push = { workspace = true }
 melissa-settings = { workspace = true }
@@ -28,6 +33,10 @@ tokio = { workspace = true }
 # Replays an action held for the password through the app (`auth::pending`); axum uses it.
 tower = { workspace = true }
 tracing = { workspace = true }
+# The diagnostics' log layer (`diagnostics::TailLayer`) records events' fields, not their text.
+tracing-subscriber = { workspace = true }
+# The diagnostics keep a log message only when its text ships in the executable.
+aho-corasick = { workspace = true }
 
 [features]
 # The screenshot harness's fake app tools (src/fake_apps.rs). Never in normal builds.
