@@ -242,7 +242,7 @@ impl McpServer {
             "initialize" => Ok(json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": false}},
-                "serverInfo": {"name": "melissa", "version": env!("CARGO_PKG_VERSION")},
+                "serverInfo": {"name": "melissa", "version": melissa_version::BUILD},
                 "instructions": "Tools to inspect and operate this Melissa cluster. Some calls wait for a human to approve them."
             })),
             "ping" => Ok(json!({})),

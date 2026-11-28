@@ -372,7 +372,7 @@ case "${1:-}" in
 build)
     # --network=host: the build fetches crates and k3s (rootless pasta may be denied by SELinux).
     podman build --network=host -f "$repo/packaging/container/Containerfile" \
-        --build-arg MELISSA_VERSION="${MELISSA_VERSION:-dev}" \
+        --build-arg MELISSA_VERSION="${MELISSA_VERSION:-0.0.0-dev}" \
         --build-arg MELISSA_REVISION="$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || true)" \
         -t "$CTR_IMAGE" "$repo"
     ;;

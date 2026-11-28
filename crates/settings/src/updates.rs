@@ -94,11 +94,20 @@ impl Release {
             };
         }
         Self {
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: melissa_version::BUILD.to_string(),
             revision: None,
             runtime: None,
             source: "source",
         }
+    }
+
+    /// The channel the version was published on (None: not a Melissa version, e.g. `dev` from
+    /// an older local image build).
+    pub fn channel(&self) -> Option<melissa_version::Channel> {
+        self.version
+            .parse::<melissa_version::Version>()
+            .ok()
+            .map(|v| v.channel())
     }
 }
 
@@ -175,6 +184,8 @@ struct RawStatus {
     just_updated: Option<RawUpdated>,
     #[serde(default)]
     datastore_error: Option<String>,
+    #[serde(default)]
+    channels: Option<ChannelReleases>,
 }
 
 #[derive(Deserialize, Default)]
@@ -316,12 +327,52 @@ pub struct ImageStatus {
     /// words (Details only), until the owner removes the marker on the host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub datastore_error: Option<String>,
+    /// Which channels have a published image, as the last check found (older helpers: None).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channels: Option<ChannelReleases>,
+}
+
+/// Whether each channel's image tag exists in the registry (`channels` in status.json, written
+/// by `melissa-host-update check`): true, false (no releases on it yet) or None (not known: the
+/// registry couldn't be asked, or the image isn't a published channel).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelReleases {
+    #[serde(default)]
+    pub edge: Option<bool>,
+    #[serde(default)]
+    pub beta: Option<bool>,
+    #[serde(default)]
+    pub stable: Option<bool>,
+}
+
+impl ChannelReleases {
+    /// What the check found for a channel (`edge`, `beta`, `stable`).
+    pub fn has(&self, channel: melissa_version::Channel) -> Option<bool> {
+        match channel {
+            melissa_version::Channel::Edge => self.edge,
+            melissa_version::Channel::Beta => self.beta,
+            melissa_version::Channel::Stable => self.stable,
+            melissa_version::Channel::Dev => None,
+        }
+    }
 }
 
 impl ImageStatus {
     /// Automatic updates are on (any policy but `off`).
     pub fn auto_on(&self) -> bool {
         matches!(self.auto_update.as_deref(), Some("registry" | "local"))
+    }
+
+    /// The channel the image follows, from its tag (`:edge`, `:beta`, `:stable`); None for a
+    /// pinned version, a local build or any other tag.
+    pub fn channel(&self) -> Option<melissa_version::Channel> {
+        let image = self.image.as_deref()?;
+        let (_, tag) = image.rsplit_once(':')?;
+        // A registry port (`host:5000/melissa`) is not a tag.
+        if tag.contains('/') {
+            return None;
+        }
+        melissa_version::Channel::from_tag(tag)
     }
 
     /// Melissa runs an image built or loaded on this host (`localhost/`): nothing to look up,
@@ -529,6 +580,7 @@ pub fn parse_status(json: &str) -> Result<ImageStatus, SettingsError> {
         held,
         just_updated,
         datastore_error: text(raw.datastore_error, 400),
+        channels: raw.channels,
     };
     // An update that is already downloaded is shown once, as staged.
     if view.staged.is_some() {
@@ -552,7 +604,8 @@ pub struct LastAction {
     pub message: Option<String>,
     /// What happened, as a fixed word: `up_to_date`, `available`, `held`, `updated`,
     /// `rolled_back`, `check` (the registry couldn't be asked), `download`, `no_start`,
-    /// `no_previous`, `not_running`, `busy`.
+    /// `no_previous`, `not_running`, `busy`, `no_release` (the channel's tag isn't published
+    /// yet: ok, nothing to install).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// The version it was about.
@@ -1370,5 +1423,46 @@ mod tests {
         let v = parse_status(r#"{"schedule":"often","held":{"reason":"why"},"auto_update":"local","image":"localhost/melissa:latest"}"#).unwrap();
         assert!(v.schedule.is_none() && v.held.is_none() && v.local_image() && v.auto_on());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn channels_from_the_tag_and_the_check() {
+        use melissa_version::Channel;
+        let v = parse_status(
+            r#"{"image":"ghcr.io/example/melissa:beta","channels":{"edge":true,"beta":false,"stable":null}}"#,
+        )
+        .unwrap();
+        assert_eq!(v.channel(), Some(Channel::Beta));
+        let c = v.channels.unwrap();
+        assert_eq!(
+            (
+                c.has(Channel::Edge),
+                c.has(Channel::Beta),
+                c.has(Channel::Stable)
+            ),
+            (Some(true), Some(false), None)
+        );
+        // Older helpers say nothing about channels; pinned and local images follow none.
+        for (image, want) in [
+            ("ghcr.io/example/melissa:edge", Some(Channel::Edge)),
+            ("ghcr.io/example/melissa:stable", Some(Channel::Stable)),
+            ("ghcr.io/example/melissa:26.12.0", None),
+            ("localhost:5000/melissa", None),
+            ("localhost/melissa:latest", None),
+        ] {
+            let v = parse_status(&format!(r#"{{"image":"{image}"}}"#)).unwrap();
+            assert_eq!(v.channel(), want, "{image}");
+            assert!(v.channels.is_none());
+        }
+        // The release's channel comes from its version.
+        let r = |version: &str| Release {
+            version: version.into(),
+            revision: None,
+            runtime: None,
+            source: "image",
+        };
+        assert_eq!(r("26.12.0-beta.1").channel(), Some(Channel::Beta));
+        assert_eq!(r("26.12.1-edge.3+gabc1234").channel(), Some(Channel::Edge));
+        assert_eq!(r("dev").channel(), None);
     }
 }

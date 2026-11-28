@@ -30,7 +30,12 @@
 # else travels from the web.
 # Results go to /var/lib/melissa-container/status (root, read-only inside at /run/melissa-update):
 #   status.json  {"image", "auto_update", "schedule", "next_run", "tz_offset", "running", "staged",
-#                 "available", "previous", "held", "just_updated"}
+#                 "available", "previous", "held", "just_updated", "channels"}
+#                versions are the images' org.opencontainers.image.version labels (YY.MM.N,
+#                YY.MM.N-beta.K, YY.MM.N-edge.C+g<sha>; scripts/version.sh). "channels": whether the
+#                edge, beta and stable tags of the image's repository exist (true, false, or null:
+#                unknown), as the last check found; only for an image that follows one of them.
+#                A check on a channel with no image yet is ok with kind "no_release", not an error.
 #   last.json    {"action", "ok", "at", "message", "kind", "version"}
 #   action.json  while something runs: {"action", "step", "version", "bytes_done", "bytes_total",
 #                 "started", "updated"}
@@ -222,6 +227,43 @@ registry_digest() {
     grep -i '^docker-content-digest:' <<<"$hdrs" | tr -d '\r' | awk '{print $2}' | head -n 1
 }
 
+# no_such_tag <registry error text>: the registry answered that the tag doesn't exist (skopeo's
+# "manifest unknown", or a 404 to the HEAD request), as opposed to not answering.
+no_such_tag() { grep -qiE 'manifest unknown|HTTP/[0-9.]+ 404' <<<"$1"; }
+
+# channel_of <ref>: edge, beta or stable when the image follows that channel's tag; else nothing.
+channel_of() {
+    local tag=${1##*:}
+    [ "$tag" != "$1" ] || return 0
+    case "$tag" in edge | beta | stable) echo "$tag" ;; esac
+}
+
+# tag_state <ref>: true (published), false (no such tag) or null (the registry couldn't be asked).
+tag_state() {
+    local out
+    if command -v skopeo >/dev/null 2>&1; then
+        out=$(skopeo --command-timeout 1m inspect --raw --no-tags "docker://$1" 2>&1 >/dev/null) \
+            && { echo true; return; }
+    else
+        out=$(registry_digest "$1") && { echo true; return; }
+    fi
+    if no_such_tag "$out"; then echo false; else echo null; fi
+}
+
+# channels <ref> <its own state>: channels.json, which channels of the image's repository have an
+# image (only for an image that follows a channel; otherwise removed).
+channels() {
+    local ch repo c s e='' out=''
+    ch=$(channel_of "$1")
+    [ -n "$ch" ] || { rm -f "$STATE/channels.json"; return 0; }
+    repo=${1%:*}
+    for c in edge beta stable; do
+        if [ "$c" = "$ch" ]; then s=$2; else s=$(tag_state "$repo:$c"); fi
+        out="$out$e\"$c\":$s"; e=,
+    done
+    printf '{%s}\n' "$out" | keep channels.json
+}
+
 # The digest runs now (or is the one the tag already points to locally).
 is_current() { # is_current <digest> <image id>
     case " $(digests "$2") " in *" $1 "*) return 0 ;; esac
@@ -265,7 +307,7 @@ available_json() { # the update the last check found, while it is newer than wha
 }
 
 status() {
-    local r cur staged=null prev=null held=null updated=null dserr=null refid
+    local r cur staged=null prev=null held=null updated=null dserr=null refid chans=null
     note_running
     r=$(ref)
     cur=$(running_id || true)
@@ -281,10 +323,12 @@ status() {
     [ -r "$STATE/updated.json" ] && updated=$(head -n 1 "$STATE/updated.json")
     # A datastore restore that failed half way (datastore_broken): until the owner removes the file.
     [ -r "$STATE/datastore-error" ] && dserr="\"$(clean "$(head -n 1 "$STATE/datastore-error")" 400)\""
-    printf '{"image":"%s","auto_update":"%s","schedule":"%s","next_run":%s,"tz_offset":"%s","running":%s,"staged":%s,"available":%s,"previous":%s,"held":%s,"just_updated":%s,"datastore_error":%s}\n' \
+    # What the last check found, while the image still follows a channel.
+    [ -n "$(channel_of "$r")" ] && [ -r "$STATE/channels.json" ] && chans=$(head -n 1 "$STATE/channels.json")
+    printf '{"image":"%s","auto_update":"%s","schedule":"%s","next_run":%s,"tz_offset":"%s","running":%s,"staged":%s,"available":%s,"previous":%s,"held":%s,"just_updated":%s,"datastore_error":%s,"channels":%s}\n' \
         "$(clean "$r" 200)" "$(clean "$AUTO_UPDATE" 20)" "$SCHEDULE" "$(next_run)" "$(date +%z)" \
         "$( [ -n "$cur" ] && image_json "$cur" || echo null)" "$staged" "$(available_json "$cur")" \
-        "$prev" "$held" "$updated" "$dserr" \
+        "$prev" "$held" "$updated" "$dserr" "$chans" \
         | write status.json
 }
 
@@ -672,8 +716,18 @@ check() {
     esac
     act check check
     if ! remote "$r"; then
+        if no_such_tag "$R_ERR" && [ -n "$(channel_of "$r")" ]; then
+            # The channel has no release yet (beta and stable before their first): nothing to
+            # install, and not a failure.
+            rm -f "$STATE/available.json"
+            channels "$r" false
+            act_done; status; last check true no_release "no releases on the $(channel_of "$r") channel yet"
+            return 0
+        fi
+        channels "$r" null
         act_done; status; last check false check "$R_ERR"; return 1
     fi
+    channels "$r" true
     if [ -z "$cur" ] || is_current "$R_DIGEST" "$cur"; then
         rm -f "$STATE/available.json"
         act_done; status; last check true up_to_date "up to date"
@@ -732,6 +786,10 @@ update() {
             if [ "$mode" = auto ] && is_held "$R_DIGEST"; then
                 act_done; status; last auto true held "skipped the held-back version" "$R_VERSION"; return 0
             fi
+        elif no_such_tag "$R_ERR" && [ -n "$(channel_of "$r")" ]; then
+            rm -f "$STATE/available.json"
+            act_done; status
+            last "$mode" true no_release "no releases on the $(channel_of "$r") channel yet"; return 0
         elif [ "$mode" = auto ]; then
             act_done; status; last auto false check "$R_ERR"; return 1
         fi

@@ -16,6 +16,7 @@ use melissa_settings::updates::{
     ago, now_secs, Busy, HeldReason, HostKind, ImageStatus, ImageView, RunningAction, Schedule,
     UpdateAction, UpdateDay, UpdateEnv, UpdateSetting, UpdateState,
 };
+use melissa_version::Channel;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -103,23 +104,9 @@ fn note(env: &UpdateEnv) -> Option<&'static str> {
     }
 }
 
-/// The channel from the image's tag (`:edge`, `:stable`); None for anything else.
+/// The channel from the image's tag (`:edge`, `:beta`, `:stable`); None for anything else.
 fn channel(status: &ImageStatus) -> Option<&'static str> {
-    let image = status.image.as_deref()?;
-    let tag = image.rsplit_once(':').map(|(_, t)| t)?;
-    match tag {
-        "edge" => Some("edge"),
-        "stable" => Some("stable"),
-        _ => None,
-    }
-}
-
-fn channel_label(c: &str) -> &'static str {
-    match c {
-        "edge" => "Edge",
-        "beta" => "Beta",
-        _ => "Stable",
-    }
+    status.channel().map(Channel::as_str)
 }
 
 // --- Time ------------------------------------------------------------------------------------------
@@ -240,6 +227,9 @@ enum Shown<'a> {
     Failed(&'a str, &'a str),
     RolledBack,
     Available,
+    /// The channel this install follows has no published image yet (beta or stable before
+    /// their first release): nothing to install, not an error.
+    NoRelease,
     UpToDate,
 }
 
@@ -265,6 +255,13 @@ fn shown<'a>(state: &'a UpdateState, s: &'a ImageStatus) -> Shown<'a> {
     if s.staged.is_some() || s.available.is_some() {
         return Shown::Available;
     }
+    if state
+        .last
+        .as_ref()
+        .is_some_and(|l| l.kind.as_deref() == Some("no_release"))
+    {
+        return Shown::NoRelease;
+    }
     Shown::UpToDate
 }
 
@@ -280,6 +277,7 @@ fn badge_for(shown: &Shown<'_>) -> (&'static str, Tone, bool) {
         Shown::Failed(..) => ("Update failed", Tone::Caution, false),
         Shown::RolledBack => ("Previous version", Tone::Neutral, false),
         Shown::Available => ("Update available", Tone::Info, false),
+        Shown::NoRelease => ("No releases yet", Tone::Neutral, false),
         Shown::UpToDate => ("Up to date", Tone::Ok, false),
     }
 }
@@ -701,6 +699,15 @@ async fn view(ui: &Ui, headers: &HeaderMap, flash: Option<Flash>) -> UpdatesView
                 )
             });
         }
+        Shown::NoRelease => {
+            let on = st.channel().map_or_else(
+                || "this channel".to_string(),
+                |c| format!("the {} channel", c.label()),
+            );
+            v.line = Some(format!(
+                "There are no releases on {on} yet. Melissa looks again every day."
+            ));
+        }
         Shown::UpToDate => {
             if let Some(u) = st.just_updated.as_ref().filter(|u| {
                 now_s.saturating_sub(u.at) < JUST_UPDATED_SECS && u.to.as_deref() == running_v
@@ -753,8 +760,8 @@ async fn view(ui: &Ui, headers: &HeaderMap, flash: Option<Flash>) -> UpdatesView
     v.head_busy = busy;
 
     // Details: every technical fact, and Roll back.
-    if let Some(c) = channel(st).filter(|_| !local) {
-        details.push(("Channel", channel_label(c).to_string(), false));
+    if let Some(c) = st.channel().filter(|_| !local) {
+        details.push(("Channel", c.label().to_string(), false));
     }
     if let Some(r) = &st.running {
         let mut parts = vec![version_words(r.version.as_deref(), None, None)];
@@ -793,6 +800,7 @@ async fn view(ui: &Ui, headers: &HeaderMap, flash: Option<Flash>) -> UpdatesView
                 l.version.as_deref().unwrap_or("a newer version")
             ),
             (true, Some("updated")) => "updated".to_string(),
+            (true, Some("no_release")) => "no releases on this channel yet".to_string(),
             _ => "no newer version".to_string(),
         };
         details.push((
@@ -857,6 +865,7 @@ async fn view(ui: &Ui, headers: &HeaderMap, flash: Option<Flash>) -> UpdatesView
                 .collect(),
             device_time: utc_offset(&now),
             channel: channel(st),
+            releases: st.channels.unwrap_or_default(),
         });
     }
     if v.notice.is_some() && matches!(shown, Shown::NoStart | Shown::Failed(..)) {
@@ -1354,5 +1363,80 @@ mod tests {
         let b = busy_view(Busy::Updating, state.running.as_ref(), &st).unwrap();
         assert_eq!(b.total, 0);
         assert!(b.below.starts_with("Step 2 of 3"));
+    }
+
+    #[test]
+    fn a_channel_without_releases_is_a_state_not_an_error() {
+        use melissa_settings::updates::{ChannelReleases, LastAction};
+        let st = ImageStatus {
+            image: Some("ghcr.io/example/melissa:beta".into()),
+            channels: Some(ChannelReleases {
+                edge: Some(true),
+                beta: Some(false),
+                stable: Some(false),
+            }),
+            ..ImageStatus::default()
+        };
+        let state = UpdateState {
+            status: Some(st.clone()),
+            last: Some(LastAction {
+                action: "check".into(),
+                ok: true,
+                at: 1,
+                message: Some("no releases on the beta channel yet".into()),
+                kind: Some("no_release".into()),
+                version: None,
+            }),
+            ..UpdateState::default()
+        };
+        let shown = shown(&state, &st);
+        assert!(matches!(shown, Shown::NoRelease));
+        assert_eq!(badge_for(&shown).0, "No releases yet");
+        assert_eq!(channel(&st), Some("beta"));
+    }
+
+    #[test]
+    fn the_channel_choices_say_why_they_are_off() {
+        use melissa_settings::updates::ChannelReleases;
+        let html = |channel, releases| {
+            pages::updates_region(&UpdatesView {
+                auto: Some(AutoView {
+                    on: true,
+                    locked: None,
+                    day: "daily",
+                    hour: "03".into(),
+                    hours: vec![("03".into(), "03:00".into())],
+                    device_time: "UTC+01:00".into(),
+                    channel,
+                    releases,
+                }),
+                ..UpdatesView::default()
+            })
+            .into_string()
+        };
+        // Before the first check: unknown.
+        let page = html(Some("edge"), ChannelReleases::default());
+        assert!(page.contains("Beta (not available yet)"), "{page}");
+        assert!(page.contains("Stable (not available yet)"));
+        // The check found no beta and no stable yet.
+        let none = ChannelReleases {
+            edge: Some(true),
+            beta: Some(false),
+            stable: Some(false),
+        };
+        let page = html(Some("edge"), none);
+        assert!(page.contains("Beta (no releases yet)"), "{page}");
+        assert!(page.contains("Stable (no releases yet)"));
+        // A beta exists: still not switchable from here, and it says so.
+        let beta = ChannelReleases {
+            beta: Some(true),
+            ..none
+        };
+        let page = html(Some("edge"), beta);
+        assert!(page.contains("Beta (switching comes later)"), "{page}");
+        // On beta: Beta is the picked one, Edge says why it can't be picked.
+        let page = html(Some("beta"), beta);
+        assert!(page.contains("Edge (switching comes later)"), "{page}");
+        assert!(page.contains("Beta gets test releases"));
     }
 }

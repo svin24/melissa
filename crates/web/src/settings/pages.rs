@@ -791,8 +791,10 @@ pub struct AutoView {
     pub hours: Vec<(String, String)>,
     /// "UTC+01:00".
     pub device_time: String,
-    /// `edge` or `stable`; None: a custom image (no channel row).
+    /// `edge`, `beta` or `stable`; None: a custom image (no channel row).
     pub channel: Option<&'static str>,
+    /// Which channels have a published image (the daily check; unknown before it ran).
+    pub releases: melissa_settings::updates::ChannelReleases,
 }
 
 /// What the Updates page shows.
@@ -1006,23 +1008,30 @@ fn auto_card(a: &AutoView) -> Markup {
             enabled: true,
         })
         .collect();
-    let channels: Vec<Choice<'_>> = [
-        ("edge", "Edge"),
-        ("beta", "Beta (not available yet)"),
-        ("stable", "Stable (not available yet)"),
-    ]
-    .into_iter()
-    .map(|(value, label)| Choice {
-        value,
-        // Only the channel this install follows: switching comes later (PLAN 101c).
-        label: if Some(value) == a.channel && value != "edge" {
-            "Stable"
-        } else {
-            label
-        },
-        enabled: Some(value) == a.channel,
-    })
-    .collect();
+    use melissa_version::Channel;
+    // Only the channel this install follows can be picked: switching comes later (PLAN 101c).
+    // The others say why, from what the daily check found.
+    let channels: Vec<Choice<'_>> = [Channel::Edge, Channel::Beta, Channel::Stable]
+        .into_iter()
+        .map(|c| {
+            let current = Some(c.as_str()) == a.channel;
+            let label = match (current, c, a.releases.has(c)) {
+                (true, ..) => c.label(),
+                (false, Channel::Edge, _) => "Edge (switching comes later)",
+                (false, Channel::Beta, Some(false)) => "Beta (no releases yet)",
+                (false, Channel::Beta, Some(true)) => "Beta (switching comes later)",
+                (false, Channel::Beta, None) => "Beta (not available yet)",
+                (false, _, Some(false)) => "Stable (no releases yet)",
+                (false, _, Some(true)) => "Stable (switching comes later)",
+                (false, _, None) => "Stable (not available yet)",
+            };
+            Choice {
+                value: c.as_str(),
+                label,
+                enabled: current,
+            }
+        })
+        .collect();
     setting_card_with(
         Some("Automatic updates"),
         a.locked,
@@ -1061,6 +1070,7 @@ fn auto_card(a: &AutoView) -> Markup {
                     html! { "Channel" },
                     Some(html! {
                         @if c == "edge" { "Edge gets every change as soon as it\u{2019}s built. Beta and Stable come later." }
+                        @else if c == "beta" { "Beta gets test releases before they become Stable." }
                         @else { "Stable gets tested releases." }
                     }),
                     inline_select_with("channel", "Channel", &channels, c, busy),

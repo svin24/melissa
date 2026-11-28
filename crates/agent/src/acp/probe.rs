@@ -41,7 +41,7 @@ where
         .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
             let req = InitializeRequest::new(ProtocolVersion::V1)
                 .client_capabilities(ClientCapabilities::new())
-                .client_info(Implementation::new("melissa", env!("CARGO_PKG_VERSION")));
+                .client_info(Implementation::new("melissa", melissa_version::BUILD));
             cx.send_request(req).block_task().await
         })
         .await
