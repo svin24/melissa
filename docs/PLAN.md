@@ -686,6 +686,23 @@ Kept separate from the container-first text above on purpose (two tracks, two au
   host's own resolver only; nothing connects to example.com. `NET_CHECK=no` skips it. melissa-setup likewise
   resolves the installer host it is about to download from before downloading.
   These endpoints are undocumented and may change or break; the owner accepted that risk and the providers' terms.
+- **Web Push for alerts (owner-approved third-party call, 2026-11-28; `crates/push`, Q83):** a browser turns
+  notifications on in Settings → Account ("Notifications on this device", off until turned on, per person and per
+  browser). It subscribes through its vendor's push service and Melissa stores that subscription
+  (`<state>/push/subscriptions.json`, 0600). To notify, Melissa's own process `POST`s one message per browser to
+  the subscription's endpoint, **only** at the browser vendors' push services: `fcm.googleapis.com` (Chrome and
+  other Chromium browsers), `updates.push.services.mozilla.com` (Firefox), `*.push.apple.com` (Safari),
+  `*.notify.windows.com` (Edge on Windows). The allowlist is checked when a subscription is saved and before every
+  request (HTTPS, port 443, no redirects, 10 s timeout, 16 KiB answer cap, User-Agent `melissa`), so a crafted
+  subscription can't make Melissa call the LAN or other hosts. The payload is encrypted for the browser (RFC 8291
+  `aes128gcm`; the push service can't read it) and holds only a short title, one sentence and the Melissa page a
+  click opens: no secrets, names of files or chat text (lock screens show it). The request carries a VAPID token
+  (RFC 8292) signed with this Melissa's own P-256 key (`<state>/push/vapid.pk8`, 0600, made at first use, never in
+  the repo) and the subject `https://github.com/svin24/melissa` (the project's page, the same on every device; no
+  personal data). The push services see the device's IP address, the time and the encrypted size. A browser the
+  service no longer knows (404/410) is forgotten; a removed person's browsers too. Crypto is `ring` (already in the
+  build through rustls). Web Push needs a secure context: over plain HTTP from another device the row says to turn
+  on HTTPS (Settings → Tailscale).
 
 ## 6b. Clients (later)
 
@@ -1421,6 +1438,16 @@ Roadmap (rough, phases may overlap):
     hidden or on another agent's chat; one per event across tabs; click opens that chat. Permission through a
     Settings row (needs a user gesture). Needs a secure context (HTTPS or localhost), so it waits on TLS (Q22);
     notifications with every tab closed need a service worker + Web Push (later still).
+    **2026-11-28 (owner): built with Web Push** (section 6, "Web Push for alerts"): one row "Notifications on this
+    device" in Settings → Account (states: off, asking, on with Send a test and Turn off, blocked by the browser,
+    needs HTTPS, browser without push), per person and per browser, off until turned on; the service worker
+    `/sw.js` (embedded, same origin) shows them and a click opens the item's page. All alert kinds, no per-kind
+    switches for the MVP; what is sent comes from Needs attention (/attention). Open: (a) the (a)/(c) chat events
+    above (a finished turn, an approval waiting) through the same path, and "one per event across tabs" while a tab
+    is open (the tab itself could show it instead); (b) whether Apple accepts the `https://` VAPID subject on every
+    iOS version (Mozilla and Google do; a `mailto:` would need a contact address, which Melissa doesn't have);
+    (c) without script the row shows Off with Turn on disabled (notifications need script anyway); (d) iOS shows
+    Web Push only for a web app added to the home screen, which needs a web app manifest (not built).
 84. App setup passwords, later (owner, 2026-11-21). Once there is a secure store for the user's secrets (encrypted
     at rest, unlocked by the user's login, never readable by agents), the setup-password card gets a "Save"
     option next to Copy/Dismiss, and saved app passwords are listed in Settings (reveal/copy/delete, same

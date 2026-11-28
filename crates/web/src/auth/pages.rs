@@ -25,7 +25,7 @@ use crate::{
     components::{
         people::{
             account_region, auth_dead_end, auth_page, credential_field, people_region, AccountView,
-            AuthForm, InviteRow, PeopleView, PersonRow, SessionRow,
+            AuthForm, InviteRow, PeopleView, PersonRow, PushStart, SessionRow,
         },
         Tone,
     },
@@ -567,6 +567,12 @@ fn account_markup(
         sessions: rows,
         flash,
         password_open,
+        notifications: match ui.settings.push() {
+            Some(_) => PushStart::Ready {
+                owner: viewer.person.is_owner(),
+            },
+            None => PushStart::Unavailable,
+        },
     })
 }
 
@@ -881,6 +887,12 @@ async fn remove_member(
 ) -> Response {
     match ui.auth.remove_member(&id, &viewer.person.id, &src(&source)) {
         Ok(p) => {
+            // Their browsers get no more notifications.
+            if let Some(push) = ui.settings.push() {
+                if let Err(e) = push.forget_user(&id) {
+                    tracing::error!("forgetting a removed person's push subscriptions: {e}");
+                }
+            }
             let msg = format!("Removed {}.", p.username);
             people_answer(&ui, &viewer, &headers, None, Some((&msg, Tone::Ok))).await
         }

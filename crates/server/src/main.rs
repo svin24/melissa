@@ -1171,6 +1171,15 @@ async fn serve(
         // First-run setup after the claim (device name, provider, model, extras).
         onboarding: true,
         attention: start.attention,
+        // Web Push for alerts (owner, 2026-11-28): the VAPID key and the browsers that turned
+        // notifications on, in <state>/push. Without it the Account row says it's unavailable.
+        push: match melissa_push::PushService::open(&dirs.state.join("push")) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::error!("web push unavailable: {e}");
+                None
+            }
+        },
     });
     let app = melissa_web::router_with_settings(board, mcp, lead.clone(), settings, auth);
     // The host's CLI (`chat`, `ask`, `confirm`, ...) talks over a local socket that only root
