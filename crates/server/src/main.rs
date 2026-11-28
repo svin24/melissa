@@ -487,6 +487,9 @@ async fn main() -> anyhow::Result<()> {
         tailscale: Some(tailscale.clone()),
         // Fingerprints of generated app secrets, so app output can hide them (0600 files).
         secret_prints: Some(SecretPrints::in_dir(dirs.state.join("app-secret-prints"))),
+        // deploy_app refuses, before asking, an install that would fill the system disk
+        // (drives.json from the host helper, else statvfs on k3s's data directory).
+        disk: Some(melissa_cluster::DiskCheck::system()),
     };
     tools.extend(app_tools(app_settings.clone(), Some(apps.clone())));
     tools.extend(network_tools(
@@ -1785,6 +1788,7 @@ mod tests {
             setup_notices: None,
             tailscale: None,
             secret_prints: None,
+            disk: None,
         };
         let workspaces = Arc::new(Workspaces::new::<KubeApps>(settings, None));
         let wiring = Wiring {

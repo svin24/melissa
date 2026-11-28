@@ -153,7 +153,7 @@ fn cpu_quantity(s: &str) -> bool {
 }
 
 /// Binary-suffixed size in bytes (`512Mi`, `10Gi`); `None` if malformed.
-pub(crate) fn binary_quantity(s: &str) -> Option<u64> {
+pub fn binary_quantity(s: &str) -> Option<u64> {
     let (num, mult) = [
         ("Ki", 1u64 << 10),
         ("Mi", 1 << 20),

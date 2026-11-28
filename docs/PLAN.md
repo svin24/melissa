@@ -994,6 +994,13 @@ Roadmap (rough, phases may overlap):
     2026-11-28: a one-app restore needs room for the restored copy and keeps the replaced data as
     `<volume>.pre-restore-<UTC time>` for 7 days (every restore adds one); backup staging (k3s datastore
     copy) is on `/var` too.
+    2026-11-28 (owner; built, `crates/cluster/src/space.rs`): `deploy_app` checks before anyone is asked.
+    Needed = the sizes of the volumes the app doesn't have yet (an uninstalled app's kept volumes count
+    as there) + 1 GiB per container image (sizes are unknown before the pull; no registry call) + a
+    margin of 10 %, at least 1 GiB. The system disk's free space comes from the host's `drives.json`,
+    else `statvfs` on k3s's data directory. An install that would leave less than the "full" floor
+    (5 % or 5 GiB, the smaller; `melissa_settings::disk`) is refused with the numbers and the drives
+    with room; unknown space refuses nothing. `update_app` and per-app quotas are not checked yet.
 37. `POST /api/tools/{name}` and the confirmation inbox are reachable by any local process until the
     loopback API has auth. Sandboxed agents no longer reach it (2026-11-18: deny-by-default egress, each
     sandbox only sees its own MCP socket), except backends configured with `network = "host"`; other local
@@ -1833,3 +1840,13 @@ Roadmap (rough, phases may overlap):
     release with the state snapshot and refuse a restore into an older image; and the state copy is taken
     while the server runs (every store writes whole files atomically, so files may be of different moments,
     never half written): stop the server or hold its store locks for the copy?
+114. Install on another drive (owner approved the design 2026-11-28: Penpot "Draft — Disk space"; not built).
+    When the system disk has no room, the chat's permission card asks "Set up <app> on <drive>?"
+    (Install on <drive> / Don't install), with a caution line when it is also the backup drive, and
+    Apps lists the app under "Setting up" with "Needs space" and the same two choices. Today
+    `deploy_app` only refuses with the numbers and names the drives with room (Q36). Needs: a host
+    storage path per drive inside the container (`drives.json` `container_path`, from the drive
+    discovery helper), a local-path (or hostPath) StorageClass or PVs on that drive and a spec/deploy
+    field choosing it, what happens when the drive is unplugged (the app stops; Needs attention says
+    "<app> stopped: <drive> isn't connected"), backups of data on that drive, and moving an existing
+    app's data later ("smart placement", post-MVP).
