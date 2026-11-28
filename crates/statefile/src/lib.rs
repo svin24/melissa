@@ -490,25 +490,56 @@ pub fn write_atomic_with(
     remove_stale_temps(&dir, name);
     // Unique per process and call: two writers (threads, or processes sharing a state dir in
     // tests) never rename each other's half-written file.
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(format!(
-        ".{}-{}.tmp",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let tmp = dir.join(tmp_name);
-    let result = (|| {
-        let mut f = fs::OpenOptions::new()
+    let tmp_path = || {
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(
+            ".{}-{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        dir.join(tmp_name)
+    };
+    // The temporary file, locked (`flock`) until it is renamed: the lock, not its pid or age,
+    // tells another process's cleanup (`remove_stale_temps`) that a writer is still filling it.
+    // A cleanup can only take a file in the moment between its creation and the lock, and then
+    // only one that already looks stale; that file is gone after the lock, so take a new one.
+    // The name may be taken (the same pid in another PID namespace): never touch that file.
+    let mut tries = 0;
+    let (tmp, mut f) = loop {
+        tries += 1;
+        let tmp = tmp_path();
+        let f = match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(mode)
-            .open(&tmp)?;
+            .open(&tmp)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 4 => continue,
+            Err(e) => return Err(e),
+        };
+        // A filesystem without locks: write anyway (cleanup then leaves every file alone).
+        if let Err(e) = f.lock() {
+            tracing::debug!(path = %tmp.display(), "cannot lock: {e}");
+        }
+        if same_file(&f, &tmp) {
+            break (tmp, f);
+        }
+        if tries >= 4 {
+            return Err(io::Error::other(format!(
+                "{}: temporary files keep disappearing",
+                dir.display()
+            )));
+        }
+    };
+    let result = (|| {
         fill(&mut f)?;
         f.sync_all()?;
-        drop(f);
+        // Still locked: a slow write is never mistaken for a crashed one.
         fs::rename(&tmp, path)
     })();
+    drop(f);
     if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -520,15 +551,26 @@ pub fn write_atomic_with(
     Ok(())
 }
 
-/// A temporary file [`write_atomic_with`] left behind is removed after this long, even if the
-/// process that made it still runs (no write takes this long).
-const STALE_TEMP: std::time::Duration = std::time::Duration::from_secs(60);
-/// ... and not before this, even if its process is gone: a process in another PID namespace
-/// (a container sharing the directory) may be writing it right now.
+/// `file` (open) is what `path` names now.
+fn same_file(file: &fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), fs::symlink_metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// A temporary file [`write_atomic_with`] left behind is not removed before this age: its
+/// writer locks it right after creating it, and this leaves that moment alone.
 const FRESH_TEMP: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Remove `.<name>.<pid>-<seq>.tmp` files in `dir` that a crashed (or killed) write left
 /// behind: they can hold a copy of a secret (`auth.json`, a join token). Best effort.
+///
+/// A writer holds a `flock` on its temporary file until the rename, and the kernel drops it
+/// when the writer dies: an unlocked one is abandoned. Unlike the pid in the name, this holds
+/// for writers in another PID namespace (a container sharing the directory) and for slow
+/// writes, so a live writer's file is never removed under it.
 fn remove_stale_temps(dir: &Path, name: &std::ffi::OsStr) {
     let Some(name) = name.to_str() else { return };
     let prefix = format!(".{name}.");
@@ -544,21 +586,36 @@ fn remove_stale_temps(dir: &Path, name: &std::ffi::OsStr) {
         else {
             continue;
         };
-        let Some(pid) = rest
+        let ours = rest
             .split_once('-')
-            .filter(|(pid, seq)| seq.parse::<u64>().is_ok() && pid.parse::<u32>().is_ok())
-            .map(|(pid, _)| pid)
-        else {
+            .is_some_and(|(pid, seq)| seq.parse::<u64>().is_ok() && pid.parse::<u32>().is_ok());
+        if !ours {
             continue;
-        };
+        }
         let age = entry
             .metadata()
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
             .unwrap_or_default();
-        let alive = || Path::new("/proc").join(pid).exists() || !Path::new("/proc/self").exists();
-        if age >= STALE_TEMP || (age >= FRESH_TEMP && !alive()) {
+        if age < FRESH_TEMP {
+            continue;
+        }
+        // Held while removing: a writer that created it but has not locked it yet finds it
+        // gone once it has the lock, and starts over.
+        let Ok(f) = fs::File::open(entry.path()) else {
+            continue;
+        };
+        let locked = match f.try_lock() {
+            Ok(()) => false,
+            Err(fs::TryLockError::WouldBlock) => true,
+            // No locks here: whether a writer is alive is unknown, so leave it.
+            Err(fs::TryLockError::Error(e)) => {
+                tracing::debug!(path = %entry.path().display(), "cannot lock: {e}");
+                true
+            }
+        };
+        if !locked && same_file(&f, &entry.path()) {
             match fs::remove_file(entry.path()) {
                 Ok(()) => tracing::info!(
                     path = %entry.path().display(),
