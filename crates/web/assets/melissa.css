@@ -8102,3 +8102,178 @@ a.suggestion {
   }
 }
 /* === End of Settings on a phone ============================================================ */
+
+/* --- Home network HTTPS and app links by name (2026-11-28, owner drafts) --------------------
+   An address with Copy and Open; the QR block (a QR code beside its text); the certificate
+   page (device choice, numbered steps, result); an app's Address card (one row per network);
+   the "Set up this device" notice. */
+
+.addr-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.addr-line code.addr,
+code.fingerprint {
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-sm);
+  overflow-wrap: anywhere;
+}
+
+.addr-line code.addr {
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+
+/* The Turn on form: a line, the facts, the password. */
+.setting-row-full .setting-desc + .facts {
+  margin: var(--space-3) 0;
+}
+
+/* In the row, not over a code block's corner. */
+.addr-line .copy-code {
+  position: static;
+}
+
+code.fingerprint {
+  display: block;
+}
+
+.qr-block {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-4);
+}
+
+/* The code stays dark on light in both themes: cameras read it that way. */
+svg.qr {
+  flex: none;
+  width: 9.5rem;
+  height: 9.5rem;
+  border-radius: var(--radius-sm);
+  border: var(--border-width-hairline) solid var(--color-border-default);
+}
+
+svg.qr .qr-paper {
+  fill: var(--ref-neutral-0);
+}
+
+svg.qr .qr-ink {
+  fill: var(--ref-neutral-1000);
+}
+
+.qr-text {
+  flex: 1 1 14rem;
+  min-width: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+
+.qr-text p {
+  margin: 0;
+}
+
+.cert-notice {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.cert-notice p {
+  margin: 0;
+}
+
+.cert-notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.cert-page {
+  max-width: 40rem;
+  margin: 0 auto;
+  display: grid;
+  gap: var(--space-4);
+}
+
+.cert-page h1,
+.cert-page p {
+  margin: 0;
+}
+
+.cert-who {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.cert-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-3);
+}
+
+.cert-steps li {
+  display: grid;
+  grid-template-columns: var(--size-icon-lg) minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: start;
+  overflow-wrap: anywhere;
+}
+
+.cert-step-n {
+  display: inline-grid;
+  place-items: center;
+  width: var(--size-icon-lg);
+  height: var(--size-icon-lg);
+  border-radius: var(--radius-full);
+  background: var(--color-action-soft);
+  color: var(--color-text-default);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-strong);
+}
+
+.cert-result[hidden] {
+  display: none;
+}
+
+.cert-result {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.cert-result .notice {
+  margin: 0;
+}
+
+.addr-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-4);
+}
+
+.addr-row {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.addr-row p {
+  margin: 0;
+}
+
+.addr-net {
+  font-weight: var(--font-weight-strong);
+}
+
+.addr-off {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+/* === End of home network HTTPS ============================================================== */

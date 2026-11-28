@@ -129,6 +129,7 @@ pub(crate) mod list;
 pub(crate) mod pages;
 mod permissions;
 mod providers;
+mod remote;
 mod remove_provider;
 mod reset;
 mod schedules;
@@ -201,6 +202,12 @@ pub struct SettingsParts {
     /// Melissa's own Tailscale (Settings → Tailscale); `None`: the page says it isn't
     /// Melissa's.
     pub tailscale: Option<melissa_settings::tailscale::TailscaleControl>,
+    /// Home network HTTPS (Settings → Remote access; `crate::home_network`); `None`: not on
+    /// this install (no root unit or no usable host name).
+    pub home_network: Option<melissa_settings::home_network::HomeNetworkControl>,
+    /// `[apps] port_offset`: an app's port on the host minus its NodePort (the home network
+    /// listener passes requests for `<app>.<name>.local` to the NodePort).
+    pub app_port_offset: i32,
     /// Factory reset (Settings → Reset); `None`: not on this install (no root unit).
     pub factory_reset: Option<melissa_settings::factory_reset::Requester>,
     /// First-run setup sends the owner through its steps (`setup.rs`); off in routers built
@@ -270,6 +277,8 @@ impl Settings {
             app_access: None,
             setup_passwords: None,
             tailscale: None,
+            home_network: None,
+            app_port_offset: 0,
             factory_reset: None,
             onboarding: false,
             attention: crate::attention::Attention::in_memory(crate::attention::Sources::none()),
@@ -370,6 +379,28 @@ impl Settings {
 
     fn parts(&self) -> &SettingsParts {
         &self.inner.parts
+    }
+
+    /// Home network HTTPS, where this install has it.
+    pub(crate) fn home_network(
+        &self,
+    ) -> Option<&melissa_settings::home_network::HomeNetworkControl> {
+        self.inner.parts.home_network.as_ref()
+    }
+
+    /// Who may open apps (`None`: the host's firewall decides).
+    pub(crate) fn app_access(&self) -> Option<&melissa_settings::app_access::AppAccessControl> {
+        self.inner.parts.app_access.as_ref()
+    }
+
+    /// `[apps] port_offset`.
+    pub(crate) fn app_port_offset(&self) -> i32 {
+        self.inner.parts.app_port_offset
+    }
+
+    /// Melissa's own Tailscale, where she has one.
+    pub(crate) fn tailscale(&self) -> Option<&melissa_settings::tailscale::TailscaleControl> {
+        self.inner.parts.tailscale.as_ref()
     }
 
     fn versions(&self) -> &VersionProbe {
@@ -543,6 +574,9 @@ pub(crate) fn ui_routes() -> Router<Ui> {
         .route("/ui/settings/schedules/wait", post(schedules::wait))
         .route(pages::APPS_URL, get(apps::page))
         .route("/ui/settings/apps", post(apps::save))
+        .route(pages::REMOTE_URL, get(remote::page))
+        .route(crate::components::HOME_NETWORK_SWITCH, post(remote::switch))
+        .route(crate::components::HOME_NETWORK_ON, post(remote::turn_on))
         .route(pages::TAILSCALE_URL, get(tailscale::page))
         .route("/ui/settings/tailscale", get(tailscale::region))
         .route("/ui/settings/tailscale/enable", post(tailscale::enable))

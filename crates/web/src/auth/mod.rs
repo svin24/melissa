@@ -123,8 +123,8 @@ pub(crate) enum Need {
 fn public(path: &str) -> bool {
     matches!(
         path,
-        "/login" | "/claim" | "/healthz" | "/reset-status" | "/sw.js"
-    ) || ["/assets/", "/invite/", "/mcp/"]
+        "/login" | "/claim" | "/healthz" | "/reset-status" | "/sw.js" | "/certificate"
+    ) || ["/assets/", "/invite/", "/mcp/", "/certificate/"]
         .iter()
         .any(|p| path.starts_with(p))
 }
@@ -143,6 +143,8 @@ const OWNER_PREFIXES: &[&str] = &[
     "/api/settings/app-access",
     "/settings/tailscale",
     "/ui/settings/tailscale",
+    "/settings/remote",
+    "/ui/settings/remote",
     "/settings/updates",
     "/ui/settings/updates",
     "/api/settings/updates",
@@ -232,7 +234,12 @@ pub(crate) fn https(headers: &HeaderMap) -> bool {
 fn takes_password(path: &str) -> bool {
     matches!(
         path,
-        "/login" | "/claim" | "/reauth" | "/ui/account/password" | "/ui/settings/tailscale/serve"
+        "/login"
+            | "/claim"
+            | "/reauth"
+            | "/ui/account/password"
+            | "/ui/settings/tailscale/serve"
+            | "/ui/settings/remote/home-network/on"
     ) || path.starts_with("/invite/")
 }
 
@@ -445,7 +452,7 @@ pub(crate) async fn layer(State(gate): State<Gate>, req: Request, next: Next) ->
             &req,
             StatusCode::FORBIDDEN,
             "Signing in from another device needs HTTPS. Open Melissa at her HTTPS address \
-             (Settings → Tailscale), or on this device.",
+             (Settings → Remote access), or on this device.",
         );
     }
 

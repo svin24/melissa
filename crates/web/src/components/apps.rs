@@ -99,6 +99,8 @@ pub struct AppList<'a> {
     pub empty: Option<AppsEmpty<'a>>,
     /// The region's own URL (with the filter), for its refresh.
     pub url: &'a str,
+    /// Above the list: "Set up this device" ([`super::cert_notice`]).
+    pub notice: Option<Markup>,
 }
 
 fn app_row(r: &AppRow<'_>) -> Markup {
@@ -167,6 +169,7 @@ pub fn app_list(l: &AppList<'_>) -> Markup {
                 (add_button(l.add))
             }
         } @else {
+            @if let Some(n) = &l.notice { (n) }
             div.apps-bar {
                 @match l.filter {
                     Some(filter) => (show_filter(filter)),
@@ -232,6 +235,8 @@ pub struct AppDetailsView<'a> {
     pub toggle: Option<(&'a str, &'a str)>,
     pub ask: Option<AppAsk<'a>>,
     pub message: Option<(&'a str, Tone)>,
+    /// The Address card ([`super::address_card`]), above the facts.
+    pub address: Option<Markup>,
     pub facts: &'a [AppFact<'a>],
     /// The Network card ([`super::network_card`]), under the facts.
     pub network: Option<Markup>,
@@ -297,6 +302,7 @@ pub fn app_details_region(d: &AppDetailsView<'_>) -> Markup {
                     }
                 }
                 @if !d.gone {
+                    @if let Some(a) = &d.address { (a) }
                     section.app-card aria-labelledby="app-facts-h" {
                         h3 #app-facts-h { "Facts" }
                         dl.app-facts {

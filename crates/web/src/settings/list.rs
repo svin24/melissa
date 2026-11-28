@@ -92,7 +92,19 @@ async fn values(ui: &Ui, providers: Option<&pages::ProvidersView>) -> ListLevel 
             Some(c) => tailscale_words(&c.cached_state().await),
             None => None,
         };
-        values.push((pages::TAILSCALE_URL, tailscale.unwrap_or(NOT_HERE).into()));
+        // Remote access: the home network when it is on, else Tailscale's state.
+        let home = ui
+            .settings
+            .home_network()
+            .filter(|h| h.setting())
+            .map(|_| "Home network");
+        let remote = match (home, tailscale) {
+            (Some(_), Some("Connected")) => "Home network, Tailscale",
+            (Some(h), _) => h,
+            (None, Some(t)) => t,
+            (None, None) => NOT_HERE,
+        };
+        values.push((pages::REMOTE_URL, remote.into()));
         values.push((pages::UPDATES_URL, updates::list_word(ui).into()));
         let perms = ui.registry().permissions();
         let developer = perms.bypass() || perms.full_access_allowed();

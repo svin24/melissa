@@ -93,6 +93,7 @@
     "melissa.dismissed.prealpha": ["melissa_banner", { 1: "dismissed" }],
     "melissa.sidebar": ["melissa_sidebar", { collapsed: "collapsed" }],
     "melissa.details.wide": ["melissa_details", { 0: "closed" }],
+    "melissa.dismissed.cert": ["melissa_cert", { 1: "done" }],
   };
 
   function mirror(key, value) {
@@ -835,7 +836,7 @@
     if (!button) {
       return;
     }
-    var code = button.parentElement && button.parentElement.querySelector("pre code");
+    var code = button.parentElement && button.parentElement.querySelector("pre code, code.addr");
     if (!code || !navigator.clipboard) {
       return;
     }
@@ -845,6 +846,50 @@
         button.textContent = "Copy";
       }, 1500);
     });
+  });
+
+  // "Set up this device" (home network certificate): "I did this" / "Not now" hide it in this
+  // browser for good; the cookie (LOOKS) has the server leave it out of later pages.
+  document.addEventListener("click", function (e) {
+    var button = e.target.closest ? e.target.closest("[data-cert-notice]") : null;
+    if (!button) {
+      return;
+    }
+    store("melissa.dismissed.cert", "1");
+    var box = button.closest(".cert-notice");
+    if (box) {
+      box.remove();
+    }
+  });
+
+  // The certificate page's "Check it works": load one image from the HTTPS address. It loads
+  // only where this browser trusts Melissa's certificate. Without script the link opens that
+  // address, and the browser's own warning means "not yet".
+  document.addEventListener("click", function (e) {
+    var link = e.target.closest ? e.target.closest("[data-cert-check]") : null;
+    if (!link) {
+      return;
+    }
+    e.preventDefault();
+    var works = document.getElementById("cert-works");
+    var notYet = document.getElementById("cert-not-yet");
+    var img = new Image();
+    var show = function (ok) {
+      if (works) {
+        works.hidden = !ok;
+      }
+      if (notYet) {
+        notYet.hidden = ok;
+      }
+      link.textContent = ok ? "Check it works" : "Check again";
+    };
+    img.onload = function () {
+      show(true);
+    };
+    img.onerror = function () {
+      show(false);
+    };
+    img.src = link.getAttribute("data-cert-check") + "?t=" + Date.now();
   });
 
   // Copy on a setup password card: the value comes from the server (POST, same origin,

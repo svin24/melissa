@@ -329,7 +329,26 @@ impl Ui {
             owners: Owners { creators, owner },
             names,
             prefs: self.settings.prefs(),
+            home: self.home_links(),
+            cert_notice_dismissed: crate::looks::current().cert_notice_dismissed,
         }
+    }
+
+    /// App links by name, while home network HTTPS serves and apps are open to the home
+    /// network (in force, not only wanted).
+    pub(crate) fn home_links(&self) -> Option<crate::state::HomeLinks> {
+        let home = self.settings.home_network()?;
+        let open = self.settings.app_access()?.view().for_links();
+        (open == melissa_settings::app_access::AppAccess::HomeNetwork && home.serving()).then(
+            || crate::state::HomeLinks {
+                host: home.host(),
+                https_port: home.https_port(),
+                lan_ip: home
+                    .certificate()
+                    .and_then(|c| c.ip)
+                    .map(|ip| ip.to_string()),
+            },
+        )
     }
 
     /// Render a page with the rail for a visitor who came in at `host` (app links).

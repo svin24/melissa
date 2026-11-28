@@ -2411,6 +2411,12 @@ pub use network::{
     add_link_form, link_row, network_box, network_card, AddLinkForm, NetworkCard, NetworkLink,
     NetworkSwitch, APP_NETWORK_ID,
 };
+mod home_network;
+pub use home_network::{
+    address_card, address_line, cert_notice, cert_page_body, home_network_card, qr_code,
+    tailscale_summary, AddressCard, AddressRow, CertCheck, CertPage, DeviceChoice, HomeNetworkCard,
+    HomeNetworkOn, CERT_NOTICE_ID, HOME_NETWORK_ID, HOME_NETWORK_ON, HOME_NETWORK_SWITCH,
+};
 mod mobile;
 pub use mobile::{
     back_link, composer_caption, menu_cancel, menu_head, new_agent_round, phone_view, sheet_avatar,
