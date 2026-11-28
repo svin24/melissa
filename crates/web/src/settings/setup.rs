@@ -40,9 +40,10 @@ use super::{
 };
 use crate::{
     components::{
-        busy_button, link_button, live_region, notice, notice_link, provider_tiles, radio_list,
-        select_field_at, setup_actions, setup_page, setup_submit, text_field, Btn, Choice,
-        ProviderTile, RadioRow, TileLink, Tone,
+        busy_button, disabled_fieldset, link_button, live_region, notice, notice_link,
+        provider_tiles, radio_list, select_field_at, setup_actions, setup_actions_with, setup_page,
+        setup_submit, text_field, Btn, Choice, PostAction, ProviderTile, RadioRow, SetupActions,
+        TileLink, Tone,
     },
     feed::backend_label,
     ui::Ui,
@@ -395,27 +396,25 @@ fn restore_page(ui: &Ui) -> Markup {
         .backups
         .as_ref()
         .and_then(|env| melissa_hoststatus::read(&env.drives_file).ok().flatten());
-    let names: Vec<(String, String, String)> = drives
+    let names: Vec<(String, String, String, bool)> = drives
         .iter()
         .flat_map(|d| d.drives.iter())
         .filter(|d| d.usable || d.backup)
         .map(|d| {
             (
                 d.id.clone(),
-                d.label
-                    .clone()
-                    .or_else(|| d.model.clone())
-                    .unwrap_or_else(|| "Unnamed drive".into()),
+                super::backups::drive_name(d),
                 super::backups::size_words(d.size_bytes),
+                d.connected,
             )
         })
         .collect();
     let rows: Vec<RadioRow<'_>> = names
         .iter()
-        .map(|(id, title, size)| RadioRow {
+        .map(|(id, title, size, connected)| RadioRow {
             value: id,
             title,
-            badge: Some(("Connected", Tone::Ok)),
+            badge: connected.then_some(("Connected", Tone::Ok)),
             sub: size,
             icon: Some(crate::components::Glyph::Server),
             checked: false,
@@ -427,10 +426,12 @@ fn restore_page(ui: &Ui) -> Markup {
         label: "The latest backup",
         enabled: false,
     }];
+    let fresh: &[(&str, &str)] = &[("start", "fresh")];
+    let back = SetupStep::Start.href();
     let content = html! {
-        (notice("Restoring a whole device from here comes in a later version. Start fresh for now; once the backup drive is set up in Settings \u{2192} Backups, apps can be restored there one by one.", Tone::Attention))
-        div.stack {
-            fieldset.plain-fieldset disabled {
+        (disabled_fieldset(
+            "Restoring a whole device from here comes in a later version. Start fresh for now; once the backup drive is set up in Settings \u{2192} Backups, apps can be restored there one by one.",
+            html! {
                 @if rows.is_empty() {
                     p.quiet { "No backup drive found. Plug it in first." }
                 } @else {
@@ -439,17 +440,18 @@ fn restore_page(ui: &Ui) -> Markup {
                 (select_field_at("backup", "Backup", &backups, Some("latest")))
                 (text_field("key", "Recovery key", "", "XXXX-XXXX-XXXX-…", "text",
                     Some("Nine groups of four letters and digits.")))
-            }
-        }
-        div.action-row.setup-actions {
-            (busy_button(Btn::primary(), "Restore"))
-            form.inline method="post" action=(START_URL) {
-                (crate::components::csrf_field())
-                input type="hidden" name="start" value="fresh";
-                button.(Btn::secondary()) type="submit" { "Start fresh instead" }
-            }
-            (link_button(Btn::link(), &SetupStep::Start.href(), "Back"))
-        }
+            },
+        ))
+        (setup_actions_with(&SetupActions {
+            primary: busy_button(Btn::primary(), "Restore"),
+            secondary: Some(PostAction {
+                action: START_URL,
+                label: "Start fresh instead",
+                fields: fresh,
+            }),
+            back: Some(&back),
+            ..SetupActions::default()
+        }))
     };
     setup_page(
         &["Start", "Restore", "Check"],
@@ -487,12 +489,16 @@ async fn step(
     if let Some(r) = members_away() {
         return r;
     }
-    match key.as_str() {
-        "start" => return step_page(SetupStep::Start, start_form()).into_response(),
-        "restore" => return restore_page(&ui).into_response(),
-        _ => {}
+    if key == "restore" {
+        return restore_page(&ui).into_response();
     }
-    let Some(step) = SetupStep::from_key(&key) else {
+    // Start isn't among the steps that can be put off (`from_key`), but has its page.
+    let step = if key == SetupStep::Start.key() {
+        Some(SetupStep::Start)
+    } else {
+        SetupStep::from_key(&key)
+    };
+    let Some(step) = step else {
         return (StatusCode::NOT_FOUND, crate::pages::not_found()).into_response();
     };
     let content = match step {

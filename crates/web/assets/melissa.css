@@ -5535,6 +5535,29 @@ main:empty {
   color: var(--color-text-disabled);
 }
 
+/* The masked key's Show and Copy, top right like a code block's Copy; Copy needs the
+   clipboard (`can-copy`). */
+.key-block .key-actions {
+  position: absolute;
+  top: var(--space-1);
+  right: var(--space-1);
+  display: flex;
+  gap: var(--space-1);
+}
+
+.key-block .key-actions .copy-secret {
+  display: none;
+}
+
+.can-copy .key-block .key-actions .copy-secret {
+  display: inline-flex;
+}
+
+/* Room for two buttons (the code block's room for one, twice). */
+.key-block:has(.key-actions) pre {
+  padding-right: calc(4.75rem * 2);
+}
+
 /* The recovery key, shown once: larger monospaced text that wraps between its groups. */
 .key-block pre code {
   font-size: var(--font-size-lg);

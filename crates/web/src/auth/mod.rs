@@ -214,6 +214,9 @@ pub(crate) fn sensitive(method: &Method, path: &str) -> bool {
             "/api/settings/reset",
             // Restoring replaces an app's data.
             "/ui/settings/backups/restore",
+            // The recovery key opens every backup: shown, copied or downloaded only after the
+            // password again.
+            "/ui/settings/backups/recovery-key",
         ]
         .iter()
         .any(|p| under(path, p))

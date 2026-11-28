@@ -2442,11 +2442,14 @@ pub use threads::{
     ThreadLink, ThreadMessage, ThreadPanel, DETAILS_CONVERSATIONS_ID, THREAD_SLOT_ID,
 };
 mod backups;
-pub use backups::{check_box, key_block, radio_list, section_steps, RadioRow};
+pub use backups::{
+    check_box, disabled_fieldset, key_block, post_button, post_button_with, radio_list,
+    reload_on_back, section_steps, KeyBlock, RadioRow,
+};
 mod onboarding;
 pub use onboarding::{
-    notice_link, setup_actions, setup_checklist, setup_page, setup_submit, suggestion_chips,
-    ChecklistItem, Suggestion, CHECKLIST_ID,
+    notice_link, setup_actions, setup_actions_with, setup_checklist, setup_page, setup_submit,
+    suggestion_chips, ChecklistItem, PostAction, SetupActions, Suggestion, CHECKLIST_ID,
 };
 
 /// A provider's logo where Melissa ships one for `name` (a backend name, provider id or ACP

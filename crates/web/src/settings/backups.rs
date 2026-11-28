@@ -24,11 +24,16 @@
 //! "Restore everything" and picking an older backup are shown disabled with the reason: root has
 //! no request for them yet (PLAN Q113).
 //!
-//! Routes (owner only, `crate::auth::OWNER_PREFIXES`; restore also needs the password again):
-//! `GET /settings/backups[?drive=1]`, `GET /ui/settings/backups[?drive=1]` (the region, polled
-//! while something runs), `POST /ui/settings/backups/{scan|drive|encryption|setup|key-saved|start|
-//! run|when|keep|restore}`, `GET /ui/settings/backups/recovery-key` (the key as a text file while
-//! the owner hasn't confirmed it).
+//! Routes (owner only, `crate::auth::OWNER_PREFIXES`; restore and the key also need the password
+//! again): `GET /settings/backups[?drive=1]`, `GET /ui/settings/backups[?drive=1]` (the region,
+//! polled while something runs), `POST /ui/settings/backups/{scan|drive|cancel-drive|encryption|
+//! setup|key-saved|start|run|when|keep|restore|withdraw}`, `POST /ui/settings/backups/recovery-key`
+//! (the key as a text file) and `.../recovery-key/reveal` (Show, Copy), both same-page only and
+//! only until the owner confirmed the key. Every answer is `no-store`.
+//!
+//! Requests nobody takes (root's unit or the host's helper not running) stop counting after
+//! [`PENDING_STALE_SECS`]: the page says who didn't answer and offers to withdraw them. A
+//! `running` in the status older than the unit may run is left over from a run that died.
 
 use std::path::{Path as FsPath, PathBuf};
 
@@ -71,6 +76,13 @@ const RESCAN_AFTER_SECS: u64 = 300;
 const WEEKLY_KEEP: [u32; 3] = [2, 4, 8];
 const DAILY_KEEP: [u32; 2] = [7, 14];
 const MONTHLY_KEEP: [u32; 4] = [0, 3, 6, 12];
+/// A request root or the host helper hasn't taken for this long is left over (the unit or the
+/// helper isn't running): it no longer keeps the page waiting, and the page says so (like
+/// Updates, `melissa_settings::updates::PENDING_STALE_SECS`).
+const PENDING_STALE_SECS: u64 = melissa_settings::updates::PENDING_STALE_SECS;
+/// `status.running` this old is left over from a run that died: the unit is stopped after
+/// `TimeoutStartSec=12h` (melissa-backup.service), so no run lasts longer.
+const RUNNING_STALE_SECS: i64 = 12 * 3600 + 600;
 
 /// Where Settings → Backups reads and writes (the container's directories; temporary ones in
 /// tests). `None` in [`super::SettingsParts`]: not a container install.
@@ -105,13 +117,44 @@ impl BackupEnv {
         Requester::new(&self.request_dir, &self.status_dir, self.audit.clone())
     }
 
-    /// The names of the requests root hasn't taken yet (not the temporary dot files).
+    /// The names of the requests root hasn't taken yet (not the temporary dot files, not the
+    /// left-over ones).
     fn waiting(&self) -> Vec<String> {
-        names(&self.request_dir)
+        names(&self.request_dir, Age::Fresh)
+    }
+
+    /// Requests left over for longer than [`PENDING_STALE_SECS`]: root's and the host
+    /// helper's backup ones (the host's directory also holds Updates' requests: not those).
+    fn stale(&self) -> Vec<(PathBuf, String)> {
+        let mine = names(&self.request_dir, Age::Stale)
+            .into_iter()
+            .filter(|n| n == CONFIG_REQUEST || Request::from_name(n).is_some())
+            .map(|n| (self.request_dir.join(&n), n));
+        let host = names(&self.host_request_dir, Age::Stale)
+            .into_iter()
+            .filter(|n| host_request_name(n))
+            .map(|n| (self.host_request_dir.join(&n), n));
+        mine.chain(host).collect()
+    }
+
+    /// Take back requests nobody answered (and, for Cancel, the drive request): only the
+    /// fixed names this page leaves.
+    fn withdraw(&self, paths: &[(PathBuf, String)]) -> Result<(), String> {
+        for (path, _) in paths {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("removing {}: {e}", path.display())),
+            }
+        }
+        Ok(())
     }
 
     /// The settings change root hasn't taken yet (the server's own file).
-    fn pending_config(&self) -> Option<ConfigRequest> {
+    fn pending_config(&self, waiting: &[String]) -> Option<ConfigRequest> {
+        if !waiting.iter().any(|n| n == CONFIG_REQUEST) {
+            return None;
+        }
         let path = self.request_dir.join(CONFIG_REQUEST);
         let meta = std::fs::symlink_metadata(&path).ok()?;
         if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
@@ -122,15 +165,28 @@ impl BackupEnv {
 
     /// A drive the host helper was asked to use and hasn't answered yet.
     fn drive_waiting(&self) -> Option<String> {
-        names(&self.host_request_dir).into_iter().find_map(|n| {
-            n.strip_prefix("backup-drive-use-")
-                .filter(|id| melissa_hoststatus::valid_id(id))
-                .map(str::to_string)
-        })
+        names(&self.host_request_dir, Age::Fresh)
+            .into_iter()
+            .find_map(|n| {
+                n.strip_prefix("backup-drive-use-")
+                    .filter(|id| melissa_hoststatus::valid_id(id))
+                    .map(str::to_string)
+            })
+    }
+
+    /// The drive requests waiting for the host helper (Cancel takes them back).
+    fn drive_requests(&self) -> Vec<(PathBuf, String)> {
+        names(&self.host_request_dir, Age::Any)
+            .into_iter()
+            .filter(|n| n.starts_with("backup-drive-use-") && host_request_name(n))
+            .map(|n| (self.host_request_dir.join(&n), n))
+            .collect()
     }
 
     fn scan_waiting(&self) -> bool {
-        self.host_request_dir.join("drives-scan").exists()
+        names(&self.host_request_dir, Age::Fresh)
+            .iter()
+            .any(|n| n == "drives-scan")
     }
 
     /// Leave a request for the host helper (an empty file; it acts on the name only).
@@ -147,13 +203,43 @@ impl BackupEnv {
     }
 }
 
-/// Plain file names in `dir` (none when it can't be read).
-fn names(dir: &FsPath) -> Vec<String> {
+/// The host helper's request names this page leaves.
+fn host_request_name(n: &str) -> bool {
+    n == "drives-scan"
+        || n.strip_prefix("backup-drive-use-")
+            .is_some_and(melissa_hoststatus::valid_id)
+}
+
+/// Which requests [`names`] lists, by age.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Age {
+    /// Younger than [`PENDING_STALE_SECS`] (a time in the future counts as young).
+    Fresh,
+    /// Older.
+    Stale,
+    Any,
+}
+
+/// Plain file names in `dir` of that age (none when it can't be read).
+fn names(dir: &FsPath, age: Age) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
+    let now = std::time::SystemTime::now();
+    let fresh = |e: &std::fs::DirEntry| {
+        e.metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_none_or(|a| a.as_secs() <= PENDING_STALE_SECS)
+    };
     let mut out: Vec<String> = entries
         .filter_map(Result::ok)
+        .filter(|e| match age {
+            Age::Fresh => fresh(e),
+            Age::Stale => !fresh(e),
+            Age::Any => true,
+        })
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| !n.starts_with('.'))
         .collect();
@@ -173,39 +259,47 @@ struct Facts {
     pending_config: Option<ConfigRequest>,
     drive_waiting: Option<String>,
     scanning: bool,
-    key: Option<String>,
+    /// The one-time recovery key's file is there (its contents are read only when it is
+    /// revealed, [`reveal_key`]).
+    key_waiting: bool,
+    /// Requests nobody took for [`PENDING_STALE_SECS`].
+    stale: Vec<(PathBuf, String)>,
 }
 
 impl Facts {
     fn read(env: &BackupEnv) -> Self {
         let requester = env.requester();
-        let (status, status_error) = match requester.status() {
+        let (mut status, status_error) = match requester.status() {
             Ok(s) => (s, None),
             Err(e) => (Status::default(), Some(e.to_string())),
         };
+        // A run that died (root crashed, the unit was killed) left `running` behind.
+        if status
+            .running
+            .as_ref()
+            .is_some_and(|r| melissa_backup::now().saturating_sub(r.started) > RUNNING_STALE_SECS)
+        {
+            status.running = None;
+        }
         let (drives, drives_error) = match melissa_hoststatus::read(&env.drives_file) {
             Ok(d) => (d, None),
             Err(e) => (None, Some(e.to_string())),
         };
-        let key = if status.recovery_key_pending {
-            requester
-                .pending_key()
-                .ok()
-                .flatten()
-                .map(|k| k.expose().to_string())
-        } else {
-            None
-        };
+        let key_waiting = status.recovery_key_pending
+            && std::fs::symlink_metadata(env.status_dir.join(melissa_backup::status::KEY_FILE))
+                .is_ok_and(|m| m.is_file());
+        let waiting = env.waiting();
         Self {
             status,
             status_error,
             drives,
             drives_error,
-            waiting: env.waiting(),
-            pending_config: env.pending_config(),
+            pending_config: env.pending_config(&waiting),
+            waiting,
             drive_waiting: env.drive_waiting(),
             scanning: env.scan_waiting(),
-            key,
+            key_waiting,
+            stale: env.stale(),
         }
     }
 
@@ -294,6 +388,12 @@ fn stage(f: &Facts, change_drive: bool) -> Stage {
             "This host doesn't list its drives for Melissa yet. Run install.sh again on the host."
         });
     }
+    if f.status_error.is_some() {
+        // Never a setup step or "Off" made up from a status that couldn't be read.
+        return Stage::Unavailable(
+            "Melissa couldn't read the backup status. Try again in a minute.",
+        );
+    }
     if let Some(id) = &f.drive_waiting {
         return Stage::GettingDrive(id.clone());
     }
@@ -314,7 +414,7 @@ fn stage(f: &Facts, change_drive: bool) -> Stage {
     if !f.set_up() {
         return Stage::Encryption;
     }
-    if f.status.recovery_key_pending && f.key.is_some() && !f.asked("ack-key") {
+    if f.key_waiting && !f.asked("ack-key") {
         return Stage::Key;
     }
     if f.status.last_backup.is_none() && f.status.running.is_none() && !f.asked("run") {
@@ -368,7 +468,7 @@ fn moment(secs: i64, now: &Zoned, hours: Hours) -> String {
 }
 
 /// A drive's name: its label, else the disk's model.
-fn drive_name(d: &Drive) -> String {
+pub(crate) fn drive_name(d: &Drive) -> String {
     d.label
         .clone()
         .filter(|l| !l.trim().is_empty())
@@ -666,6 +766,20 @@ fn keep_view(f: &Facts, locked: bool) -> KeepView {
     }
 }
 
+/// Requests nobody took: who didn't answer (root's unit or the host's helper).
+fn stale_words(f: &Facts) -> Option<String> {
+    if f.stale.is_empty() {
+        return None;
+    }
+    let host = f.stale.iter().any(|(_, n)| host_request_name(n));
+    let root = f.stale.iter().any(|(_, n)| !host_request_name(n));
+    Some(match (root, host) {
+        (true, true) => "The backup service and the host's helper didn't answer for over 10 minutes. Withdraw the requests and try again; if it happens again, run install.sh again on the host.".into(),
+        (false, true) => "The host's helper didn't answer for over 10 minutes. Withdraw the request and try again; if it happens again, run install.sh again on the host.".into(),
+        _ => "The backup service didn't answer for over 10 minutes. Withdraw the requests and try again; if it happens again, restart Melissa.".into(),
+    })
+}
+
 fn view(ui: &Ui, headers: &HeaderMap, change_drive: bool, opts: ViewOpts) -> BackupsView {
     let Some(env) = ui.settings.parts().backups.as_ref() else {
         return BackupsView::unavailable("Backups work on the container install only.");
@@ -673,20 +787,16 @@ fn view(ui: &Ui, headers: &HeaderMap, change_drive: bool, opts: ViewOpts) -> Bac
     let hours = Hours::pick(ui.settings.prefs().time_format, headers);
     let now = local_now();
     let f = Facts::read(env);
-    let mut flash = opts.flash;
-    if flash.is_none() {
-        if let Some(e) = &f.status_error {
-            tracing::warn!("backup status: {e}");
-            flash = Some(Flash {
-                text: "Couldn't read the backup status. Try again in a minute.".into(),
-                tone: Tone::Caution,
-            });
-        }
+    if let Some(e) = &f.status_error {
+        tracing::warn!("backup status: {e}");
     }
     let st = stage(&f, change_drive);
     let mut v = BackupsView {
-        flash,
+        flash: opts.flash,
         change_drive: change_drive && st == Stage::Drive,
+        // Root may be writing it right now: look again.
+        live: f.status_error.is_some(),
+        stale: stale_words(&f),
         ..BackupsView::default()
     };
     let drive = f.backup_drive();
@@ -746,11 +856,9 @@ fn view(ui: &Ui, headers: &HeaderMap, change_drive: bool, opts: ViewOpts) -> Bac
             v.body = BackupsBody::SettingUp(name);
         }
         Stage::Key => {
-            v.no_store = true;
-            v.body = BackupsBody::Key {
-                key: f.key.clone().unwrap_or_default(),
-                error: opts.error,
-            };
+            // Masked: Show, Copy and Download each ask for the password again (sensitive
+            // POSTs), so the key is never in the page's first HTML.
+            v.body = BackupsBody::Key { error: opts.error };
         }
         Stage::Schedule => {
             v.body = BackupsBody::Schedule(ScheduleStep {
@@ -1133,24 +1241,22 @@ impl PageQuery {
     }
 }
 
-/// The region alone (htmx answers and its poll); never cached while it shows the key.
-fn reply(v: &BackupsView) -> Response {
-    let mut res = bp::backups_region(v).into_response();
-    if v.no_store {
-        res.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    }
+/// Every Backups answer is `no-store` (the state changes under it, and a revealed key must not
+/// come back from a cache); the page also reloads when the browser brings it back from its
+/// back/forward cache (`data-reload-on-back`, melissa.js).
+pub(super) fn no_store(mut res: Response) -> Response {
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
 }
 
+/// The region alone (htmx answers and its poll).
+fn reply(v: &BackupsView) -> Response {
+    no_store(bp::backups_region(v).into_response())
+}
+
 async fn full_page(ui: &Ui, v: BackupsView) -> Response {
-    let no_store = v.no_store;
-    let mut res = ui.framed(|f| bp::backups_page(f, &v)).await.into_response();
-    if no_store {
-        res.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    }
-    res
+    no_store(ui.framed(|f| bp::backups_page(f, &v)).await.into_response())
 }
 
 /// Answer a form: the region for htmx, the whole page otherwise.
@@ -1262,6 +1368,67 @@ pub(super) async fn scan(State(ui): State<Ui>, headers: HeaderMap) -> Response {
     .await
 }
 
+/// `POST /ui/settings/backups/withdraw`: take back the requests nobody answered for
+/// [`PENDING_STALE_SECS`] (fixed names only).
+pub(super) async fn withdraw(State(ui): State<Ui>, headers: HeaderMap) -> Response {
+    let flash = match ui.settings.parts().backups.as_ref() {
+        None => not_here(),
+        Some(env) => {
+            let stale = env.stale();
+            match env.withdraw(&stale) {
+                Ok(()) => {
+                    if !stale.is_empty() {
+                        let names: Vec<&str> = stale.iter().map(|(_, n)| n.as_str()).collect();
+                        ui.settings.audit(
+                            "settings.backup",
+                            "ui",
+                            &format!("unanswered requests withdrawn: {}", names.join(", ")),
+                            None,
+                        );
+                    }
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("withdrawing backup requests: {e}");
+                    failed_flash()
+                }
+            }
+        }
+    };
+    answer(
+        &ui,
+        &headers,
+        false,
+        ViewOpts {
+            flash,
+            ..ViewOpts::default()
+        },
+    )
+    .await
+}
+
+/// `POST /ui/settings/backups/cancel-drive`: "Getting the drive ready" takes too long: take the
+/// drive request back (the helper may still have mounted it; the list says).
+pub(super) async fn cancel_drive(State(ui): State<Ui>, headers: HeaderMap) -> Response {
+    let flash = match ui.settings.parts().backups.as_ref() {
+        None => not_here(),
+        Some(env) => env.withdraw(&env.drive_requests()).err().and_then(|e| {
+            tracing::warn!("cancelling the drive request: {e}");
+            failed_flash()
+        }),
+    };
+    answer(
+        &ui,
+        &headers,
+        true,
+        ViewOpts {
+            flash,
+            ..ViewOpts::default()
+        },
+    )
+    .await
+}
+
 #[derive(Deserialize, Default)]
 pub(super) struct DriveForm {
     #[serde(default)]
@@ -1288,6 +1455,19 @@ pub(super) async fn choose_drive(
         .await;
     };
     let f = Facts::read(env);
+    if let Some(flash) = busy_flash(&f) {
+        // The host helper refuses a new drive while a run holds the old one.
+        return answer(
+            &ui,
+            &headers,
+            true,
+            ViewOpts {
+                flash: Some(flash),
+                ..ViewOpts::default()
+            },
+        )
+        .await;
+    }
     let id = form.drive.trim();
     // Exactly one listed filesystem with this id (a copied drive is refused, as the helper does).
     let listed = f.drives.as_ref().and_then(|d| {
@@ -1392,6 +1572,19 @@ pub(super) async fn setup(
         .await;
     };
     let f = Facts::read(env);
+    if let Some(flash) = busy_flash(&f) {
+        return answer(
+            &ui,
+            &headers,
+            false,
+            ViewOpts {
+                encrypt: Some(encrypt),
+                flash: Some(flash),
+                ..ViewOpts::default()
+            },
+        )
+        .await;
+    }
     let target = f
         .backup_drive()
         .filter(|d| d.connected)
@@ -1433,15 +1626,65 @@ pub(super) async fn setup(
     .await
 }
 
-/// `GET /ui/settings/backups/recovery-key`: the new key as a small text file (the key, the
-/// device's name and the date), while the owner hasn't confirmed it; 404 after.
-pub(super) async fn recovery_key(State(ui): State<Ui>) -> Response {
-    let Some(env) = ui.settings.parts().backups.as_ref() else {
-        return StatusCode::NOT_FOUND.into_response();
+/// The one-time key, while the owner hasn't confirmed it: gone once `ack-key` was asked for
+/// (root may not have removed the file yet).
+fn pending_key(env: &BackupEnv) -> Option<melissa_backup::key::RecoveryKey> {
+    if env.waiting().iter().any(|n| n == "ack-key") {
+        return None;
+    }
+    env.requester().pending_key().ok().flatten()
+}
+
+/// `POST /ui/settings/backups/recovery-key/reveal` (password again; same page only): the key,
+/// for Show (htmx: the key block with the key) or Copy (`Accept: text/plain`: the bare key).
+/// Audited (never the key).
+pub(super) async fn reveal_key(
+    State(ui): State<Ui>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !crate::setup_password::from_this_page(&headers) {
+        return no_store((StatusCode::FORBIDDEN, "cross-site request rejected").into_response());
+    }
+    let Some(key) = ui.settings.parts().backups.as_ref().and_then(pending_key) else {
+        return no_store(StatusCode::GONE.into_response());
     };
-    let key = match env.requester().pending_key() {
-        Ok(Some(k)) => k,
-        _ => return StatusCode::NOT_FOUND.into_response(),
+    let copy = body.split(|b| *b == b'&').any(|p| p == b"purpose=copy");
+    ui.settings.audit(
+        "settings.backup",
+        "ui",
+        if copy {
+            "recovery key copied"
+        } else {
+            "recovery key shown"
+        },
+        None,
+    );
+    let text = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/plain"));
+    if text {
+        return no_store(
+            (
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                key.expose().to_string(),
+            )
+                .into_response(),
+        );
+    }
+    no_store(bp::key_shown(key.expose()).into_response())
+}
+
+/// `POST /ui/settings/backups/recovery-key` (password again; same page only): the new key as a
+/// small text file (the key, the device's name and the date), while the owner hasn't
+/// confirmed it; 410 after.
+pub(super) async fn recovery_key(State(ui): State<Ui>, headers: HeaderMap) -> Response {
+    if !crate::setup_password::from_this_page(&headers) {
+        return no_store((StatusCode::FORBIDDEN, "cross-site request rejected").into_response());
+    }
+    let Some(key) = ui.settings.parts().backups.as_ref().and_then(pending_key) else {
+        return no_store(StatusCode::GONE.into_response());
     };
     let device = ui
         .settings
@@ -1614,7 +1857,9 @@ fn pick_flash() -> Option<Flash> {
 
 /// Why settings can't change now (a backup or restore runs).
 fn busy_flash(f: &Facts) -> Option<Flash> {
-    (f.backing_up() || f.restoring().is_some()).then(|| Flash {
+    let busy =
+        f.status.running.is_some() || f.backing_up() || f.restoring().is_some() || f.asked("init");
+    busy.then(|| Flash {
         text: "Melissa is backing up or restoring. Try again when it's done.".into(),
         tone: Tone::Attention,
     })
@@ -1644,6 +1889,7 @@ pub(super) async fn start(
         .and_then(|s| parse_keep(&form.recent, &form.monthly, s, f.retention()).map(|r| (s, r)))
     {
         None => pick_flash(),
+        Some(_) if busy_flash(&f).is_some() => busy_flash(&f),
         Some(_) if !f.set_up() => Some(Flash {
             text: "Set up the drive first.".into(),
             tone: Tone::Attention,
@@ -2039,7 +2285,8 @@ mod tests {
             pending_config: None,
             drive_waiting: None,
             scanning: false,
-            key: None,
+            key_waiting: false,
+            stale: Vec::new(),
         }
     }
 
@@ -2047,6 +2294,10 @@ mod tests {
     fn the_stage_follows_the_real_state() {
         let mut f = facts();
         f.drives = None;
+        assert!(matches!(stage(&f, false), Stage::Unavailable(_)));
+        // An unreadable status is never a setup step.
+        let mut f = facts();
+        f.status_error = Some("bad".into());
         assert!(matches!(stage(&f, false), Stage::Unavailable(_)));
         let mut f = facts();
         let target = f.target();
@@ -2062,7 +2313,7 @@ mod tests {
         f.status.ready = true;
         f.status.target = target;
         f.status.recovery_key_pending = true;
-        f.key = Some("KEY".into());
+        f.key_waiting = true;
         assert_eq!(stage(&f, false), Stage::Key);
         f.waiting.push("ack-key".into());
         assert_eq!(stage(&f, false), Stage::Schedule);

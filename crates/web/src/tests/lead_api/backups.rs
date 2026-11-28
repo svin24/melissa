@@ -273,17 +273,56 @@ async fn setup_goes_drive_then_encryption_then_schedule() {
     assert!(region.contains("Setting up Data"), "{region}");
     b.clear();
 
-    // Root made the key: shown once, never cached, downloadable; Continue needs the tick.
+    // Root made the key: masked in the page (never in its first HTML), shown, copied or
+    // downloaded by a POST that needs the password again; never cached; Continue needs the
+    // tick.
     let key = melissa_backup::key::RecoveryKey::generate().unwrap();
     melissa_backup::status::offer_key(&b.path("backup-status"), &key).unwrap();
     let mut s = ready();
     s["recovery_key_pending"] = json!(true);
     b.status(s);
     let (_, h, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
-    assert!(page.contains(key.expose()), "the key is shown");
+    assert!(!page.contains(key.expose()), "masked until Show");
+    assert!(page.contains("hx-post=\"/ui/settings/backups/recovery-key/reveal\""));
+    assert!(page.contains("data-reload-on-back"));
     assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "no-store");
     assert!(page.contains("I saved the recovery key") && page.contains("required"));
-    let (status, h, text) = send(&b.app, get(&b.owner, "/ui/settings/backups/recovery-key")).await;
+    assert!(crate::auth::sensitive(
+        &axum::http::Method::POST,
+        "/ui/settings/backups/recovery-key/reveal"
+    ));
+    assert!(crate::auth::sensitive(
+        &axum::http::Method::POST,
+        "/ui/settings/backups/recovery-key"
+    ));
+    let (status, h, shown) = send(
+        &b.app,
+        post(&b.owner, "/ui/settings/backups/recovery-key/reveal", ""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    assert!(shown.contains(key.expose()));
+    // Not from another site.
+    let mut cross = as_(&b.owner, "POST", "/ui/settings/backups/recovery-key/reveal")
+        .body(Body::empty())
+        .unwrap();
+    cross.headers_mut().insert(
+        "sec-fetch-site",
+        axum::http::HeaderValue::from_static("cross-site"),
+    );
+    let (status, _, body) = send(&b.app, cross).await;
+    assert_ne!(status, StatusCode::OK);
+    assert!(!body.contains(key.expose()));
+    // A GET reads nothing.
+    let (status, _, body) = send(&b.app, get(&b.owner, "/ui/settings/backups/recovery-key")).await;
+    assert_ne!(status, StatusCode::OK);
+    assert!(!body.contains(key.expose()));
+    let (status, h, text) = send(
+        &b.app,
+        post(&b.owner, "/ui/settings/backups/recovery-key", ""),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "no-store");
     assert!(h
@@ -302,10 +341,23 @@ async fn setup_goes_drive_then_encryption_then_schedule() {
     )
     .await;
     assert_eq!(b.requests(), vec!["ack-key".to_string()]);
+    // Confirmed: refused at once, although root hasn't removed the file yet.
+    for uri in [
+        "/ui/settings/backups/recovery-key",
+        "/ui/settings/backups/recovery-key/reveal",
+    ] {
+        let (status, _, body) = send(&b.app, post(&b.owner, uri, "")).await;
+        assert_eq!(status, StatusCode::GONE, "{uri}");
+        assert!(!body.contains(key.expose()));
+    }
     b.clear();
     std::fs::remove_file(b.path("backup-status/recovery-key.txt")).unwrap();
-    let (status, _, _) = send(&b.app, get(&b.owner, "/ui/settings/backups/recovery-key")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "gone once confirmed");
+    let (status, _, _) = send(
+        &b.app,
+        post(&b.owner, "/ui/settings/backups/recovery-key", ""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE, "gone once confirmed");
 
     // Step 3: weekly on Sunday at 03:00 by default, keep 4 weekly and 6 monthly.
     b.status(ready());
@@ -404,4 +456,107 @@ async fn restoring_an_app_takes_the_word_and_a_listed_app() {
     .await;
     assert_eq!(b.requests(), vec!["restore-notes".to_string()]);
     assert!(region.contains("Restoring notes"), "{region}");
+}
+
+/// Make a request file look `secs` old.
+fn age(path: &std::path::Path, secs: u64) {
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn requests_nobody_answers_are_said_and_can_be_withdrawn() {
+    let b = backups_box("backups-stale");
+    b.drives(Some((DATA, true)));
+    b.status(backed_up(true));
+    // Root's unit isn't running: "run" waits for good.
+    send(&b.app, post(&b.owner, "/ui/settings/backups/run", "")).await;
+    let (_, _, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
+    assert!(page.contains("Backing up"), "fresh: it waits");
+    age(&b.path("backup-request/run"), 11 * 60);
+    let (_, _, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
+    assert!(page.contains("The backup service didn"), "{page}");
+    assert!(!page.contains("Backing up\u{2026}"), "no longer waits");
+    // Updates' requests in the host's directory are never touched.
+    std::fs::write(b.path("update-request/check"), "").unwrap();
+    age(&b.path("update-request/check"), 3600);
+    let (_, _, region) = send(&b.app, post(&b.owner, "/ui/settings/backups/withdraw", "")).await;
+    assert!(b.requests().is_empty());
+    assert_eq!(b.host_requests(), vec!["check".to_string()]);
+    assert!(!region.contains("didn"), "{region}");
+    assert!(b.fx.audit().contains("unanswered requests withdrawn: run"));
+    b.clear();
+
+    // Getting a drive ready has Cancel, which takes the drive request back.
+    b.drives(None);
+    send(
+        &b.app,
+        post(
+            &b.owner,
+            "/ui/settings/backups/drive",
+            &format!("drive={DATA}"),
+        ),
+    )
+    .await;
+    let (_, _, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
+    assert!(page.contains("/ui/settings/backups/cancel-drive"), "{page}");
+    let (_, _, region) = send(
+        &b.app,
+        post(&b.owner, "/ui/settings/backups/cancel-drive", ""),
+    )
+    .await;
+    assert!(b.host_requests().is_empty());
+    assert!(region.contains("Choose a drive for backups"), "{region}");
+
+    // A run root left behind when it died (older than the unit may run) doesn't count.
+    b.drives(Some((DATA, true)));
+    let mut s = backed_up(true);
+    s["running"] = json!({"action": "backup", "started": melissa_backup::now() - 13 * 3600, "step": "app notes"});
+    b.status(s);
+    let (_, _, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
+    assert!(!page.contains("Backing up\u{2026}"), "{page}");
+}
+
+#[tokio::test]
+async fn nothing_changes_while_a_run_holds_the_drive() {
+    let b = backups_box("backups-busy");
+    b.drives(Some((DATA, true)));
+    let mut s = backed_up(true);
+    s["running"] =
+        json!({"action": "backup", "started": melissa_backup::now() - 60, "step": "app notes"});
+    b.status(s);
+    for (uri, body) in [
+        (
+            "/ui/settings/backups/drive",
+            format!("drive={}", "33333333-3333-4333-8333-333333333333"),
+        ),
+        ("/ui/settings/backups/setup", "encrypt=on".to_string()),
+        (
+            "/ui/settings/backups/start",
+            "day=sun&hour=03&recent=4&monthly=6".to_string(),
+        ),
+    ] {
+        let (_, _, region) = send(&b.app, post(&b.owner, uri, &body)).await;
+        assert!(
+            region.contains("backing up or restoring"),
+            "{uri}: {region}"
+        );
+    }
+    assert!(b.requests().is_empty() && b.host_requests().is_empty());
+}
+
+#[tokio::test]
+async fn an_unreadable_status_is_said_not_guessed() {
+    let b = backups_box("backups-unreadable");
+    b.drives(Some((DATA, true)));
+    std::fs::write(b.path("backup-status/status.json"), "{not json").unwrap();
+    let (_, h, page) = send(&b.app, get(&b.owner, "/settings/backups")).await;
+    assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    assert!(
+        page.contains("couldn&#39;t read the backup status")
+            || page.contains("couldn't read the backup status"),
+        "{page}"
+    );
+    assert!(!page.contains("Encrypt backups") && !page.contains("Turn on backups"));
 }

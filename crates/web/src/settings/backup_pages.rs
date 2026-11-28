@@ -8,10 +8,11 @@ use crate::{
     components::{
         actions, announce_oob, announcer, busy_button, check_box, danger_confirm, disclosure,
         facts, inline_form, inline_select_with, key_block, link_button, live_region, narrow_only,
-        notice, plain_action, progress_bar, radio_list, section_steps, select_field, setting_card,
-        setting_card_with, setting_row, setting_row_with, settings_head, settings_head_busy,
-        settings_tools_oob, setup_submit, status_badge, toggle, wide_only, Btn, Choice,
-        DangerConfirm, Glyph, Mark, RadioRow, SettingsHead, Toggle, Tone,
+        notice, plain_action, post_button, progress_bar, radio_list, reload_on_back, section_steps,
+        select_field, setting_card, setting_card_with, setting_row, setting_row_with,
+        settings_head, settings_head_busy, settings_tools_oob, setup_submit, status_badge, toggle,
+        wide_only, Btn, Choice, DangerConfirm, Glyph, KeyBlock, Mark, RadioRow, SettingsHead,
+        Toggle, Tone,
     },
     pages::Frame,
 };
@@ -24,6 +25,9 @@ const SAID_ID: &str = "backups-said";
 const REGION_URL: &str = "/ui/settings/backups";
 const CHANGE_URL: &str = "/settings/backups?drive=1";
 const SCAN_URL: &str = "/ui/settings/backups/scan";
+pub const WITHDRAW_URL: &str = "/ui/settings/backups/withdraw";
+pub const CANCEL_DRIVE_URL: &str = "/ui/settings/backups/cancel-drive";
+pub const KEY_REVEAL_URL: &str = "/ui/settings/backups/recovery-key/reveal";
 const DRIVE_URL: &str = "/ui/settings/backups/drive";
 const ENCRYPTION_URL: &str = "/ui/settings/backups/encryption";
 const SETUP_URL: &str = "/ui/settings/backups/setup";
@@ -183,7 +187,10 @@ pub enum BackupsBody {
     GettingDrive(String),
     Encryption(EncryptionStep),
     SettingUp(String),
-    Key { key: String, error: Option<String> },
+    /// The key is masked here; Show and Copy fetch it ([`key_shown`]).
+    Key {
+        error: Option<String>,
+    },
     Schedule(ScheduleStep),
     Restoring(RestoringView),
     Normal(Box<NormalView>),
@@ -204,8 +211,8 @@ pub struct BackupsView {
     pub live: bool,
     /// The Drive step was opened with Change drive (its poll keeps it).
     pub change_drive: bool,
-    /// The page shows the recovery key: never cached.
-    pub no_store: bool,
+    /// Requests nobody answered: who didn't (Withdraw takes them back).
+    pub stale: Option<String>,
     /// Read out when a poll finds the work done.
     pub announce: Option<String>,
 }
@@ -229,8 +236,16 @@ pub fn backups_page(f: &Frame<'_>, v: &BackupsView) -> Markup {
         "Backups",
         None,
         head,
-        html! { (announcer(SAID_ID)) (body(v)) },
+        html! { (reload_on_back()) (announcer(SAID_ID)) (body(v)) },
     )
+}
+
+/// The revealed key, in place of the masked block (`POST .../recovery-key/reveal`).
+pub fn key_shown(key: &str) -> Markup {
+    key_block(&KeyBlock {
+        key: Some(key),
+        reveal: KEY_REVEAL_URL,
+    })
 }
 
 /// The region for htmx answers and its poll, with the head bar's tools out of band.
@@ -281,19 +296,24 @@ fn body(v: &BackupsView) -> Markup {
     };
     let content = html! {
         @if let Some(fl) = &v.flash { (notice(&fl.text, fl.tone)) }
+        @if let Some(s) = &v.stale {
+            (notice(s, Tone::Caution))
+            (actions(plain_action(WITHDRAW_URL, BACKUPS_ID, "Withdraw requests", false)))
+        }
         @match &v.body {
             BackupsBody::Unavailable(why) => (setting_card(None, setting_row("Backups", Some(why), html! {}))),
             BackupsBody::Drive(d) => (drive_step(d)),
             BackupsBody::GettingDrive(name) => (section_steps(&STEPS, 0, "Choose a drive for backups", None, html! {
                 (progress_bar(&format!("Getting {name} ready\u{2026}"), "", 0, 0))
                 p.quiet { "This takes up to a minute." }
+                (actions(plain_action(CANCEL_DRIVE_URL, BACKUPS_ID, "Cancel", false)))
             })),
             BackupsBody::Encryption(e) => (encryption_step(e)),
             BackupsBody::SettingUp(name) => (section_steps(&STEPS, 1, "Encryption", None, html! {
                 (progress_bar(&format!("Setting up {name}\u{2026}"), "", 0, 0))
                 p.quiet { "This takes about a minute." }
             })),
-            BackupsBody::Key { key, error } => (key_step(key, error.as_deref())),
+            BackupsBody::Key { error } => (key_step(error.as_deref())),
             BackupsBody::Schedule(s) => (schedule_step(s)),
             BackupsBody::Restoring(r) => (restoring(r)),
             BackupsBody::Normal(n) => (normal(n)),
@@ -401,15 +421,15 @@ fn encryption_step(e: &EncryptionStep) -> Markup {
     )
 }
 
-fn key_step(key: &str, error: Option<&str>) -> Markup {
+fn key_step(error: Option<&str>) -> Markup {
     section_steps(
         &STEPS,
         1,
         "Your recovery key",
-        Some("Melissa shows it only now. You need it to restore, also on a new device. Keep it somewhere other than this device: on paper or in a password manager."),
+        Some("Melissa shows it only until you confirm you saved it, and asks for your password first. You need it to restore, also on a new device. Keep it somewhere other than this device: on paper or in a password manager."),
         html! {
-            (key_block(key))
-            (actions(link_button(Btn::secondary().sm(), KEY_URL, "Download as a file")))
+            (key_block(&KeyBlock { key: None, reveal: KEY_REVEAL_URL }))
+            (actions(post_button(KEY_URL, Btn::secondary().sm(), "Download as a file")))
             @if let Some(e) = error { (notice(e, Tone::Caution)) }
             form.stack #backup-key-form method="post" action=(KEY_SAVED_URL) hx-post=(KEY_SAVED_URL)
                 hx-target={ "#" (BACKUPS_ID) } hx-swap="outerHTML" {
