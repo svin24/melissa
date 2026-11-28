@@ -1135,6 +1135,8 @@ async fn serve(
         factory_reset: melissa_settings::factory_reset::Requester::system(Some(
             audit_for_auth.clone(),
         )),
+        // The container's root backup unit (Settings → Backups); elsewhere none.
+        backups: melissa_web::BackupEnv::system(Some(audit_for_auth.clone())),
         // First-run setup after the claim (device name, provider, model, extras).
         onboarding: true,
     });

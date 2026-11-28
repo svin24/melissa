@@ -52,7 +52,9 @@ use serde::Deserialize;
 pub use auth::{bind_host, pages::log_setup_code, serve_host, Auth, Gate, Viewer};
 pub use axum::Router;
 pub use front::{serve, Front};
-pub use settings::{Catalog, CheckFn, ProbeFn, ProbeRequest, Settings, SettingsParts};
+pub use settings::{
+    backups::BackupEnv, Catalog, CheckFn, ProbeFn, ProbeRequest, Settings, SettingsParts,
+};
 pub use setup_password::{RevealedPassword, SetupError, SetupPasswords, SetupState};
 
 use components::Tone;
@@ -631,6 +633,7 @@ mod tests {
         mod about;
         mod apps;
         mod auth;
+        mod backups;
         mod details;
         mod mobile;
         mod reauth;
@@ -986,6 +989,8 @@ mod tests {
             tailscale: Option<melissa_settings::tailscale::TailscaleControl>,
             /// First-run setup on (its own tests; the others open the chat directly).
             onboarding: bool,
+            /// Settings → Backups with its directories under `dir` (its own tests).
+            backups: bool,
         }
 
         impl SettingsFixture {
@@ -1008,6 +1013,7 @@ mod tests {
                     setup: None,
                     tailscale: None,
                     onboarding: false,
+                    backups: false,
                 }
             }
 
@@ -1135,6 +1141,13 @@ mod tests {
                         self.dir.join("reset"),
                         Some(melissa_agent::AuditLog::new(self.dir.join("audit.jsonl"))),
                     )),
+                    backups: self.backups.then(|| BackupEnv {
+                        request_dir: self.dir.join("backup-request"),
+                        status_dir: self.dir.join("backup-status"),
+                        drives_file: self.dir.join("update/drives.json"),
+                        host_request_dir: self.dir.join("update-request"),
+                        audit: Some(melissa_agent::AuditLog::new(self.dir.join("audit.jsonl"))),
+                    }),
                     onboarding: self.onboarding,
                 })
             }

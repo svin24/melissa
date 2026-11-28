@@ -1831,12 +1831,26 @@ Roadmap (rough, phases may overlap):
     the host's own data disks are `in_use`; uninstall `--purge` stops while a drive is mounted. Still to verify on
     real hardware: the automount triggered from inside the container, udisks's eject beside Melissa's
     mount, exFAT/NTFS with restic. Open: whether a copied drive plugged in beside the backup drive
-    (same UUID) needs more than the refusal at adoption; a page-side "safely remove". (c) Settings UI: set up (encryption on by
-    default, the recovery key shown once with "I have written it down" → `ack-key`), schedule, retention,
-    last run per item, restore one app (pick a run). (d) First-run "restore this device": enter the key,
-    `adopt`, `restore_state`, redeploy each app from its backed-up spec, restore it; whether to offer the
-    raw k3s rollback there. (e) Unencrypted backups still hold k3s's keys (the raw snapshot) and
-    Melissa's settings in the clear: say so plainly in the UI. (f) A periodic `restic check` and telling
+    (same UUID) needs more than the refusal at adoption; a page-side "safely remove". (c) ~~Settings UI~~ Built 2026-11-28 (Settings → Backups, owner design "Draft — Backups"): the
+    3-step setup (drive from `drives.json` → `backup-drive-use-<uuid>`; encryption on by default, `config.json`
+    + `init`, the key shown once with Copy and Download, "I saved the recovery key" → `ack-key`; schedule
+    and keep → `config.json` + `run`), the status (last backup, next, Back up now, each app's mode and
+    result, drive away, waiting for the drive), the schedule, and Restore one app from the latest backup
+    (typed word RESTORE, password again, the 7-day safety copy said). The key appears after root's `init`
+    (the board shows it at once). Not built, shown disabled with the reason: **Restore everything** and
+    **picking an older backup** (no request lists a repository's snapshots or restores Melissa's state;
+    `restore-<app>@<t>` exists but the page has no snapshot list to pick from). Also open: the restore
+    report doesn't name the app (the page says "the restore finished"), no progress in bytes (the
+    progress bar is indeterminate), sizes are bytes added per run, not totals per app. (d) First-run
+    "restore this device": the setup's new first step (Start fresh / Restore from a backup) is built; the
+    Restore page (drive, backup, recovery key) is **shown disabled with the reason** and offers "Start
+    fresh instead", because root has no request yet to adopt a drive's repository with a typed key, list its
+    snapshots, `restore_state`, and redeploy each app from its backed-up spec. Whether to offer the raw k3s
+    rollback there is open. Security when it is built: it sits after the claim today (the setup code was
+    proven at /claim); if it moves before the claim it must take the setup code as well as the key, and
+    every name from the backup (apps, paths) is checked before use (PAIRING research source #11, Home
+    Assistant's backup path traversal). (e) Unencrypted backups still hold k3s's keys (the raw snapshot) and
+    Melissa's settings in the clear: said in the Encryption step's warning (2026-11-28). (f) A periodic `restic check` and telling
     the owner when backups fail or are overdue. (g) Nix packaging of the root unit (container only
     today). (h) Offsite (M4): a second repository on a VPS (rest-server or sftp) with the same engine.
     (i) Q112 (d): whether backups should keep rotated transcript files. (j) From

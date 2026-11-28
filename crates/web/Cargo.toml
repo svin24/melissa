@@ -10,6 +10,10 @@ description = "Melissa web UI: axum + maud, fixed component library, embedded ht
 melissa-agent = { workspace = true }
 melissa-appspec = { workspace = true }
 melissa-auth = { workspace = true }
+# Settings → Backups: the request files and status of the root backup unit, and the host's
+# drive list (both workspace crates, already in the server).
+melissa-backup = { workspace = true }
+melissa-hoststatus = { workspace = true }
 melissa-settings = { workspace = true }
 melissa-voice = { workspace = true }
 axum = { workspace = true, features = ["multipart"] }

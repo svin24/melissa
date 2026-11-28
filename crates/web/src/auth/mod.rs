@@ -150,6 +150,9 @@ const OWNER_PREFIXES: &[&str] = &[
     "/settings/reset",
     "/ui/settings/reset",
     "/api/settings/reset",
+    // Backups: the recovery key, the drive, restores.
+    "/settings/backups",
+    "/ui/settings/backups",
     // Plan usage reads the providers' usage with the agents' sign-ins (the JSON and the
     // Usage panel's views; members see the agents and devices at /usage).
     "/api/usage/providers",
@@ -207,6 +210,8 @@ pub(crate) fn sensitive(method: &Method, path: &str) -> bool {
             "/api/people",
             "/ui/settings/reset",
             "/api/settings/reset",
+            // Restoring replaces an app's data.
+            "/ui/settings/backups/restore",
         ]
         .iter()
         .any(|p| under(path, p))

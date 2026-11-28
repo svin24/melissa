@@ -1,0 +1,2115 @@
+//! Settings → Backups (owner design "Draft — Backups", 2026-11-28; docs/design/BACKUPS-2026-11-28.md).
+//!
+//! The server never backs anything up itself (the privilege split): it leaves fixed-name request
+//! files for root's `melissa-backup.service` in `backup-request` (`melissa_backup::request`) and
+//! reads root's `status.json` (and, once, the new recovery key) from `backup-status`; drives come
+//! from the host helper's `drives.json` (`melissa_hoststatus`), chosen with an empty
+//! `backup-drive-use-<uuid>` file in the update request directory. Every request is checked here
+//! against what Melissa listed (a listed, usable drive id; an app name from the last backup; the
+//! typed word), and again by root and the host helper, which act on names only.
+//!
+//! What the page shows follows the real state, so setup resumes by itself:
+//! 1. **Drive**: no backup drive yet (or "Change drive"): the drives as radio rows, the ones that
+//!    can't be used disabled with the reason. Choosing one asks the host helper to mount it.
+//! 2. **Encryption**: the drive is there but has no backups of this device: encryption on by
+//!    default; Continue asks root to set the drive up (`config.json` + `init`). With encryption
+//!    the recovery key is shown once (larger, Copy, Download) until "I saved the recovery key"
+//!    sends `ack-key`.
+//! 3. **Schedule**: set up, never backed up: When (Updates' pattern) and Keep; "Turn on backups"
+//!    saves them and starts the first backup (`run`).
+//!
+//! Then the status (last backup, next, Back up now with the Updates head bar's busy and disabled
+//! states), each app with how it is backed up and its last result, the schedule, encryption, the
+//! drive, and Restore (one app, the typed word RESTORE; root keeps the replaced data for 7 days).
+//! "Restore everything" and picking an older backup are shown disabled with the reason: root has
+//! no request for them yet (PLAN Q113).
+//!
+//! Routes (owner only, `crate::auth::OWNER_PREFIXES`; restore also needs the password again):
+//! `GET /settings/backups[?drive=1]`, `GET /ui/settings/backups[?drive=1]` (the region, polled
+//! while something runs), `POST /ui/settings/backups/{scan|drive|encryption|setup|key-saved|start|
+//! run|when|keep|restore}`, `GET /ui/settings/backups/recovery-key` (the key as a text file while
+//! the owner hasn't confirmed it).
+
+use std::path::{Path as FsPath, PathBuf};
+
+use axum::{
+    extract::{Form, Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+};
+use jiff::Zoned;
+use melissa_agent::AuditLog;
+use melissa_backup::{
+    config::{ConfigRequest, Day, Retention, Schedule, MAX_CONFIG_BYTES},
+    request::{Request, Requester, CONFIG_REQUEST},
+    status::{Report, Status},
+};
+use melissa_hoststatus::{Drive, DriveRequest, Drives, Reason};
+use melissa_settings::updates::{ago, now_secs, UpdateDay};
+use serde::Deserialize;
+
+use super::{
+    backup_pages::{
+        self as bp, AppRowView, BackupsBody, BackupsView, DriveRowView, DriveStep, EncryptionStep,
+        HeadState, KeepView, LastCard, NormalView, RestoreCard, RestoringView, ScheduleStep,
+        WhenView,
+    },
+    pages::Flash,
+    updates::{local_now, moment_words, utc_offset, when_words, zoned},
+};
+use crate::{components::Tone, is_htmx, time_format::Hours, ui::Ui};
+
+/// The word a restore asks for (always the same: app names can be long).
+pub(crate) const RESTORE_WORD: &str = "RESTORE";
+/// How long a finished restore's result stays on the page.
+const RESTORE_SHOWN_SECS: i64 = 86_400;
+/// A failed drive request is shown this long.
+const DRIVE_FAILURE_SHOWN_SECS: u64 = 600;
+/// Ask the host helper to look for drives again when its list is older than this.
+const RESCAN_AFTER_SECS: u64 = 300;
+/// "Keep" choices: the recent backups (weekly or daily, as the schedule runs) and monthly.
+const WEEKLY_KEEP: [u32; 3] = [2, 4, 8];
+const DAILY_KEEP: [u32; 2] = [7, 14];
+const MONTHLY_KEEP: [u32; 4] = [0, 3, 6, 12];
+
+/// Where Settings → Backups reads and writes (the container's directories; temporary ones in
+/// tests). `None` in [`super::SettingsParts`]: not a container install.
+#[derive(Debug, Clone)]
+pub struct BackupEnv {
+    /// Requests for root's backup unit (`melissa_backup::REQUEST_DIR`).
+    pub request_dir: PathBuf,
+    /// Root's status and the one-time recovery key (`melissa_backup::STATUS_DIR`).
+    pub status_dir: PathBuf,
+    /// The host helper's drive list (`melissa_hoststatus::DRIVES_FILE`).
+    pub drives_file: PathBuf,
+    /// Requests for the host helper (`melissa_hoststatus::REQUEST_DIR`).
+    pub host_request_dir: PathBuf,
+    pub audit: Option<AuditLog>,
+}
+
+impl BackupEnv {
+    /// This install's, where root's backup unit is (the container); else `None`.
+    pub fn system(audit: Option<AuditLog>) -> Option<Self> {
+        FsPath::new(melissa_backup::REQUEST_DIR)
+            .is_dir()
+            .then(|| Self {
+                request_dir: melissa_backup::REQUEST_DIR.into(),
+                status_dir: melissa_backup::STATUS_DIR.into(),
+                drives_file: melissa_hoststatus::DRIVES_FILE.into(),
+                host_request_dir: melissa_hoststatus::REQUEST_DIR.into(),
+                audit,
+            })
+    }
+
+    fn requester(&self) -> Requester {
+        Requester::new(&self.request_dir, &self.status_dir, self.audit.clone())
+    }
+
+    /// The names of the requests root hasn't taken yet (not the temporary dot files).
+    fn waiting(&self) -> Vec<String> {
+        names(&self.request_dir)
+    }
+
+    /// The settings change root hasn't taken yet (the server's own file).
+    fn pending_config(&self) -> Option<ConfigRequest> {
+        let path = self.request_dir.join(CONFIG_REQUEST);
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+            return None;
+        }
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    }
+
+    /// A drive the host helper was asked to use and hasn't answered yet.
+    fn drive_waiting(&self) -> Option<String> {
+        names(&self.host_request_dir).into_iter().find_map(|n| {
+            n.strip_prefix("backup-drive-use-")
+                .filter(|id| melissa_hoststatus::valid_id(id))
+                .map(str::to_string)
+        })
+    }
+
+    fn scan_waiting(&self) -> bool {
+        self.host_request_dir.join("drives-scan").exists()
+    }
+
+    /// Leave a request for the host helper (an empty file; it acts on the name only).
+    fn ask_host(&self, r: &DriveRequest) -> Result<(), String> {
+        let name = r.file_name().map_err(|e| e.to_string())?;
+        let path = self.host_request_dir.join(name);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .map(|_| ())
+            .map_err(|e| format!("writing {}: {e}", path.display()))
+    }
+}
+
+/// Plain file names in `dir` (none when it can't be read).
+fn names(dir: &FsPath) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    out.sort();
+    out
+}
+
+// --- What is known now -----------------------------------------------------------------------
+
+/// Everything the page is made from, read once per request.
+struct Facts {
+    status: Status,
+    status_error: Option<String>,
+    drives: Option<Drives>,
+    drives_error: Option<String>,
+    waiting: Vec<String>,
+    pending_config: Option<ConfigRequest>,
+    drive_waiting: Option<String>,
+    scanning: bool,
+    key: Option<String>,
+}
+
+impl Facts {
+    fn read(env: &BackupEnv) -> Self {
+        let requester = env.requester();
+        let (status, status_error) = match requester.status() {
+            Ok(s) => (s, None),
+            Err(e) => (Status::default(), Some(e.to_string())),
+        };
+        let (drives, drives_error) = match melissa_hoststatus::read(&env.drives_file) {
+            Ok(d) => (d, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let key = if status.recovery_key_pending {
+            requester
+                .pending_key()
+                .ok()
+                .flatten()
+                .map(|k| k.expose().to_string())
+        } else {
+            None
+        };
+        Self {
+            status,
+            status_error,
+            drives,
+            drives_error,
+            waiting: env.waiting(),
+            pending_config: env.pending_config(),
+            drive_waiting: env.drive_waiting(),
+            scanning: env.scan_waiting(),
+            key,
+        }
+    }
+
+    fn asked(&self, name: &str) -> bool {
+        self.waiting.iter().any(|n| n == name)
+    }
+
+    fn backup_drive(&self) -> Option<&Drive> {
+        self.drives.as_ref()?.backup_drive()
+    }
+
+    /// The backup drive's target, when the helper reports one Melissa may use.
+    fn target(&self) -> Option<PathBuf> {
+        self.backup_drive().and_then(Drive::target)
+    }
+
+    /// Root's backups are on the backup drive the helper reports.
+    fn set_up(&self) -> bool {
+        self.status.ready && self.target().is_some() && self.status.target == self.target()
+    }
+
+    /// The schedule and retention as they will be (a change root hasn't taken yet counts).
+    fn schedule(&self) -> Schedule {
+        self.pending_config
+            .as_ref()
+            .and_then(|c| c.schedule)
+            .or(self.status.schedule)
+            .unwrap_or_default()
+    }
+
+    fn retention(&self) -> Retention {
+        self.pending_config
+            .as_ref()
+            .and_then(|c| c.retention)
+            .or(self.status.retention)
+            .unwrap_or_default()
+    }
+
+    /// A backup runs or was asked for.
+    fn backing_up(&self) -> bool {
+        self.status
+            .running
+            .as_ref()
+            .is_some_and(|r| r.action == "backup")
+            || self.asked("run")
+    }
+
+    /// The app being restored (running or asked for).
+    fn restoring(&self) -> Option<String> {
+        if let Some(app) = self
+            .status
+            .running
+            .as_ref()
+            .and_then(|r| r.action.strip_prefix("restore "))
+        {
+            return Some(app.to_string());
+        }
+        self.waiting
+            .iter()
+            .find_map(|n| match Request::from_name(n) {
+                Some(Request::RestoreApp { app, .. }) => Some(app),
+                _ => None,
+            })
+    }
+}
+
+/// Which part of setup, or the status, the page shows.
+#[derive(Debug, PartialEq, Eq)]
+enum Stage {
+    Unavailable(&'static str),
+    Drive,
+    GettingDrive(String),
+    Encryption,
+    SettingUp,
+    Key,
+    Schedule,
+    Restoring(String),
+    Normal,
+}
+
+fn stage(f: &Facts, change_drive: bool) -> Stage {
+    if f.drives.is_none() {
+        return Stage::Unavailable(if f.drives_error.is_some() {
+            "Melissa couldn't read the host's list of drives. Run install.sh again on the host."
+        } else {
+            "This host doesn't list its drives for Melissa yet. Run install.sh again on the host."
+        });
+    }
+    if let Some(id) = &f.drive_waiting {
+        return Stage::GettingDrive(id.clone());
+    }
+    if let Some(app) = f.restoring() {
+        return Stage::Restoring(app);
+    }
+    if change_drive || f.target().is_none() {
+        return Stage::Drive;
+    }
+    let init_running = f
+        .status
+        .running
+        .as_ref()
+        .is_some_and(|r| r.action == "init");
+    if init_running || f.asked("init") {
+        return Stage::SettingUp;
+    }
+    if !f.set_up() {
+        return Stage::Encryption;
+    }
+    if f.status.recovery_key_pending && f.key.is_some() && !f.asked("ack-key") {
+        return Stage::Key;
+    }
+    if f.status.last_backup.is_none() && f.status.running.is_none() && !f.asked("run") {
+        return Stage::Schedule;
+    }
+    Stage::Normal
+}
+
+// --- Words -------------------------------------------------------------------------------------
+
+/// "4 TB", "51 GB", "640 MB" (decimal units, like disk makers; a non-breaking space).
+pub(crate) fn size_words(bytes: u64) -> String {
+    const UNITS: [(u64, &str); 3] = [
+        (1_000_000_000_000, "TB"),
+        (1_000_000_000, "GB"),
+        (1_000_000, "MB"),
+    ];
+    for (size, unit) in UNITS {
+        if bytes >= size {
+            let tenths = bytes * 10 / size;
+            return if tenths >= 100 || tenths.is_multiple_of(10) {
+                format!("{}\u{a0}{unit}", (bytes + size / 2) / size)
+            } else {
+                format!("{}.{}\u{a0}{unit}", tenths / 10, tenths % 10)
+            };
+        }
+    }
+    format!("{}\u{a0}MB", bytes.div_ceil(1_000_000).max(1))
+}
+
+/// "took 14 min", "took under a minute", "took 1 h 5 min".
+fn took_words(secs: i64) -> String {
+    let m = secs.max(0) / 60;
+    match m {
+        0 => "took under a minute".into(),
+        1..=59 => format!("took {m}\u{a0}min"),
+        _ if m % 60 == 0 => format!("took {}\u{a0}h", m / 60),
+        _ => format!("took {}\u{a0}h {}\u{a0}min", m / 60, m % 60),
+    }
+}
+
+/// "Today at 03:12", "Yesterday at 03:12", "26 Nov at 03:12".
+fn moment(secs: i64, now: &Zoned, hours: Hours) -> String {
+    let words = moment_words(u64::try_from(secs).unwrap_or(0), now, hours);
+    let words = words.strip_prefix("on ").unwrap_or(&words);
+    let mut chars = words.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// A drive's name: its label, else the disk's model.
+fn drive_name(d: &Drive) -> String {
+    d.label
+        .clone()
+        .filter(|l| !l.trim().is_empty())
+        .or_else(|| d.model.clone().filter(|m| !m.trim().is_empty()))
+        .unwrap_or_else(|| "Unnamed drive".into())
+}
+
+/// "4 TB · 2.1 TB free".
+fn drive_facts(d: &Drive) -> String {
+    match d.free_bytes {
+        Some(free) => format!("{} · {} free", size_words(d.size_bytes), size_words(free)),
+        None => size_words(d.size_bytes),
+    }
+}
+
+/// Why a drive can't be chosen, in words; None: it can.
+fn drive_reason(d: &Drive) -> Option<String> {
+    if d.usable {
+        return None;
+    }
+    Some(match d.reason {
+        Some(Reason::System) => {
+            "Melissa runs on this disk, so a backup here is lost with it".into()
+        }
+        Some(Reason::InUse) => match d.mounted_at.first() {
+            Some(at) => format!("The host already uses this disk (at {at})"),
+            None => "The host already uses this disk".into(),
+        },
+        Some(Reason::NotConnected) => "Not connected. Plug it in to use it.".into(),
+        Some(Reason::TooSmall) => "Too small: backups need at least 8\u{a0}GB".into(),
+        Some(Reason::ReadOnly) => "Read-only: Melissa can't write to it".into(),
+        Some(Reason::UnsupportedFs) => match d.fstype.as_str() {
+            "crypto_LUKS" => "Encrypted: unlock it on the host first".into(),
+            "vfat" => "FAT can't hold backups. Use ext4, xfs, btrfs, exFAT or NTFS.".into(),
+            _ => "Its format can't hold backups. Use ext4, xfs, btrfs, exFAT or NTFS.".into(),
+        },
+        Some(Reason::Other) | None => "Can't be used for backups".into(),
+    })
+}
+
+/// How many listed filesystems have this id (the host helper refuses a copied drive).
+fn copies(drives: &Drives, id: &str) -> usize {
+    drives.drives.iter().filter(|d| d.id == id).count()
+}
+
+/// The drive radio rows: every drive the host lists, usable ones first.
+fn drive_rows(f: &Facts) -> Vec<DriveRowView> {
+    let Some(drives) = &f.drives else {
+        return Vec::new();
+    };
+    let current = drives.backup_drive().map(|d| d.id.clone());
+    let mut rows: Vec<DriveRowView> = drives
+        .drives
+        .iter()
+        .map(|d| {
+            let reason = drive_reason(d).or_else(|| {
+                (copies(drives, &d.id) > 1)
+                    .then(|| "Two drives have the same id (a copied drive): unplug one".into())
+            });
+            let disabled = reason.is_some() || !drives.drives_shared || !d.connected;
+            let mut sub = match &reason {
+                Some(r) if matches!(d.reason, Some(Reason::System | Reason::InUse)) => r.clone(),
+                Some(r) => format!("{} · {r}", size_words(d.size_bytes)),
+                None => drive_facts(d),
+            };
+            if reason.is_none() && d.fs_warning() {
+                let fs = if d.fstype == "ntfs" { "NTFS" } else { "exFAT" };
+                sub.push_str(&format!(
+                    " · {fs}: works, but less safe if unplugged during a backup"
+                ));
+            }
+            DriveRowView {
+                id: d.id.clone(),
+                title: drive_name(d),
+                connected: d.connected,
+                sub,
+                disabled,
+                checked: false,
+            }
+        })
+        .collect();
+    rows.sort_by_key(|r| r.disabled);
+    let pick = current
+        .filter(|c| rows.iter().any(|r| &r.id == c && !r.disabled))
+        .or_else(|| rows.iter().find(|r| !r.disabled).map(|r| r.id.clone()));
+    for r in &mut rows {
+        r.checked = Some(&r.id) == pick.as_ref();
+    }
+    rows
+}
+
+/// How an app is backed up, from its last run's mode.
+fn how_words(mode: Option<&str>) -> &'static str {
+    match mode {
+        Some("dump") => "Database dump",
+        Some("live") => "Copied",
+        Some("skip") => "Left out (its settings say so)",
+        _ => "Paused briefly while copied",
+    }
+}
+
+/// "Backing up nextcloud (3 of 5)…" and the like, from root's step.
+fn backup_step_words(step: &str, apps: &[String]) -> String {
+    match step {
+        "Melissa's settings and data" => "Copying Melissa's settings and chats\u{2026}".into(),
+        "the cluster" => "Copying the system's settings\u{2026}".into(),
+        "removing old backups" => "Removing old backups\u{2026}".into(),
+        s => match s.strip_prefix("app ") {
+            Some(app) => match apps.iter().position(|a| a == app) {
+                Some(i) => format!("Backing up {app} ({} of {})\u{2026}", i + 1, apps.len()),
+                None => format!("Backing up {app}\u{2026}"),
+            },
+            None => "Backing up\u{2026}".into(),
+        },
+    }
+}
+
+fn restore_step_words(step: &str, app: &str) -> String {
+    match step {
+        "reading the backup" => "Reading the backup\u{2026}".into(),
+        "stopping the app" => format!("Stopping {app}\u{2026}"),
+        "loading the dump" => format!("Loading {app}'s database\u{2026}"),
+        _ => format!("Restoring {app}\u{2026}"),
+    }
+}
+
+/// The apps of a report, in its order.
+fn report_apps(r: &Report) -> Vec<String> {
+    r.items
+        .iter()
+        .filter_map(|i| i.item.strip_prefix("app:").map(str::to_string))
+        .collect()
+}
+
+/// "nextcloud wasn't backed up. The other 4 apps are." and its tone; None when all went well.
+fn failure_words(r: &Report) -> Option<(String, Tone)> {
+    if let Some(e) = &r.error {
+        let text = if e.contains("not connected") {
+            "The last backup didn't run: the drive wasn't connected.".to_string()
+        } else {
+            "The last backup didn't run. History has the reason.".to_string()
+        };
+        return Some((text, Tone::Caution));
+    }
+    let failed = |prefix: &str| -> Vec<String> {
+        r.items
+            .iter()
+            .filter(|i| !i.ok)
+            .filter_map(|i| i.item.strip_prefix(prefix).map(str::to_string))
+            .collect()
+    };
+    let apps = failed("app:");
+    let all_apps = report_apps(r).len();
+    let own = r
+        .items
+        .iter()
+        .any(|i| !i.ok && (i.item == "item:state" || i.item == "item:k3s"));
+    let listing = r.items.iter().any(|i| !i.ok && i.item == "apps");
+    let retention = r.items.iter().any(|i| !i.ok && i.item == "retention");
+    let mut parts = Vec::new();
+    if own {
+        parts.push("Melissa's own settings weren't backed up.".to_string());
+    }
+    if listing {
+        parts.push("Melissa couldn't list the apps, so they weren't backed up.".to_string());
+    }
+    match apps.as_slice() {
+        [] => {}
+        [one] => {
+            let others = all_apps.saturating_sub(1);
+            parts.push(match others {
+                0 => format!("{one} wasn't backed up."),
+                1 => format!("{one} wasn't backed up. The other app is."),
+                n => format!("{one} wasn't backed up. The other {n} apps are."),
+            });
+        }
+        many => parts.push(format!(
+            "{} and {} weren't backed up.",
+            many[..many.len() - 1].join(", "),
+            many[many.len() - 1]
+        )),
+    }
+    if parts.is_empty() && retention {
+        return Some((
+            "Old backups couldn't be removed. The backup itself is complete.".into(),
+            Tone::Attention,
+        ));
+    }
+    (!parts.is_empty()).then(|| (parts.join(" "), Tone::Caution))
+}
+
+// --- The view ----------------------------------------------------------------------------------
+
+fn when_view(f: &Facts, hours: Hours, locked: Option<&'static str>) -> WhenView {
+    let (day, hour) = match f.schedule() {
+        Schedule::Weekly { day, hour } => (day_key(day), hour),
+        Schedule::Daily { hour } => ("daily", hour),
+        Schedule::Off => ("off", 3),
+    };
+    WhenView {
+        day,
+        hour: format!("{hour:02}"),
+        hours: (0..24u8)
+            .map(|h| (format!("{h:02}"), hours.hour(h)))
+            .collect(),
+        device_time: utc_offset(&local_now()),
+        locked,
+    }
+}
+
+fn day_key(d: Day) -> &'static str {
+    match d {
+        Day::Mon => "mon",
+        Day::Tue => "tue",
+        Day::Wed => "wed",
+        Day::Thu => "thu",
+        Day::Fri => "fri",
+        Day::Sat => "sat",
+        Day::Sun => "sun",
+    }
+}
+
+fn day_from(d: UpdateDay) -> Option<Day> {
+    Some(match d {
+        UpdateDay::Daily => return None,
+        UpdateDay::Mon => Day::Mon,
+        UpdateDay::Tue => Day::Tue,
+        UpdateDay::Wed => Day::Wed,
+        UpdateDay::Thu => Day::Thu,
+        UpdateDay::Fri => Day::Fri,
+        UpdateDay::Sat => Day::Sat,
+        UpdateDay::Sun => Day::Sun,
+    })
+}
+
+/// The recent backups kept: daily ones when backups run every day, else weekly ones.
+fn recent_kept(s: Schedule, r: Retention) -> u32 {
+    let (n, default) = match s {
+        Schedule::Daily { .. } => (r.daily, DAILY_KEEP[0]),
+        _ => (r.weekly, WEEKLY_KEEP[1]),
+    };
+    if n == 0 {
+        default
+    } else {
+        n
+    }
+}
+
+fn keep_view(f: &Facts, locked: bool) -> KeepView {
+    let s = f.schedule();
+    let r = f.retention();
+    let daily = matches!(s, Schedule::Daily { .. });
+    let recent = recent_kept(s, r);
+    let word = if daily { "daily" } else { "weekly" };
+    let mut recent_list: Vec<u32> = if daily {
+        DAILY_KEEP.to_vec()
+    } else {
+        WEEKLY_KEEP.to_vec()
+    };
+    if !recent_list.contains(&recent) {
+        recent_list.push(recent);
+        recent_list.sort_unstable();
+    }
+    let mut monthly_list = MONTHLY_KEEP.to_vec();
+    if !monthly_list.contains(&r.monthly) {
+        monthly_list.push(r.monthly);
+        monthly_list.sort_unstable();
+    }
+    let words = match r.monthly {
+        0 => format!("{recent} {word} backups. Older ones are removed."),
+        m => format!("{recent} {word} and {m} monthly backups. Older ones are removed."),
+    };
+    KeepView {
+        recent: recent.to_string(),
+        recent_choices: recent_list
+            .iter()
+            .map(|n| (n.to_string(), format!("{n} {word}")))
+            .collect(),
+        monthly: r.monthly.to_string(),
+        monthly_choices: monthly_list
+            .iter()
+            .map(|n| {
+                (
+                    n.to_string(),
+                    if *n == 0 {
+                        "No monthly".to_string()
+                    } else {
+                        format!("{n} monthly")
+                    },
+                )
+            })
+            .collect(),
+        words,
+        locked,
+    }
+}
+
+fn view(ui: &Ui, headers: &HeaderMap, change_drive: bool, opts: ViewOpts) -> BackupsView {
+    let Some(env) = ui.settings.parts().backups.as_ref() else {
+        return BackupsView::unavailable("Backups work on the container install only.");
+    };
+    let hours = Hours::pick(ui.settings.prefs().time_format, headers);
+    let now = local_now();
+    let f = Facts::read(env);
+    let mut flash = opts.flash;
+    if flash.is_none() {
+        if let Some(e) = &f.status_error {
+            tracing::warn!("backup status: {e}");
+            flash = Some(Flash {
+                text: "Couldn't read the backup status. Try again in a minute.".into(),
+                tone: Tone::Caution,
+            });
+        }
+    }
+    let st = stage(&f, change_drive);
+    let mut v = BackupsView {
+        flash,
+        change_drive: change_drive && st == Stage::Drive,
+        ..BackupsView::default()
+    };
+    let drive = f.backup_drive();
+    let name = drive.map(drive_name).unwrap_or_else(|| "the drive".into());
+    match st {
+        Stage::Unavailable(why) => v.body = BackupsBody::Unavailable(why),
+        Stage::Drive => {
+            let drives = f.drives.as_ref();
+            let failed = drives
+                .and_then(|d| d.last.as_ref())
+                .filter(|l| l.action == "use" && !l.ok)
+                .filter(|l| now_secs().saturating_sub(l.at) < DRIVE_FAILURE_SHOWN_SECS)
+                .map(|l| {
+                    let which = drives
+                        .and_then(|d| d.drives.iter().find(|x| Some(&x.id) == l.id.as_ref()))
+                        .map(drive_name)
+                        .unwrap_or_else(|| "that drive".into());
+                    let text = if l.busy {
+                        format!("Melissa couldn't use {which} now: a backup or another drive change runs. Try again when it's done.")
+                    } else {
+                        format!("Melissa couldn't use {which}.")
+                    };
+                    (text, l.message.clone())
+                });
+            let rows = drive_rows(&f);
+            v.live = f.scanning;
+            v.body = BackupsBody::Drive(DriveStep {
+                can_continue: rows.iter().any(|r| !r.disabled) && !f.scanning,
+                rows,
+                shared: drives.is_some_and(|d| d.drives_shared),
+                failed,
+                scanning: f.scanning,
+                cancel: f.set_up(),
+                error: opts.error,
+            });
+        }
+        Stage::GettingDrive(id) => {
+            let which = f
+                .drives
+                .as_ref()
+                .and_then(|d| d.drives.iter().find(|x| x.id == id))
+                .map(drive_name)
+                .unwrap_or_else(|| "the drive".into());
+            v.live = true;
+            v.body = BackupsBody::GettingDrive(which);
+        }
+        Stage::Encryption => {
+            v.body = BackupsBody::Encryption(EncryptionStep {
+                drive: name,
+                encrypt: opts.encrypt.unwrap_or(true),
+                connected: drive.is_some_and(|d| d.connected),
+                problem: f.status.problem.clone(),
+            });
+        }
+        Stage::SettingUp => {
+            v.live = true;
+            v.body = BackupsBody::SettingUp(name);
+        }
+        Stage::Key => {
+            v.no_store = true;
+            v.body = BackupsBody::Key {
+                key: f.key.clone().unwrap_or_default(),
+                error: opts.error,
+            };
+        }
+        Stage::Schedule => {
+            v.body = BackupsBody::Schedule(ScheduleStep {
+                when: when_view(&f, hours, None),
+                keep: keep_view(&f, false),
+                drive: name,
+            });
+        }
+        Stage::Restoring(app) => {
+            v.live = true;
+            let running = f
+                .status
+                .running
+                .as_ref()
+                .filter(|r| r.action.starts_with("restore "));
+            v.head = HeadState::Disabled(String::new());
+            v.body = BackupsBody::Restoring(RestoringView {
+                started: running
+                    .map(|r| format!("Started {}", moment(r.started, &now, hours)))
+                    .unwrap_or_else(|| "Starting\u{2026}".into()),
+                step: running.map_or_else(
+                    || format!("Restoring {app}\u{2026}"),
+                    |r| restore_step_words(&r.step, &app),
+                ),
+                app,
+            });
+        }
+        Stage::Normal => {
+            let (body, head, live) = normal(&f, drive, &name, &now, hours, opts.restore_error);
+            v.body = BackupsBody::Normal(Box::new(body));
+            v.head = head;
+            v.live = live;
+        }
+    }
+    v
+}
+
+/// What a page or a handler asks of [`view`] beyond the state.
+#[derive(Default)]
+struct ViewOpts {
+    flash: Option<Flash>,
+    /// The Encryption step's switch (None: on).
+    encrypt: Option<bool>,
+    /// A step's form was refused: why.
+    error: Option<String>,
+    /// The restore form was refused: why (it opens again).
+    restore_error: Option<String>,
+}
+
+fn normal(
+    f: &Facts,
+    drive: Option<&Drive>,
+    name: &str,
+    now: &Zoned,
+    hours: Hours,
+    restore_error: Option<String>,
+) -> (NormalView, HeadState, bool) {
+    let st = &f.status;
+    let connected = drive.is_some_and(|d| d.connected);
+    let busy = f.backing_up();
+    let last = st.last_backup.as_ref();
+    let apps_order: Vec<String> = last.map(report_apps).unwrap_or_default();
+
+    // The status card.
+    let mut card = LastCard::default();
+    if let Some(r) = last {
+        let mut desc = format!(
+            "{} · {}",
+            moment(r.finished.max(r.started), now, hours),
+            took_words(r.finished - r.started)
+        );
+        let added: u64 = r.items.iter().map(|i| i.bytes_added).sum();
+        if added > 0 {
+            desc.push_str(&format!(" · {} new", size_words(added)));
+        }
+        card.desc = desc;
+    } else {
+        card.desc = "Not backed up yet.".into();
+    }
+    let failure = last.and_then(failure_words);
+    if busy {
+        card.badge = ("Backing up", Tone::Attention, true);
+        let step = st
+            .running
+            .as_ref()
+            .filter(|r| r.action == "backup")
+            .map_or_else(
+                || "Starting the backup\u{2026}".to_string(),
+                |r| backup_step_words(&r.step, &apps_order),
+            );
+        let started = st
+            .running
+            .as_ref()
+            .filter(|r| r.action == "backup")
+            .map(|r| format!("Started {} · to {name}", moment(r.started, now, hours)));
+        card.progress = Some((step, started));
+        card.below = Some(
+            "Apps keep running. An app that is paused while it's copied is back in about a minute. You can close this page."
+                .into(),
+        );
+    } else if st.waiting_for_drive.is_some() || !connected {
+        // The drive is away: that is what the owner can act on (an app's failure stays in its
+        // row and in History).
+        card.badge = ("Drive not connected", Tone::Attention, false);
+        card.notice = Some((
+            if st.waiting_for_drive.is_some() {
+                format!(
+                    "Plug in {name} to back up. Melissa starts the missed backup as soon as it's connected."
+                )
+            } else {
+                format!("Plug in {name} to back up. The next backup runs when it's connected.")
+            },
+            Tone::Attention,
+        ));
+        card.choose_drive = true;
+    } else if let Some((text, tone)) = failure.clone() {
+        card.badge = if tone == Tone::Caution {
+            ("Failed", Tone::Caution, false)
+        } else {
+            ("Backed up", Tone::Ok, false)
+        };
+        card.notice = Some((text, tone));
+        card.retry = tone == Tone::Caution && connected;
+    } else if last.is_some() {
+        card.badge = ("Backed up", Tone::Ok, false);
+    } else {
+        card.badge = ("Not backed up yet", Tone::Neutral, false);
+    }
+    if !busy {
+        card.next = Some(match (f.schedule(), st.next_due) {
+            (Schedule::Off, _) => {
+                "Scheduled backups are off: Melissa backs up when you ask.".into()
+            }
+            (_, Some(t)) => match zoned(u64::try_from(t).unwrap_or(0), now.time_zone()) {
+                Some(z) if z > *now => format!("Next: {}, to {name}.", when_words(&z, now, hours)),
+                _ => format!("Next: soon, to {name}."),
+            },
+            (_, None) => format!("Next: at the next scheduled time, to {name}."),
+        });
+    }
+    // History: every fact, and the reasons in the root unit's own words.
+    let mut history: Vec<(String, String)> = Vec::new();
+    if let Some(r) = last {
+        history.push((
+            "Last backup".into(),
+            format!(
+                "{} · {}",
+                moment(r.started, now, hours),
+                if r.ok { "complete" } else { "not complete" }
+            ),
+        ));
+    }
+    if let Some(ok) = st.last_ok {
+        if last.is_none_or(|r| !r.ok) {
+            history.push(("Last complete backup".into(), moment(ok, now, hours)));
+        }
+    }
+    if let Some(r) = &st.last_restore {
+        history.push((
+            "Last restore".into(),
+            format!(
+                "{} · {}",
+                moment(r.finished.max(r.started), now, hours),
+                if r.ok { "done" } else { "didn't finish" }
+            ),
+        ));
+    }
+    if let Some(r) = last {
+        if let Some(e) = &r.error {
+            history.push(("Reason".into(), e.clone()));
+        }
+        for i in r.items.iter().filter(|i| !i.ok) {
+            let who = match i.item.as_str() {
+                "item:state" | "item:k3s" => "Melissa".to_string(),
+                "retention" => "Old backups".to_string(),
+                "apps" => "Apps".to_string(),
+                other => other.strip_prefix("app:").unwrap_or(other).to_string(),
+            };
+            history.push((who, i.message.clone().unwrap_or_else(|| "failed".into())));
+        }
+        if r.secrets_left_out {
+            history.push((
+                "App passwords".into(),
+                "left out (the backups aren't encrypted)".into(),
+            ));
+        }
+    }
+    if let Some(p) = &st.problem {
+        history.push(("Last request".into(), p.clone()));
+    }
+    card.history = history;
+
+    // Apps: Melissa's own row first, then each app of the last run.
+    let mut apps = Vec::new();
+    if let Some(r) = last {
+        let current = st
+            .running
+            .as_ref()
+            .filter(|_| busy)
+            .and_then(|x| x.step.strip_prefix("app ").map(str::to_string));
+        let own_ok = r
+            .items
+            .iter()
+            .filter(|i| i.item == "item:state" || i.item == "item:k3s")
+            .all(|i| i.ok);
+        let own_busy = busy
+            && st.running.as_ref().is_some_and(|x| {
+                x.step == "Melissa's settings and data" || x.step == "the cluster"
+            });
+        apps.push(AppRowView {
+            name: "Melissa".into(),
+            how: "Settings, chats and helpers · copied".into(),
+            badge: row_badge(own_busy, own_ok, r.error.is_some()),
+        });
+        for i in r.items.iter().filter(|i| i.item.starts_with("app:")) {
+            let app = i.item.trim_start_matches("app:").to_string();
+            let mut how = how_words(i.mode.as_deref()).to_string();
+            if !i.ok {
+                how = format!("{how} · not backed up this time");
+            }
+            apps.push(AppRowView {
+                badge: row_badge(current.as_deref() == Some(app.as_str()), i.ok, false),
+                name: app,
+                how,
+            });
+        }
+    }
+
+    // Restore.
+    let restorable: Vec<String> = last
+        .map(|r| {
+            r.items
+                .iter()
+                .filter(|i| i.ok && !i.snapshots.is_empty())
+                .filter_map(|i| i.item.strip_prefix("app:").map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let restore_blocked = if busy {
+        Some("You can restore when the backup is done.".to_string())
+    } else if !connected {
+        Some(format!("Plug in {name} to restore."))
+    } else if restorable.is_empty() {
+        Some("No app has a backup to restore yet.".to_string())
+    } else {
+        None
+    };
+    let result = st
+        .last_restore
+        .as_ref()
+        .filter(|r| melissa_backup::now() - r.finished.max(r.started) < RESTORE_SHOWN_SECS)
+        .map(|r| {
+            let at = moment(r.finished.max(r.started), now, hours);
+            if r.ok {
+                (
+                    format!(
+                        "The restore finished {}. The app runs again. The data it replaced is kept for 7 days.",
+                        lower_first(&at)
+                    ),
+                    Tone::Ok,
+                )
+            } else {
+                (
+                    format!(
+                        "The restore didn't finish ({}). History has the reason.",
+                        lower_first(&at)
+                    ),
+                    Tone::Caution,
+                )
+            }
+        });
+    if let Some(r) = st.last_restore.as_ref().filter(|r| !r.ok) {
+        if let Some(e) = &r.error {
+            card.history.push(("Restore problem".into(), e.clone()));
+        }
+    }
+    let latest = last.map(|r| moment(r.started, now, hours));
+
+    let head = if busy {
+        HeadState::Busy
+    } else if !connected {
+        HeadState::Disabled(
+            last.map(|r| ago(u64::try_from(r.finished).unwrap_or(0), now_secs()))
+                .unwrap_or_default(),
+        )
+    } else {
+        HeadState::Ready(
+            last.map(|r| ago(u64::try_from(r.finished).unwrap_or(0), now_secs()))
+                .unwrap_or_default(),
+        )
+    };
+    let locked = busy.then_some("You can change these when the backup is done.");
+    let encrypted = st.encrypted;
+    let view = NormalView {
+        card,
+        apps,
+        when: when_view(f, hours, locked),
+        keep: keep_view(f, locked.is_some()),
+        locked,
+        encryption: if encrypted {
+            "On. Restoring needs the recovery key you saved.".into()
+        } else {
+            "Off. Anyone who has the drive can read these backups. App passwords are left out of them.".into()
+        },
+        drive: drive.map_or_else(
+            || name.to_string(),
+            |d| {
+                let mut s = format!("{} · {}", drive_name(d), drive_facts(d));
+                if !d.connected {
+                    s.push_str(" · not connected");
+                }
+                s
+            },
+        ),
+        restore: RestoreCard {
+            apps: restorable,
+            latest,
+            blocked: restore_blocked,
+            result,
+            error: restore_error,
+        },
+    };
+    (view, head, busy)
+}
+
+fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) if !s.starts_with(|ch: char| ch.is_ascii_digit()) => {
+            f.to_lowercase().chain(c).collect()
+        }
+        _ => s.to_string(),
+    }
+}
+
+fn row_badge(busy: bool, ok: bool, run_failed: bool) -> (&'static str, Tone, bool) {
+    if busy {
+        ("Backing up", Tone::Attention, true)
+    } else if ok && !run_failed {
+        ("Backed up", Tone::Ok, false)
+    } else {
+        ("Failed", Tone::Caution, false)
+    }
+}
+
+/// The Settings list's value for Backups.
+pub(super) fn list_word(ui: &Ui) -> &'static str {
+    let Some(env) = ui.settings.parts().backups.as_ref() else {
+        return "Not available";
+    };
+    let f = Facts::read(env);
+    if f.drives.is_none() {
+        return "Not available";
+    }
+    if !f.set_up() {
+        return "Off";
+    }
+    if f.backing_up() {
+        return "Backing up";
+    }
+    match f.status.last_backup.as_ref().and_then(failure_words) {
+        Some((_, Tone::Caution)) => "Failed",
+        _ if f.status.waiting_for_drive.is_some() => "Waiting for drive",
+        _ => "On",
+    }
+}
+
+// --- Handlers ----------------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+pub(super) struct PageQuery {
+    #[serde(default)]
+    drive: Option<String>,
+}
+
+impl PageQuery {
+    fn change(&self) -> bool {
+        self.drive.as_deref() == Some("1")
+    }
+}
+
+/// The region alone (htmx answers and its poll); never cached while it shows the key.
+fn reply(v: &BackupsView) -> Response {
+    let mut res = bp::backups_region(v).into_response();
+    if v.no_store {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    res
+}
+
+async fn full_page(ui: &Ui, v: BackupsView) -> Response {
+    let no_store = v.no_store;
+    let mut res = ui.framed(|f| bp::backups_page(f, &v)).await.into_response();
+    if no_store {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    res
+}
+
+/// Answer a form: the region for htmx, the whole page otherwise.
+async fn answer(ui: &Ui, headers: &HeaderMap, change: bool, opts: ViewOpts) -> Response {
+    let v = view(ui, headers, change, opts);
+    if is_htmx(headers) {
+        return reply(&v);
+    }
+    full_page(ui, v).await
+}
+
+/// `GET /settings/backups`. The drive list is asked for again when it is old (a drive plugged
+/// in since shows up).
+pub(super) async fn page(
+    State(ui): State<Ui>,
+    Query(q): Query<PageQuery>,
+    headers: HeaderMap,
+) -> Response {
+    rescan_if_old(&ui);
+    let v = view(&ui, &headers, q.change(), ViewOpts::default());
+    full_page(&ui, v).await
+}
+
+/// `GET /ui/settings/backups`: the region (its poll while something runs).
+pub(super) async fn region(
+    State(ui): State<Ui>,
+    Query(q): Query<PageQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let mut v = view(&ui, &headers, q.change(), ViewOpts::default());
+    if !v.live {
+        v.announce = Some(bp::announcement(&v));
+    }
+    reply(&v)
+}
+
+fn rescan_if_old(ui: &Ui) {
+    let Some(env) = ui.settings.parts().backups.as_ref() else {
+        return;
+    };
+    let old = match melissa_hoststatus::read(&env.drives_file) {
+        Ok(Some(d)) => now_secs().saturating_sub(d.updated) > RESCAN_AFTER_SECS,
+        _ => false,
+    };
+    if old && !env.scan_waiting() {
+        if let Err(e) = env.ask_host(&DriveRequest::Scan) {
+            tracing::warn!("drive scan request: {e}");
+        }
+    }
+}
+
+fn not_here() -> Option<Flash> {
+    Some(Flash {
+        text: "Backups work on the container install only.".into(),
+        tone: Tone::Attention,
+    })
+}
+
+fn failed_flash() -> Option<Flash> {
+    Some(Flash {
+        text: "Couldn't ask for that. Try again.".into(),
+        tone: Tone::Caution,
+    })
+}
+
+/// Leave `requests` for root, in order; the first failure stops.
+fn ask(ui: &Ui, requests: &[Request]) -> Result<(), ()> {
+    let Some(env) = ui.settings.parts().backups.as_ref() else {
+        return Err(());
+    };
+    let r = env.requester();
+    for req in requests {
+        if let Err(e) = r.ask(req, "ui") {
+            tracing::warn!("backup request {}: {e}", req.file_name());
+            return Err(());
+        }
+    }
+    ui.settings.audit(
+        "settings.backup",
+        "ui",
+        &requests
+            .iter()
+            .map(Request::describe)
+            .collect::<Vec<_>>()
+            .join("; "),
+        None,
+    );
+    Ok(())
+}
+
+/// `POST /ui/settings/backups/scan`: look for drives again.
+pub(super) async fn scan(State(ui): State<Ui>, headers: HeaderMap) -> Response {
+    let flash = match ui.settings.parts().backups.as_ref() {
+        None => not_here(),
+        Some(env) => env.ask_host(&DriveRequest::Scan).err().and_then(|e| {
+            tracing::warn!("drive scan request: {e}");
+            failed_flash()
+        }),
+    };
+    answer(
+        &ui,
+        &headers,
+        true,
+        ViewOpts {
+            flash,
+            ..ViewOpts::default()
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct DriveForm {
+    #[serde(default)]
+    drive: String,
+}
+
+/// `POST /ui/settings/backups/drive` (`drive` = a filesystem UUID from the list): ask the host
+/// helper to use it. Only an id the helper listed as usable and connected becomes a request.
+pub(super) async fn choose_drive(
+    State(ui): State<Ui>,
+    headers: HeaderMap,
+    Form(form): Form<DriveForm>,
+) -> Response {
+    let Some(env) = ui.settings.parts().backups.as_ref() else {
+        return answer(
+            &ui,
+            &headers,
+            false,
+            ViewOpts {
+                flash: not_here(),
+                ..ViewOpts::default()
+            },
+        )
+        .await;
+    };
+    let f = Facts::read(env);
+    let id = form.drive.trim();
+    // Exactly one listed filesystem with this id (a copied drive is refused, as the helper does).
+    let listed = f.drives.as_ref().and_then(|d| {
+        (d.drives_shared && copies(d, id) == 1)
+            .then(|| d.drives.iter().find(|x| x.id == id))
+            .flatten()
+    });
+    let Some(drive) = listed
+        .filter(|d| melissa_hoststatus::valid_id(&d.id) && d.usable && d.connected && !d.system)
+    else {
+        return answer(
+            &ui,
+            &headers,
+            true,
+            ViewOpts {
+                error: Some("Choose one of the drives that can be used.".into()),
+                ..ViewOpts::default()
+            },
+        )
+        .await;
+    };
+    if drive.backup && drive.target().is_some() {
+        // Already Melissa's drive: nothing to ask.
+        return answer(&ui, &headers, false, ViewOpts::default()).await;
+    }
+    let flash = match env.ask_host(&DriveRequest::Use(drive.id.clone())) {
+        Ok(()) => {
+            ui.settings.audit(
+                "settings.backup",
+                "ui",
+                &format!("backup drive requested: {}", drive.id),
+                None,
+            );
+            None
+        }
+        Err(e) => {
+            tracing::warn!("backup drive request: {e}");
+            failed_flash()
+        }
+    };
+    answer(
+        &ui,
+        &headers,
+        false,
+        ViewOpts {
+            flash,
+            ..ViewOpts::default()
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct SwitchForm {
+    #[serde(default)]
+    enabled: String,
+}
+
+/// `POST /ui/settings/backups/encryption` (`enabled=on` or nothing): the Encryption step's
+/// switch. Nothing is saved until Continue; the step shows the choice (and the warning).
+pub(super) async fn encryption(
+    State(ui): State<Ui>,
+    headers: HeaderMap,
+    Form(form): Form<SwitchForm>,
+) -> Response {
+    answer(
+        &ui,
+        &headers,
+        false,
+        ViewOpts {
+            encrypt: Some(form.enabled == "on"),
+            ..ViewOpts::default()
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct SetupForm {
+    #[serde(default)]
+    encrypt: String,
+}
+
+/// `POST /ui/settings/backups/setup` (`encrypt` = on|off): point root at the backup drive with
+/// this encryption and set it up (`config.json`, then `init`).
+pub(super) async fn setup(
+    State(ui): State<Ui>,
+    headers: HeaderMap,
+    Form(form): Form<SetupForm>,
+) -> Response {
+    let encrypt = form.encrypt != "off";
+    let Some(env) = ui.settings.parts().backups.as_ref() else {
+        return answer(
+            &ui,
+            &headers,
+            false,
+            ViewOpts {
+                flash: not_here(),
+                ..ViewOpts::default()
+            },
+        )
+        .await;
+    };
+    let f = Facts::read(env);
+    let target = f
+        .backup_drive()
+        .filter(|d| d.connected)
+        .and_then(Drive::target);
+    let Some(target) = target else {
+        return answer(
+            &ui,
+            &headers,
+            false,
+            ViewOpts {
+                encrypt: Some(encrypt),
+                flash: Some(Flash {
+                    text: "Plug in the drive first.".into(),
+                    tone: Tone::Attention,
+                }),
+                ..ViewOpts::default()
+            },
+        )
+        .await;
+    };
+    let config = ConfigRequest {
+        target: Some(target),
+        encrypted: Some(encrypt),
+        ..ConfigRequest::default()
+    };
+    let flash = ask(&ui, &[Request::Config(config), Request::Init])
+        .err()
+        .and_then(|()| failed_flash());
+    answer(
+        &ui,
+        &headers,
+        false,
+        ViewOpts {
+            flash,
+            encrypt: Some(encrypt),
+            ..ViewOpts::default()
+        },
+    )
+    .await
+}
+
+/// `GET /ui/settings/backups/recovery-key`: the new key as a small text file (the key, the
+/// device's name and the date), while the owner hasn't confirmed it; 404 after.
+pub(super) async fn recovery_key(State(ui): State<Ui>) -> Response {
+    let Some(env) = ui.settings.parts().backups.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let key = match env.requester().pending_key() {
+        Ok(Some(k)) => k,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let device = ui
+        .settings
+        .device_name()
+        .unwrap_or_else(|| "this device".into());
+    let date = local_now().strftime("%Y-%m-%d").to_string();
+    let text = format!(
+        "Melissa recovery key\n\n{}\n\nDevice: {device}\nMade: {date}\n\nYou need this key to restore Melissa's backups, also on a new device.\nKeep it somewhere other than this device.\n",
+        key.expose()
+    );
+    ui.settings
+        .audit("settings.backup", "ui", "recovery key downloaded", None);
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"melissa-recovery-key.txt\"",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        text,
+    )
+        .into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct SavedForm {
+    #[serde(default)]
+    saved: String,
+}
+
+/// `POST /ui/settings/backups/key-saved` (`saved=on`): the owner has the key; root removes
+/// the server's readable copy (`ack-key`).
+pub(super) async fn key_saved(
+    State(ui): State<Ui>,
+    headers: HeaderMap,
+    Form(form): Form<SavedForm>,
+) -> Response {
+    if form.saved != "on" {
+        return answer(
+            &ui,
+            &headers,
+            false,
+            ViewOpts {
+                error: Some("Tick \u{201c}I saved the recovery key\u{201d} first.".into()),
+                ..ViewOpts::default()
+            },
+        )
+        .await;
+    }
+    let flash = ask(&ui, &[Request::AckKey])
+        .err()
+        .and_then(|()| failed_flash());
+    answer(
+        &ui,
+        &headers,
+        false,
+        ViewOpts {
+            flash,
+            ..ViewOpts::default()
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct WhenForm {
+    #[serde(default)]
+    day: String,
+    #[serde(default)]
+    hour: String,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct KeepForm {
+    #[serde(default)]
+    recent: String,
+    #[serde(default)]
+    monthly: String,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct StartForm {
+    #[serde(default)]
+    day: String,
+    #[serde(default)]
+    hour: String,
+    #[serde(default)]
+    recent: String,
+    #[serde(default)]
+    monthly: String,
+}
+
+/// A schedule from the When selects (fixed lists only).
+fn parse_when(day: &str, hour: &str, current: Schedule) -> Option<Schedule> {
+    let hour = hour.trim();
+    if hour.len() != 2 || !hour.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hour: u8 = hour.parse().ok().filter(|h| *h <= 23)?;
+    match day.trim() {
+        "off" if current == Schedule::Off => Some(Schedule::Off),
+        d => {
+            let d = UpdateDay::parse(d)?;
+            Some(match day_from(d) {
+                None => Schedule::Daily { hour },
+                Some(day) => Schedule::Weekly { day, hour },
+            })
+        }
+    }
+}
+
+/// Retention from the Keep selects: only the listed numbers (or the ones in force now).
+fn parse_keep(recent: &str, monthly: &str, s: Schedule, now: Retention) -> Option<Retention> {
+    let recent: u32 = recent.trim().parse().ok()?;
+    let monthly: u32 = monthly.trim().parse().ok()?;
+    let daily = matches!(s, Schedule::Daily { .. });
+    let list: &[u32] = if daily { &DAILY_KEEP } else { &WEEKLY_KEEP };
+    if !(list.contains(&recent) || recent == recent_kept(s, now)) {
+        return None;
+    }
+    if !(MONTHLY_KEEP.contains(&monthly) || monthly == now.monthly) {
+        return None;
+    }
+    let r = if daily {
+        Retention {
+            daily: recent,
+            weekly: 0,
+            monthly,
+        }
+    } else {
+        Retention {
+            daily: 0,
+            weekly: recent,
+            monthly,
+        }
+    };
+    r.validate().ok().map(|()| r)
+}
+
+/// Retention for a new schedule: the recent ones follow it (daily or weekly), monthly stays.
+fn retention_for(s: Schedule, now: Retention, before: Schedule) -> Retention {
+    let was_daily = matches!(before, Schedule::Daily { .. });
+    let is_daily = matches!(s, Schedule::Daily { .. });
+    if was_daily == is_daily {
+        return now;
+    }
+    if is_daily {
+        Retention {
+            daily: DAILY_KEEP[0],
+            weekly: 0,
+            monthly: now.monthly,
+        }
+    } else {
+        Retention {
+            daily: 0,
+            weekly: WEEKLY_KEEP[1],
+            monthly: now.monthly,
+        }
+    }
+}
+
+fn pick_flash() -> Option<Flash> {
+    Some(Flash {
+        text: "Pick from the lists.".into(),
+        tone: Tone::Caution,
+    })
+}
+
+/// Why settings can't change now (a backup or restore runs).
+fn busy_flash(f: &Facts) -> Option<Flash> {
+    (f.backing_up() || f.restoring().is_some()).then(|| Flash {
+        text: "Melissa is backing up or restoring. Try again when it's done.".into(),
+        tone: Tone::Attention,
+    })
+}
+
+/// `POST /ui/settings/backups/start` (`day`, `hour`, `recent`, `monthly`): save the schedule and
+/// what to keep, and start the first backup.
+pub(super) async fn start(
+    State(ui): State<Ui>,
+    headers: HeaderMap,
+    Form(form): Form<StartForm>,
+) -> Response {
+    let Some(env) = ui.settings.parts().backups.as_ref() else {
+        return answer(
+            &ui,
+            &headers,
+            false,
+            ViewOpts {
+                flash: not_here(),
+                ..ViewOpts::default()
+            },
+        )
+        .await;
+    };
+    let f = Facts::read(env);
+    let flash = match parse_when(&form.day, &form.hour, f.schedule())
+        .and_then(|s| parse_keep(&form.recent, &form.monthly, s, f.retention()).map(|r| (s, r)))
+    {
+        None => pick_flash(),
+        Some(_) if !f.set_up() => Some(Flash {
+            text: "Set up the drive first.".into(),
+            tone: Tone::Attention,
+        }),
+        Some((s, r)) => {
+            let config = ConfigRequest {
+                schedule: Some(s),
+                retention: Some(r),
+                ..ConfigRequest::default()
+            };
+            ask(&ui, &[Request::Config(config), Request::Run])
+                .err()
+                .and_then(|()| failed_flash())
+        }
+    };
+    answer(
+        &ui,
+        &headers,
+        false,
+        ViewOpts {
+            flash,
+            ..ViewOpts::default()
+        },
+    )
+    .await
+}
+
+/// `POST /ui/settings/backups/run`: back up now.
+pub(super) async fn run(State(ui): State<Ui>, headers: HeaderMap) -> Response {
+    let Some(env) = ui.settings.parts().backups.as_ref() else {
+        return answer(
+            &ui,
+            &headers,
+            false,
+            ViewOpts {
+                flash: not_here(),
+                ..ViewOpts::default()
+            },
+        )
+        .await;
+    };
+    let f = Facts::read(env);
+    let flash = if let Some(b) = busy_flash(&f) {
+        if f.backing_up() {
+            None
+        } else {
+            Some(b)
+        }
+    } else if !f.set_up() {
+        Some(Flash {
+            text: "Set up the drive first.".into(),
+            tone: Tone::Attention,
+        })
+    } else if !f.backup_drive().is_some_and(|d| d.connected) {
+        Some(Flash {
+            text: "Plug in the drive first.".into(),
+            tone: Tone::Attention,
+        })
+    } else {
+        ask(&ui, &[Request::Run])
+            .err()
+            .and_then(|()| failed_flash())
+    };
+    answer(
+        &ui,
+        &headers,
+        false,
+        ViewOpts {
+            flash,
+            ..ViewOpts::default()
+        },
+    )
+    .await
+}
+
+/// `POST /ui/settings/backups/when` (`day` = daily|mon..sun, `hour` = 00..23).
+pub(super) async fn when(
+    State(ui): State<Ui>,
+    headers: HeaderMap,
+    Form(form): Form<WhenForm>,
+) -> Response {
+    let Some(env) = ui.settings.parts().backups.as_ref() else {
+        return answer(
+            &ui,
+            &headers,
+            false,
+            ViewOpts {
+                flash: not_here(),
+                ..ViewOpts::default()
+            },
+        )
+        .await;
+    };
+    let f = Facts::read(env);
+    let before = f.schedule();
+    let flash = match parse_when(&form.day, &form.hour, before) {
+        None => pick_flash(),
+        Some(_) if busy_flash(&f).is_some() => busy_flash(&f),
+        Some(s) => {
+            let config = ConfigRequest {
+                schedule: Some(s),
+                retention: Some(retention_for(s, f.retention(), before)),
+                ..ConfigRequest::default()
+            };
+            ask(&ui, &[Request::Config(config)])
+                .err()
+                .and_then(|()| failed_flash())
+        }
+    };
+    answer(
+        &ui,
+        &headers,
+        false,
+        ViewOpts {
+            flash,
+            ..ViewOpts::default()
+        },
+    )
+    .await
+}
+
+/// `POST /ui/settings/backups/keep` (`recent`, `monthly`).
+pub(super) async fn keep(
+    State(ui): State<Ui>,
+    headers: HeaderMap,
+    Form(form): Form<KeepForm>,
+) -> Response {
+    let Some(env) = ui.settings.parts().backups.as_ref() else {
+        return answer(
+            &ui,
+            &headers,
+            false,
+            ViewOpts {
+                flash: not_here(),
+                ..ViewOpts::default()
+            },
+        )
+        .await;
+    };
+    let f = Facts::read(env);
+    let flash = match parse_keep(&form.recent, &form.monthly, f.schedule(), f.retention()) {
+        None => pick_flash(),
+        Some(_) if busy_flash(&f).is_some() => busy_flash(&f),
+        Some(r) => {
+            let config = ConfigRequest {
+                retention: Some(r),
+                ..ConfigRequest::default()
+            };
+            ask(&ui, &[Request::Config(config)])
+                .err()
+                .and_then(|()| failed_flash())
+        }
+    };
+    answer(
+        &ui,
+        &headers,
+        false,
+        ViewOpts {
+            flash,
+            ..ViewOpts::default()
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct RestoreForm {
+    #[serde(default)]
+    app: String,
+    #[serde(default)]
+    confirm: String,
+}
+
+/// `POST /ui/settings/backups/restore` (`app`, `confirm` = RESTORE): restore one app from its
+/// latest backup. The app must be one the last backup holds; root checks the name again and
+/// keeps the data it replaces for 7 days.
+pub(super) async fn restore(
+    State(ui): State<Ui>,
+    headers: HeaderMap,
+    Form(form): Form<RestoreForm>,
+) -> Response {
+    let Some(env) = ui.settings.parts().backups.as_ref() else {
+        return answer(
+            &ui,
+            &headers,
+            false,
+            ViewOpts {
+                flash: not_here(),
+                ..ViewOpts::default()
+            },
+        )
+        .await;
+    };
+    let f = Facts::read(env);
+    let app = form.app.trim();
+    let known = f.status.last_backup.as_ref().is_some_and(|r| {
+        r.items
+            .iter()
+            .any(|i| i.ok && !i.snapshots.is_empty() && i.item.strip_prefix("app:") == Some(app))
+    });
+    let refused = if !melissa_appspec::valid_app_name(app) || !known {
+        Some("Choose an app from the list.")
+    } else if form.confirm.trim() != RESTORE_WORD {
+        Some("Type RESTORE to confirm.")
+    } else if busy_flash(&f).is_some() {
+        Some("Melissa is backing up or restoring. Try again when it's done.")
+    } else if !f.backup_drive().is_some_and(|d| d.connected) {
+        Some("Plug in the drive first.")
+    } else {
+        None
+    };
+    if let Some(why) = refused {
+        return answer(
+            &ui,
+            &headers,
+            false,
+            ViewOpts {
+                restore_error: Some(why.into()),
+                ..ViewOpts::default()
+            },
+        )
+        .await;
+    }
+    let flash = ask(
+        &ui,
+        &[Request::RestoreApp {
+            app: app.to_string(),
+            at: None,
+        }],
+    )
+    .err()
+    .and_then(|()| failed_flash());
+    answer(
+        &ui,
+        &headers,
+        false,
+        ViewOpts {
+            flash,
+            ..ViewOpts::default()
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use melissa_backup::status::{ItemResult, Running};
+
+    fn report(items: Vec<ItemResult>) -> Report {
+        Report {
+            trigger: "scheduled".into(),
+            started: 100,
+            finished: 940,
+            ok: items.iter().all(|i| i.ok),
+            items,
+            ..Report::default()
+        }
+    }
+
+    fn app_item(name: &str, ok: bool) -> ItemResult {
+        ItemResult {
+            mode: Some("dump".into()),
+            snapshots: vec!["ab12".into()],
+            ..if ok {
+                ItemResult::ok(format!("app:{name}"))
+            } else {
+                ItemResult::failed(format!("app:{name}"), "boom")
+            }
+        }
+    }
+
+    #[test]
+    fn sizes_and_durations_read_well() {
+        assert_eq!(size_words(4_000_787_030_016), "4\u{a0}TB");
+        assert_eq!(size_words(2_100_000_000_000), "2.1\u{a0}TB");
+        assert_eq!(size_words(51_200_000_000), "51\u{a0}GB");
+        assert_eq!(size_words(640_000_000), "640\u{a0}MB");
+        assert_eq!(size_words(12), "1\u{a0}MB");
+        assert_eq!(took_words(30), "took under a minute");
+        assert_eq!(took_words(14 * 60 + 5), "took 14\u{a0}min");
+        assert_eq!(took_words(65 * 60), "took 1\u{a0}h 5\u{a0}min");
+    }
+
+    #[test]
+    fn a_failed_app_is_named_and_the_others_counted() {
+        let r = report(vec![
+            ItemResult::ok("item:state"),
+            app_item("nextcloud", true),
+            app_item("photos", false),
+            app_item("notes", true),
+            ItemResult::ok("retention"),
+        ]);
+        let (text, tone) = failure_words(&r).unwrap();
+        assert_eq!(text, "photos wasn't backed up. The other 2 apps are.");
+        assert_eq!(tone, Tone::Caution);
+        let ok = report(vec![app_item("a", true)]);
+        assert_eq!(failure_words(&ok), None);
+        let ret = report(vec![
+            app_item("a", true),
+            ItemResult::failed("retention", "x"),
+        ]);
+        assert_eq!(failure_words(&ret).unwrap().1, Tone::Attention);
+        let missing = Report {
+            error: Some("the backup drive is not connected: /x".into()),
+            ..Report::default()
+        };
+        assert!(failure_words(&missing)
+            .unwrap()
+            .0
+            .contains("wasn't connected"));
+    }
+
+    #[test]
+    fn steps_in_words_count_the_apps() {
+        let apps = vec!["nextcloud".to_string(), "photos".to_string()];
+        assert_eq!(
+            backup_step_words("app photos", &apps),
+            "Backing up photos (2 of 2)\u{2026}"
+        );
+        assert_eq!(
+            backup_step_words("app new", &apps),
+            "Backing up new\u{2026}"
+        );
+        assert_eq!(
+            restore_step_words("stopping the app", "notes"),
+            "Stopping notes\u{2026}"
+        );
+    }
+
+    #[test]
+    fn when_and_keep_take_only_the_listed_values() {
+        let weekly = Schedule::default();
+        assert_eq!(
+            parse_when("sun", "03", weekly),
+            Some(Schedule::Weekly {
+                day: Day::Sun,
+                hour: 3
+            })
+        );
+        assert_eq!(
+            parse_when("daily", "23", weekly),
+            Some(Schedule::Daily { hour: 23 })
+        );
+        for (d, h) in [("sun", "24"), ("sun", "3"), ("funday", "03"), ("off", "03")] {
+            assert_eq!(parse_when(d, h, weekly), None, "{d} {h}");
+        }
+        assert_eq!(parse_when("off", "03", Schedule::Off), Some(Schedule::Off));
+        let r = Retention::default();
+        assert_eq!(
+            parse_keep("8", "12", weekly, r),
+            Some(Retention {
+                daily: 0,
+                weekly: 8,
+                monthly: 12
+            })
+        );
+        assert_eq!(parse_keep("5", "6", weekly, r), None);
+        assert_eq!(parse_keep("4", "7", weekly, r), None);
+        let daily = Schedule::Daily { hour: 3 };
+        assert_eq!(
+            parse_keep("14", "0", daily, r),
+            Some(Retention {
+                daily: 14,
+                weekly: 0,
+                monthly: 0
+            })
+        );
+        // Switching to daily: the recent ones follow, monthly stays.
+        assert_eq!(
+            retention_for(daily, r, weekly),
+            Retention {
+                daily: 7,
+                weekly: 0,
+                monthly: 6
+            }
+        );
+        assert_eq!(retention_for(weekly, r, weekly), r);
+    }
+
+    fn facts() -> Facts {
+        Facts {
+            status: Status::default(),
+            status_error: None,
+            drives: Some(
+                melissa_hoststatus::parse(include_str!(
+                    "../../../hoststatus/testdata/drives-format1.json"
+                ))
+                .unwrap(),
+            ),
+            drives_error: None,
+            waiting: Vec::new(),
+            pending_config: None,
+            drive_waiting: None,
+            scanning: false,
+            key: None,
+        }
+    }
+
+    #[test]
+    fn the_stage_follows_the_real_state() {
+        let mut f = facts();
+        f.drives = None;
+        assert!(matches!(stage(&f, false), Stage::Unavailable(_)));
+        let mut f = facts();
+        let target = f.target();
+        if target.is_none() {
+            assert_eq!(stage(&f, false), Stage::Drive);
+            return;
+        }
+        assert_eq!(stage(&f, false), Stage::Encryption);
+        assert_eq!(stage(&f, true), Stage::Drive);
+        f.waiting.push("init".into());
+        assert_eq!(stage(&f, false), Stage::SettingUp);
+        f.waiting.clear();
+        f.status.ready = true;
+        f.status.target = target;
+        f.status.recovery_key_pending = true;
+        f.key = Some("KEY".into());
+        assert_eq!(stage(&f, false), Stage::Key);
+        f.waiting.push("ack-key".into());
+        assert_eq!(stage(&f, false), Stage::Schedule);
+        f.waiting = vec!["run".into()];
+        assert_eq!(stage(&f, false), Stage::Normal);
+        f.waiting = vec!["restore-notes".into()];
+        assert_eq!(stage(&f, false), Stage::Restoring("notes".into()));
+        f.waiting.clear();
+        f.status.running = Some(Running {
+            action: "restore photos".into(),
+            started: 1,
+            step: "stopping the app".into(),
+        });
+        assert_eq!(stage(&f, false), Stage::Restoring("photos".into()));
+        f.drive_waiting = Some("abcd".into());
+        assert_eq!(stage(&f, false), Stage::GettingDrive("abcd".into()));
+    }
+
+    #[test]
+    fn drive_rows_explain_why_a_drive_cant_be_used() {
+        let f = facts();
+        let rows = drive_rows(&f);
+        assert!(!rows.is_empty());
+        // Usable rows first, at most one chosen, never a disabled one.
+        let first_disabled = rows.iter().position(|r| r.disabled).unwrap_or(rows.len());
+        assert!(rows[first_disabled..].iter().all(|r| r.disabled));
+        assert!(rows.iter().filter(|r| r.checked).count() <= 1);
+        assert!(rows.iter().all(|r| !(r.checked && r.disabled)));
+        let drives = f.drives.as_ref().unwrap();
+        for d in &drives.drives {
+            let row = rows.iter().find(|r| r.id == d.id).unwrap();
+            if !d.usable {
+                assert!(row.disabled, "{}", d.id);
+                assert!(!row.sub.is_empty());
+            }
+            if d.reason == Some(Reason::InUse) {
+                assert!(
+                    row.sub
+                        .contains("The host already uses this disk (at /srv/data)"),
+                    "{}",
+                    row.sub
+                );
+            } else if d.system {
+                assert!(row.sub.contains("Melissa runs on this disk"), "{}", row.sub);
+            }
+            if d.id.starts_with("55555555") {
+                assert!(row.disabled && row.sub.contains("same id"), "{}", row.sub);
+            }
+        }
+    }
+}
