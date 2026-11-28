@@ -15,7 +15,7 @@ use axum::{
 };
 use melissa_settings::tailscale::State as TsState;
 
-use super::{about, agents, files, pages, providers, updates, voice};
+use super::{about, agents, files, help, pages, providers, updates, voice};
 use crate::ui::Ui;
 
 /// The list level: each section's short value, by its URL.
@@ -109,6 +109,12 @@ async fn values(ui: &Ui, providers: Option<&pages::ProvidersView>) -> ListLevel 
     if let Some(p) = crate::auth::signed_in() {
         values.push(("/settings/account", p.username));
     }
+    let help = if owner {
+        help::list_value(ui)
+    } else {
+        "3 topics".into()
+    };
+    values.push((help::HELP_URL, help));
     values.push((pages::ABOUT_URL, about::version(ui)));
     ListLevel { values }
 }

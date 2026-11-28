@@ -425,6 +425,60 @@ async fn setup_goes_drive_then_encryption_then_schedule() {
 }
 
 #[tokio::test]
+async fn help_links_to_this_page_and_never_copies_the_drive() {
+    // The backups' status as the server gives Needs attention and Help (`backup::attention_facts`
+    // reads it from root's status file; here: set up, the drive away).
+    let mut fx = SettingsFixture::new("backups-help");
+    fx.backups = true;
+    fx.attention = crate::Attention::in_memory(crate::Sources {
+        backup: Some(std::sync::Arc::new(|| {
+            Some(crate::BackupFacts {
+                configured: true,
+                last_ok: Some(1_000),
+                waiting_for_drive: true,
+                ..Default::default()
+            })
+        })),
+        disk: None,
+    });
+    for d in [
+        "backup-request",
+        "backup-status",
+        "update",
+        "update-request",
+    ] {
+        std::fs::create_dir_all(fx.dir.join(d)).unwrap();
+    }
+    let t = TestBox::with(fx.settings(HostKind::Container, false), false, |_, _| {
+        Vec::new()
+    });
+    let b = Box_ {
+        app: t.app,
+        owner: t.owner,
+        member: t.member,
+        fx,
+    };
+    b.drives(Some((DATA, false)));
+    b.status(backed_up(true));
+    let (_, _, page) = send(&b.app, get(&b.owner, "/settings/help")).await;
+    let topic = &page[page.find("id=\"help-backup\"").expect("the backup topic")..];
+    let topic = &topic[..topic.find("id=\"help-update\"").unwrap_or(topic.len())];
+    assert!(topic.contains("href=\"/settings/backups\""), "{topic}");
+    assert!(topic.contains("Open Backups"), "{topic}");
+    // The link opens the page.
+    let (status, _, backups) = send(&b.app, get(&b.owner, "/settings/backups")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(backups.contains("Drive not connected"), "{backups}");
+    // The diagnostics say "the backup drive", whatever its label.
+    let diag = &page[page.find("id=\"help-diagnostics-text\"").unwrap()..];
+    let diag = &diag[..diag.find("</pre>").unwrap()];
+    assert!(
+        diag.contains("the backup drive isn\u{2019}t connected"),
+        "{diag}"
+    );
+}
+
+#[tokio::test]
 async fn the_status_names_a_failed_app_and_a_missing_drive() {
     let b = backups_box("backups-status");
     b.drives(Some((DATA, true)));

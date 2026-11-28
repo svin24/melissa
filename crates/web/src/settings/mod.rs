@@ -81,6 +81,10 @@
 //! - `GET /settings/about` (`about.rs`): version, Melissa's public pages, Sponsor, her license and
 //!   the credits, for everyone signed in; `GET /settings/about/rust-crates` the Rust crates'
 //!   license report as plain text where the image ships one (else 404).
+//! - `GET /settings/help[?topic=<id>]` (`help.rs`): six common problems with what Melissa
+//!   checked and one action each, and Copy diagnostics (owner); members get three topics.
+//!   `GET /ui/settings/help` the region (polled while the checks run), `POST
+//!   /ui/settings/help/check` Check again.
 //! - `GET /settings/permissions`: the "Always allow" rules; `POST
 //!   /ui/settings/permissions/{id}/remove` removes one.
 //! - `POST /ui/settings/developer/bypass` (`enabled=on` or nothing): No permission prompts.
@@ -131,6 +135,7 @@ pub(crate) mod backups;
 mod developer;
 mod device;
 mod files;
+pub(crate) mod help;
 pub(crate) mod list;
 pub(crate) mod pages;
 mod permissions;
@@ -243,6 +248,8 @@ struct Inner {
     /// Counts saves in Settings: open chat pages check what they show against the settings
     /// when it moves (see [`Settings::changes`]).
     changes: tokio::sync::watch::Sender<u64>,
+    /// Settings → Help's last checks (`help.rs`).
+    help: help::Cache,
 }
 
 impl Settings {
@@ -256,6 +263,7 @@ impl Settings {
                 watching: Mutex::default(),
                 audited: Mutex::default(),
                 changes: tokio::sync::watch::Sender::new(0),
+                help: help::Cache::default(),
             }),
         }
     }
@@ -295,6 +303,11 @@ impl Settings {
             .unwrap_or_else(|| unreachable!("a new Settings has one owner"));
         parts.push = Some(push);
         Self::new(parts)
+    }
+
+    /// Settings → Help's last checks.
+    pub(crate) fn help_cache(&self) -> &help::Cache {
+        &self.inner.help
     }
 
     /// Needs attention's store.
@@ -610,6 +623,9 @@ pub(crate) fn ui_routes() -> Router<Ui> {
         .route(pages::TIME_FORMAT_URL, post(device::save_time_format))
         .route("/ui/settings/updates/{action}", post(updates::action))
         .route("/ui/settings/restart", post(updates::restart))
+        .route(help::HELP_URL, get(help::page))
+        .route(help::REGION_URL, get(help::region))
+        .route(help::CHECK_URL, post(help::check))
         .route(pages::ABOUT_URL, get(about::page))
         .route(pages::RUST_LICENSES_URL, get(about::rust_licenses))
         .route(pages::RESET_URL, get(reset::page))
