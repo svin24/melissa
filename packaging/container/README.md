@@ -258,13 +258,16 @@ tunnels and the host's `tailscale serve` to the new port.
 ### Home network HTTPS (Settings → Remote access)
 "Open Melissa on your home network" asks for your password, then root's `melissa-home-network.service`
 (inside the container) makes a local CA (once, key readable by root only, limited by Name Constraints to
-`<name>.local`, its subdomains and private IPv4 addresses), issues a certificate for `<name>.local`,
+`<name>.local`, its subdomains and the host's home network subnet, at most a /24), issues a certificate for `<name>.local`,
 `*.<name>.local` and the LAN address, and opens 7380 and 7383 to private addresses (nft table
 `melissa_home_network`; fail closed). `<name>` is `LAN_NAME`, by default the host's short name; the host's
 avahi answers `<name>.local` (Fedora has it on), Melissa adds no daemon. App names (`<app>.<name>.local`)
 aren't published by mDNS yet. Each phone or laptop installs the CA once from
 `http://<name>.local:7380/certificate` (Settings shows a QR code). The host helper reports the LAN address
-(`/run/melissa-update/lan.json`); when it changes, the certificate is issued again from the same CA. Check
+and prefix (`/run/melissa-update/lan.json`; never a VPN's or a bridge's); when it changes within that
+subnet, the certificate is issued again from the same CA. After a move to another network the address
+works by name only until the owner uses **Make a new certificate** (a new CA: every device installs it
+again). Check
 it with `sudo podman exec melissa melissa-server home-network status` and
 `sudo podman exec melissa nft list table inet melissa_home_network`. A host firewall must let 7380 and 7383
 in from the LAN. Design: `docs/design/HTTPS-ACCESS-2026-11-28.md`, phase 2.

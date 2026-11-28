@@ -28,7 +28,16 @@ pub const HOME_NETWORK_ON: &str = "/ui/settings/remote/home-network/on";
 /// The id of the "Set up this device" notice (melissa.js hides it for good on "I did this").
 pub const CERT_NOTICE_ID: &str = "cert-notice";
 
+/// "Make a new certificate" posts here (`password`).
+pub const HOME_NETWORK_NEW_CA: &str = "/ui/settings/remote/home-network/new-certificate";
+
 const TITLE: &str = "Open Melissa on your home network";
+
+/// What Melissa's certificate covers, in words (its CA may name only `<name>.local`, the names
+/// below it and this device's home network subnet).
+pub fn covers(host: &str) -> String {
+    format!("{host}, its apps and this device's address on your home network")
+}
 
 // --- Small parts ------------------------------------------------------------------------------
 
@@ -115,6 +124,15 @@ pub enum HomeNetworkCard<'a> {
         cancel: &'a str,
     },
     On(HomeNetworkOn<'a>),
+    /// "Make a new certificate": what it means, and the password.
+    NewCertificate {
+        /// `<name>.local`.
+        host: &'a str,
+        /// The device's new LAN address, if known.
+        moved_to: Option<&'a str>,
+        password_error: Option<&'a str>,
+        cancel: &'a str,
+    },
 }
 
 /// The card while on.
@@ -135,6 +153,9 @@ pub struct HomeNetworkOn<'a> {
     pub host: &'a str,
     /// Why it isn't serving (shown above the rows).
     pub problem: Option<&'a str>,
+    /// The device's LAN address when the certificate can't name it (it moved to another
+    /// network), and where "Make a new certificate" leads.
+    pub moved: Option<(&'a str, &'a str)>,
 }
 
 fn switch(on: bool, locked: Option<&str>) -> Markup {
@@ -185,8 +206,7 @@ pub fn home_network_card(c: &HomeNetworkCard<'_>, flash: Option<(&str, Tone)>) -
                     (facts(&[
                         ("Address", html! { code { (address) } }),
                         ("Certificate", html! {
-                            "Melissa makes her own. It only works for " (covers)
-                            ", so it can't be used for any other website."
+                            "Melissa makes her own. It only works for " (covers) "."
                         }),
                         ("Port", html! {
                             (port) " on this device, open to the home network only while this is on."
@@ -210,6 +230,18 @@ pub fn home_network_card(c: &HomeNetworkCard<'_>, flash: Option<(&str, Tone)>) -
         HomeNetworkCard::On(on) => html! {
             @if let Some(p) = on.problem { (notice(p, Tone::Caution)) }
             (setting_card(None, html! {
+                @if let Some((ip, href)) = on.moved {
+                    (setting_row_with(
+                        html! { "This device moved to another network" },
+                        Some(html! {
+                            "It is now at " (ip) ", which Melissa's certificate doesn't cover. \
+                             Devices still open " (on.host) " by name. A new certificate covers "
+                            (ip) ", but every phone and laptop installs it again."
+                        }),
+                        link_button(Btn::secondary(), href, "Make a new certificate"),
+                        None,
+                    ))
+                }
                 (setting_row_with(
                     html! { (TITLE) },
                     Some(html! { "On. Devices with Melissa's certificate open it at:" }),
@@ -243,10 +275,7 @@ pub fn home_network_card(c: &HomeNetworkCard<'_>, flash: Option<(&str, Tone)>) -
                 ))
                 (setting_row_with(
                     html! { "Melissa's certificate" },
-                    Some(html! {
-                        "Only works for " (on.host) " and its apps. It can't vouch for any \
-                         other website."
-                    }),
+                    Some(html! { "Only works for " (covers(on.host)) "." }),
                     link_button(Btn::secondary(), on.download, "Download"),
                     on.fingerprint.map(|f| html! {
                         p.quiet.small { "Fingerprint (SHA-256), shown on both screens so you can compare:" }
@@ -255,6 +284,40 @@ pub fn home_network_card(c: &HomeNetworkCard<'_>, flash: Option<(&str, Tone)>) -
                 ))
             }))
         },
+        HomeNetworkCard::NewCertificate {
+            host,
+            moved_to,
+            password_error,
+            cancel,
+        } => setting_card(
+            None,
+            setting_row_full(
+                Some("Make a new certificate"),
+                html! {
+                    p.setting-desc {
+                        "Melissa makes a new certificate for " (host) ", its apps and "
+                        @match moved_to {
+                            Some(ip) => { (ip) }
+                            None => { "this device's address" }
+                        }
+                        ". The old one stops working: every phone and laptop installs the new \
+                         one, the same way as the first time."
+                    }
+                    (settings_form(
+                        HOME_NETWORK_NEW_CA,
+                        HOME_NETWORK_ID,
+                        "Make a new certificate",
+                        Some(cancel),
+                        password_checked(
+                            "password",
+                            "Your password",
+                            Some("Asked again because every device must trust the new certificate."),
+                            *password_error,
+                        ),
+                    ))
+                },
+            ),
+        ),
     };
     html! {
         div #(HOME_NETWORK_ID) {
@@ -321,8 +384,7 @@ pub fn cert_page_body(p: &CertPage<'_>) -> Markup {
             p.cert-who { "Melissa · " (p.name) }
             h1 { "Open Melissa securely on this " (p.kind) }
             p {
-                "Install Melissa's certificate once. It only works for " (p.host)
-                " and its apps, so it can't be used for any other website."
+                "Install Melissa's certificate once. It only works for " (covers(p.host)) "."
             }
             nav.cert-devices aria-label="Device" {
                 ul.segmented {

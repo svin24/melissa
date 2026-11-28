@@ -1936,12 +1936,16 @@ Roadmap (rough, phases may overlap):
     the host (avahi hosts file or `avahi-publish`, a host-side change), point the router's DNS at Melissa
     later, or show the IP fallback? Windows and Android resolve `.local` unreliably. (b) The CA install steps
     (board 4b copy) on Android and iOS, and Firefox's switch on Android. (c) Name Constraints on every OS and
-    browser: fail-closed by design, but a client that rejects them makes the setup fail. (d) The CA may sign
-    for any RFC 1918 IPv4 address (so the leaf can follow the LAN address without a new CA): a stolen CA key
-    could impersonate any private address, not only this device's. Narrow it to the current /24, accepting
-    a new CA when the network changes? (e) `*.<name>.local` are one site: an app can set cookies for
-    `.<name>.local` that Melissa's UI then receives (Melissa ignores all but its `__Host-` cookie over
-    HTTPS) and SameSite doesn't separate them. (f) The leaf key is readable by the `melissa` uid (group), so
+    browser: fail-closed by design, but a client that rejects them makes the setup fail. (d) Done (review
+    2026-11-28): the CA names only the subnet the device was on when it was made (its prefix, at most a
+    /24); a move elsewhere leaves the leaf name-only and Settings offers "Make a new certificate". Left: a
+    stolen CA key could still vouch for other addresses in that /24 (the router's page if it is on it);
+    the host helper takes the default route's interface, skipping VPNs, tunnels and bridges, which a
+    multi-homed host may still get wrong. (e) `*.<name>.local` are one site. The proxy takes Melissa's
+    cookies out of what apps get and makes every Set-Cookie host-only, but script in an app's page can
+    still set a cookie for `.<name>.local` that Melissa's UI then receives (Melissa trusts only its
+    `__Host-` session cookie over HTTPS, which such a cookie can't replace; the looks cookies could be
+    changed), and SameSite doesn't separate them. (f) The leaf key is readable by the `melissa` uid (group), so
     an unsandboxed agent (Q85h) could impersonate Melissa on the LAN until the next re-issue; root-side TLS
     termination would close that. (g) NodePorts on 127.0.0.1 inside the container need kube-proxy's
     `route_localnet` (k3s sets it in iptables mode). (h) Per-person app access on these names (members'

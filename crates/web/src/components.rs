@@ -2413,9 +2413,10 @@ pub use network::{
 };
 mod home_network;
 pub use home_network::{
-    address_card, address_line, cert_notice, cert_page_body, home_network_card, qr_code,
+    address_card, address_line, cert_notice, cert_page_body, covers, home_network_card, qr_code,
     tailscale_summary, AddressCard, AddressRow, CertCheck, CertPage, DeviceChoice, HomeNetworkCard,
-    HomeNetworkOn, CERT_NOTICE_ID, HOME_NETWORK_ID, HOME_NETWORK_ON, HOME_NETWORK_SWITCH,
+    HomeNetworkOn, CERT_NOTICE_ID, HOME_NETWORK_ID, HOME_NETWORK_NEW_CA, HOME_NETWORK_ON,
+    HOME_NETWORK_SWITCH,
 };
 mod mobile;
 pub use mobile::{

@@ -13,7 +13,9 @@
 //! While on: the address (Copy, Open) and the fallback by LAN address, "Set up a phone or
 //! laptop" with a QR code of the certificate page (by LAN address: no name lookup needed on
 //! the phone) and its address for laptops, and "Melissa's certificate" with Download and the
-//! fingerprint.
+//! fingerprint. When the device moved to a network its certificate doesn't cover: a row
+//! saying so with "Make a new certificate" (`GET /settings/remote?home=new-certificate`, a
+//! form with the password, `POST /ui/settings/remote/home-network/new-certificate`; audited).
 
 use axum::{
     extract::{Extension, Form, Query, State},
@@ -55,7 +57,15 @@ enum Card {
         view: melissa_settings::home_network::View,
         host: String,
     },
+    NewCertificate {
+        host: String,
+        moved_to: Option<String>,
+        password_error: Option<String>,
+    },
 }
+
+/// Where the On card's "Make a new certificate" leads (the form, also without script).
+const NEW_CA_FORM: &str = "/settings/remote?home=new-certificate";
 
 impl Card {
     fn of(home: Option<&HomeNetworkControl>, failed: bool) -> Self {
@@ -75,14 +85,19 @@ impl Card {
 
     fn form(home: &HomeNetworkControl, password_error: Option<String>) -> Self {
         let host = home.host();
-        let covers = match home.host_ip() {
-            Some(ip) => format!("{host}, its apps and {ip}"),
-            None => format!("{host} and its apps"),
-        };
+        let covers = crate::components::covers(&host);
         Self::Form {
             address: home.https_url(&host),
             covers,
             port: home.https_port(),
+            password_error,
+        }
+    }
+
+    fn new_certificate(home: &HomeNetworkControl, password_error: Option<String>) -> Self {
+        Self::NewCertificate {
+            host: home.host(),
+            moved_to: home.view().moved_to.map(|ip| ip.to_string()),
             password_error,
         }
     }
@@ -103,17 +118,31 @@ impl Card {
                 password_error: password_error.as_deref(),
                 cancel: REMOTE_URL,
             }),
-            Self::On { view, host } => show(&HomeNetworkCard::On(HomeNetworkOn {
-                address: &view.address,
-                fallback: view.fallback.as_deref(),
-                qr: view.cert_page_ip.as_deref().unwrap_or(&view.cert_page),
-                cert_page: &view.cert_page,
-                steps: CERT_PAGE,
-                download: crate::home_network::CA_URL,
-                fingerprint: view.fingerprint.as_deref(),
+            Self::NewCertificate {
                 host,
-                problem: view.problem.as_deref(),
-            })),
+                moved_to,
+                password_error,
+            } => show(&HomeNetworkCard::NewCertificate {
+                host,
+                moved_to: moved_to.as_deref(),
+                password_error: password_error.as_deref(),
+                cancel: REMOTE_URL,
+            }),
+            Self::On { view, host } => {
+                let moved = view.moved_to.map(|ip| ip.to_string());
+                show(&HomeNetworkCard::On(HomeNetworkOn {
+                    address: &view.address,
+                    fallback: view.fallback.as_deref(),
+                    qr: view.cert_page_ip.as_deref().unwrap_or(&view.cert_page),
+                    cert_page: &view.cert_page,
+                    steps: CERT_PAGE,
+                    download: crate::home_network::CA_URL,
+                    fingerprint: view.fingerprint.as_deref(),
+                    host,
+                    problem: view.problem.as_deref(),
+                    moved: moved.as_deref().map(|ip| (ip, NEW_CA_FORM)),
+                }))
+            }
         }
     }
 }
@@ -154,8 +183,9 @@ pub(super) async fn page(
     Query(q): Query<PageQuery>,
 ) -> Response {
     let home = ui.settings.home_network();
-    let card = match home {
-        Some(h) if q.home.as_deref() == Some("on") && !h.setting() => Card::form(h, None),
+    let card = match (home, q.home.as_deref()) {
+        (Some(h), Some("on")) if !h.setting() => Card::form(h, None),
+        (Some(h), Some("new-certificate")) if h.setting() => Card::new_certificate(h, None),
         _ => Card::of(home, false),
     };
     // Not the region alone: a plain page (or the panel swap).
@@ -222,6 +252,74 @@ pub(super) struct OnIn {
     password: String,
 }
 
+/// The password again, checked like any sign-in try. `Err`: what the field says.
+async fn password_again(
+    ui: &Ui,
+    source: &Source,
+    headers: &HeaderMap,
+    password: &str,
+) -> Result<(), String> {
+    let checked = match session_cookie(headers) {
+        Some(token) => {
+            let (auth, src, pw) = (ui.auth.clone(), src(source), password.to_string());
+            blocking(move || auth.reauth(&token, &pw, &src)).await
+        }
+        None => Err(AuthError::WrongCredentials),
+    };
+    checked.map(|_| ()).map_err(|e| match e {
+        AuthError::WrongCredentials => "That password is not right.".to_string(),
+        e => say(&e),
+    })
+}
+
+/// "Make a new certificate" (while on), with the password: a new CA for the network this
+/// device is on now. Every device installs it again.
+pub(super) async fn new_certificate(
+    State(ui): State<Ui>,
+    viewer: Option<Extension<Viewer>>,
+    source: Source,
+    headers: HeaderMap,
+    Form(form): Form<OnIn>,
+) -> Response {
+    if !from_this_page(&headers) {
+        return no_store(StatusCode::FORBIDDEN, "Not from this page.");
+    }
+    let Some(home) = ui.settings.home_network().cloned() else {
+        return no_store(StatusCode::NOT_FOUND, "Not available on this device.");
+    };
+    if !home.setting() {
+        return answer(&ui, &headers, Card::of(Some(&home), false), None).await;
+    }
+    if let Err(text) = password_again(&ui, &source, &headers, &form.password).await {
+        return answer(
+            &ui,
+            &headers,
+            Card::new_certificate(&home, Some(text)),
+            None,
+        )
+        .await;
+    }
+    let flash = match home.new_certificate(&actor(viewer.as_ref())).await {
+        Ok(_) => Flash {
+            text: "New certificate made. Install it again on each phone or laptop.".into(),
+            tone: Tone::Ok,
+        },
+        Err(e) => {
+            tracing::warn!("home network new certificate: {e}");
+            Flash {
+                text: match e {
+                    HomeNetworkError::Save(_) => "Couldn't save this. Try again.".to_string(),
+                    HomeNetworkError::Apply(why) => {
+                        format!("Couldn't make a new certificate. {why}")
+                    }
+                },
+                tone: Tone::Caution,
+            }
+        }
+    };
+    answer(&ui, &headers, Card::of(Some(&home), false), Some(flash)).await
+}
+
 /// Turn on: the password again, checked here (it counts like any sign-in try).
 pub(super) async fn turn_on(
     State(ui): State<Ui>,
@@ -236,18 +334,7 @@ pub(super) async fn turn_on(
     let Some(home) = ui.settings.home_network().cloned() else {
         return no_store(StatusCode::NOT_FOUND, "Not available on this device.");
     };
-    let checked = match session_cookie(&headers) {
-        Some(token) => {
-            let (auth, src, pw) = (ui.auth.clone(), src(&source), form.password.clone());
-            blocking(move || auth.reauth(&token, &pw, &src)).await
-        }
-        None => Err(AuthError::WrongCredentials),
-    };
-    if let Err(e) = checked {
-        let text = match e {
-            AuthError::WrongCredentials => "That password is not right.".to_string(),
-            e => say(&e),
-        };
+    if let Err(text) = password_again(&ui, &source, &headers, &form.password).await {
         return answer(&ui, &headers, Card::form(&home, Some(text)), None).await;
     }
     let (card, flash) = match home.set(true, &actor(viewer.as_ref())).await {

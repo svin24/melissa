@@ -144,14 +144,21 @@ router's DNS, a hosts file). Open: Q117.
 polkit rule that allows only this unit and only `start`; also at boot before the server):
 
 - reads the switch (`/etc/melissa/home-network.toml`, the `melissa` uid writes it), the name and the LAN
-  address the host helper reports (`/run/melissa-update/lan.json`, RFC 1918 only);
+  address and its prefix the host helper reports (`/run/melissa-update/lan.json`: RFC 1918 only, on the
+  default route's interface or another one, never a VPN, tunnel or container/VM bridge: `wg*`, `tun*`,
+  `tailscale*`, `zt*`, `podman*`, `docker*`, `veth*`, ...);
 - keeps the CA in `/var/lib/melissa-container/home-network-ca` (0700 root): ECDSA P-256, 10 years,
   `pathLen 0`, a **critical Name Constraints** extension: permitted DNS `<name>.local` (which covers its
-  subdomains) and the IPv4 ranges 10/8, 172.16/12, 192.168/16; no IPv6 (all IPv6 names are refused). The
-  melissa uid and agents can't read the key;
-- issues the leaf (`<name>.local`, `*.<name>.local`, the LAN address; 397 days, re-issued 30 days before
-  expiry, when the name, the address or the CA changes) into `/var/lib/melissa-container/home-network-tls`
-  (2750 root:melissa; `key.pem` 0640, `cert.pem` and `ca.der` 0644);
+  subdomains) and the subnet the device was on when the CA was made, its own prefix but never wider than
+  a /24 (`192.0.2.0/24` for `192.0.2.10/16`; a /28 stays a /28); no IPv6 (all IPv6 names are refused).
+  Made without a LAN address, it excludes every address. The melissa uid and agents can't read the key.
+  A CA from before this rule (every private range) is made again;
+- issues the leaf (`<name>.local`, `*.<name>.local`, the LAN address while the CA's subnet holds it; 397
+  days, re-issued 30 days before expiry, when the name, the address or the CA changes) into
+  `/var/lib/melissa-container/home-network-tls` (2750 root:melissa; `key.pem` 0640, `cert.pem` and `ca.der`
+  0644);
+- makes a new CA when the owner asks ("Make a new certificate": the setting's `ca_round` differs from the
+  CA's);
 - loads the nft table: TCP 7380 and 7383 from `lo` always, from private addresses not on `cni0` (pods) or
   `tailscale0` only while on, everything else dropped; reads it back to verify. **Fail closed**: if the
   certificate can't be made or the table can't be verified, the ports stay shut;
@@ -159,11 +166,19 @@ polkit rule that allows only this unit and only `start`; also at boot before the
 
 rcgen (in-process, the rustls project's crate) makes the certificates rather than openssl: one code path
 for root and the tests, no shell quoting of names, and the name constraints are tested against rustls'
-verifier (forged leaves for `example.com`, `203.0.113.7`, `fd00::1` are rejected).
+verifier (forged leaves for `example.com`, `203.0.113.7`, `fd00::1`, and private addresses outside the
+subnet are rejected; one inside the device's own /24 would verify: the limit of a subnet constraint).
 
 **The LAN address changes** (a new router, DHCP): the host helper writes `lan.json` at start and daily and
 on request (`lan-scan`); the server asks every 10 minutes while on and starts root's unit when the address
-or expiry calls for a new leaf. The CA stays, so devices keep trusting it.
+or expiry calls for a new leaf. Within the CA's subnet the CA stays, so devices keep trusting it. Outside
+it the CA isn't widened: the leaf names only `<name>.local` (which keeps working where mDNS does), and
+Settings → Remote access says "This device moved to another network" with **Make a new certificate**
+(password again, audited): a new CA for the current subnet, which every device installs again.
+
+**Copy.** The pages say what the certificate covers, plainly: "It only works for `<name>.local`, its apps
+and this device's address on your home network." (Earlier "it can't be used for any other website" was
+not true of a CA for every private range.)
 
 **The server** (`melissa_web::home_network`) listens on 0.0.0.0:7383 (rustls, HTTP/1.1, 10 s handshake,
 256 connections) and 0.0.0.0:7380 only while the switch is on and root reports the ports open with a
@@ -178,9 +193,15 @@ certificate and its fingerprint.
 
 **Apps by name.** On the HTTPS listener `<app>.<name>.local` goes to that app's NodePort on 127.0.0.1
 (the app's port minus `[apps] port_offset`), only while "Apps open to" is Home network in force (else 403);
-WebSocket upgrades are carried through. Chosen over the k3s ingress: no new controller, and the app access
-rule is checked in the same place. Each app has its own name, so apps don't share cookies with each other or
-with Melissa (but `*.<name>.local` are one site for SameSite purposes). The Apps list shows the name to
+only to a NodePort in the app range (30000–30079), never Melissa's or k3s's ports. WebSocket upgrades are
+carried through; each tunnel keeps its connection's slot (256 per listener), and the listener closes all
+of them when the switch goes off or "Apps open to" narrows (checked every 2 s). Chosen over the k3s
+ingress: no new controller, and the app access rule is checked in the same place. Cookies: the proxy
+takes Melissa's own (`melissa_*`, with any `__Host-`/`__Secure-` prefix) out of what an app gets and drops
+the Domain attribute of every Set-Cookie an app sends, so cookies set through it stay on the app's own
+name. Not covered: script in an app's page can set a cookie for `.<name>.local` itself, and
+`*.<name>.local` are one site for SameSite; Melissa trusts only its `__Host-` session cookie over HTTPS,
+which such a cookie can't replace. The Apps list shows the name to
 visitors on the home network; an app's details get an Address card with one row per network (Home network
 by name, Tailnet `http://100.64.0.x:<NodePort>`, This device `http://localhost:<port>`), and a "Set up
 this device" notice where the page didn't come by the name.

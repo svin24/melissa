@@ -1,12 +1,13 @@
 //! Home network HTTPS and app links by name (2026-11-28): Settings → Remote access, the
 //! public certificate page, the home network listener's front checks and the app by name.
 
-use std::{net::Ipv4Addr, path::PathBuf, time::SystemTime};
+use std::{path::PathBuf, time::SystemTime};
 
 use melissa_settings::{
     app_access::AppAccess,
     home_network::{
-        ensure_certificate, read_setting, write_status, Applier, HomeNetworkControl, Parts, Status,
+        ensure_certificate, read_host_lan, read_setting_file, write_status, Applier,
+        HomeNetworkControl, Parts, Status,
     },
 };
 
@@ -30,14 +31,16 @@ impl FakeRoot {
 impl Applier for FakeRoot {
     fn apply(&self) -> melissa_agent::BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            let on = read_setting(&self.setting()).unwrap_or(false);
+            let setting = read_setting_file(&self.setting()).unwrap_or_default();
+            let on = setting.enabled;
             let cert = if on {
                 Some(
                     ensure_certificate(
                         &self.dir.join("ca"),
                         &self.dir.join("tls"),
                         "melissa-box",
-                        Some(Ipv4Addr::new(192, 168, 1, 20)),
+                        read_host_lan(&self.dir.join("lan.json")),
+                        setting.ca_round,
                         SystemTime::now(),
                     )?
                     .0,
@@ -120,7 +123,7 @@ async fn remote_access_turns_the_home_network_on_with_the_password() {
         "{region}"
     );
     assert!(
-        region.contains("melissa-box.local, its apps and 192.168.1.20"),
+        region.contains("melissa-box.local, its apps and this device"),
         "{region}"
     );
     assert!(
@@ -180,6 +183,66 @@ async fn remote_access_turns_the_home_network_on_with_the_password() {
     assert!(
         log.contains("home network HTTPS: on (was off); applied"),
         "{log}"
+    );
+    assert!(!region.contains("Make a new certificate"), "{region}");
+
+    // The device moved to another network: the CA isn't widened, the card says so.
+    std::fs::write(
+        fx.dir.join("lan.json"),
+        r#"{"format":1,"ipv4":"10.0.0.7","prefix":24,"updated":2}"#,
+    )
+    .unwrap();
+    home.set(true, "test").await.unwrap();
+    let (_, _, html) = send(&app, get("/settings/remote")).await;
+    assert!(
+        html.contains("This device moved to another network"),
+        "{html}"
+    );
+    assert!(html.contains("It is now at 10.0.0.7"), "{html}");
+    assert!(
+        html.contains("href=\"/settings/remote?home=new-certificate\""),
+        "{html}"
+    );
+    assert!(
+        !html.contains("https://10.0.0.7:7383"),
+        "no fallback the certificate can't serve: {html}"
+    );
+    // "Make a new certificate": a form with the password first.
+    let (_, _, html) = send(&app, get("/settings/remote?home=new-certificate")).await;
+    assert!(
+        html.contains("every phone and laptop installs the new"),
+        "{html}"
+    );
+    assert!(
+        html.contains("action=\"/ui/settings/remote/home-network/new-certificate\""),
+        "{html}"
+    );
+    let (_, _, region) = send(
+        &app,
+        local_post(
+            "/ui/settings/remote/home-network/new-certificate",
+            "password=nope",
+        ),
+    )
+    .await;
+    assert!(region.contains("That password is not right."), "{region}");
+    assert_eq!(home.view().fingerprint.as_deref(), Some(fp.as_str()));
+    let (_, _, region) = send(
+        &app,
+        local_post("/ui/settings/remote/home-network/new-certificate", &body),
+    )
+    .await;
+    assert!(region.contains("New certificate made."), "{region}");
+    let new_fp = home.view().fingerprint.unwrap();
+    assert_ne!(new_fp, fp);
+    assert!(region.contains(&new_fp), "{region}");
+    assert!(region.contains("https://10.0.0.7:7383"), "{region}");
+    assert!(!region.contains("This device moved"), "{region}");
+    assert!(
+        fx.audit()
+            .contains("home network HTTPS: new certificate; new CA"),
+        "{}",
+        fx.audit()
     );
 
     // The switch off: at once, no password.
@@ -638,6 +701,26 @@ async fn dump_home_network_pages() {
             "melissa-box.local:7383",
             "/cluster/apps/jellyfin".into(),
             Some("melissa_cert=done"),
+        )
+        .await,
+    );
+    // The device moved to another network, and the new certificate's form.
+    std::fs::write(
+        fx.dir.join("lan.json"),
+        r#"{"format":1,"ipv4":"10.0.0.7","prefix":24,"updated":2}"#,
+    )
+    .unwrap();
+    home.set(true, "test").await.unwrap();
+    save(
+        "lan-remote-moved",
+        &get_as("127.0.0.1:7381", "/settings/remote".into(), None).await,
+    );
+    save(
+        "lan-remote-newcert",
+        &get_as(
+            "127.0.0.1:7381",
+            "/settings/remote?home=new-certificate".into(),
+            None,
         )
         .await,
     );

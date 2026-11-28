@@ -69,6 +69,45 @@ fn host_ip_must_be_private_v4() {
         assert_eq!(read_host_ip(&f), want, "{text}");
     }
     assert_eq!(read_host_ip(&dir.join("missing")), None);
+    // The prefix: as written, a /24 without one (or with a bad one).
+    for (text, prefix) in [
+        (r#"{"ipv4":"192.168.1.20","prefix":22}"#, 22),
+        (r#"{"ipv4":"192.168.1.20","prefix":28}"#, 28),
+        (r#"{"ipv4":"192.168.1.20","prefix":null}"#, 24),
+        (r#"{"ipv4":"192.168.1.20","prefix":0}"#, 24),
+        (r#"{"ipv4":"192.168.1.20","prefix":40}"#, 24),
+    ] {
+        std::fs::write(&f, text).unwrap();
+        assert_eq!(read_host_lan(&f).map(|l| l.prefix), Some(prefix), "{text}");
+    }
+}
+
+fn lan(ip: [u8; 4], prefix: u8) -> Option<Lan> {
+    Some(Lan {
+        ip: Ipv4Addr::from(ip),
+        prefix,
+    })
+}
+
+#[test]
+fn the_ca_subnet_is_the_lan_at_most_a_24() {
+    let s = |ip, p| Subnet::of(lan(ip, p).unwrap()).map(|s| s.to_string());
+    assert_eq!(s([192, 168, 1, 20], 24).as_deref(), Some("192.168.1.0/24"));
+    assert_eq!(
+        s([10, 1, 2, 3], 8).as_deref(),
+        Some("10.1.2.0/24"),
+        "wider: a /24"
+    );
+    assert_eq!(s([10, 1, 2, 3], 16).as_deref(), Some("10.1.2.0/24"));
+    assert_eq!(
+        s([192, 168, 1, 20], 28).as_deref(),
+        Some("192.168.1.16/28"),
+        "narrower: as is"
+    );
+    assert_eq!(s([203, 0, 113, 5], 24), None, "not private");
+    let net = Subnet::of(lan([192, 168, 1, 20], 24).unwrap()).unwrap();
+    assert!(net.contains(Ipv4Addr::new(192, 168, 1, 254)));
+    assert!(!net.contains(Ipv4Addr::new(192, 168, 2, 1)));
 }
 
 #[test]
@@ -76,8 +115,24 @@ fn setting_round_trips_and_refuses_odd_files() {
     let dir = scratch("hn-setting");
     let f = dir.join(FILE_NAME);
     assert_eq!(read_setting(&f), Ok(false), "missing: off");
-    write_setting(&f, true).unwrap();
+    let on = Setting {
+        enabled: true,
+        ca_round: 3,
+    };
+    write_setting(&f, on).unwrap();
     assert_eq!(read_setting(&f), Ok(true));
+    assert_eq!(read_setting_file(&f), Ok(on));
+    // A FIFO can't block root's read: refused at once (O_NONBLOCK, then the type check).
+    let fifo = dir.join("fifo.toml");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .is_ok_and(|s| s.success());
+    if made {
+        assert!(read_setting(&fifo)
+            .unwrap_err()
+            .contains("not a regular file"));
+    }
     std::fs::write(&f, "enabled = \"yes\"\n").unwrap();
     assert!(read_setting(&f).is_err());
     std::fs::write(&f, "enabled = true\nmore = 1\n").unwrap();
@@ -170,9 +225,12 @@ fn fake(fail_open: bool) -> FakeNft {
 
 fn inputs<'a>(setting: Result<bool, String>, ca: &'a Path, tls: &'a Path) -> Inputs<'a> {
     Inputs {
-        setting,
+        setting: setting.map(|enabled| Setting {
+            enabled,
+            ca_round: 0,
+        }),
         name: Some("melissa-box".into()),
-        host_ip: Some(Ipv4Addr::new(192, 168, 1, 20)),
+        host: lan([192, 168, 1, 20], 24),
         ca_dir: ca,
         tls_dir: tls,
         now: at(NOW),
@@ -250,9 +308,13 @@ fn leaf(tls: &Path) -> CertificateDer<'static> {
 fn the_leaf_verifies_for_the_name_its_apps_and_the_address() {
     let dir = scratch("hn-leaf");
     let (ca, tls) = (dir.join("ca"), dir.join("tls"));
-    let ip = Some(Ipv4Addr::new(192, 168, 1, 20));
-    let (info, changed) = ensure_certificate(&ca, &tls, "melissa-box", ip, at(NOW)).unwrap();
+    let ip = lan([192, 168, 1, 20], 24);
+    let (info, changed) = ensure_certificate(&ca, &tls, "melissa-box", ip, 0, at(NOW)).unwrap();
     assert!(changed);
+    assert_eq!(
+        info.ca_subnet.map(|s| s.to_string()).as_deref(),
+        Some("192.168.1.0/24")
+    );
     let v = verifier(&tls);
     let l = leaf(&tls);
     for ok in [
@@ -285,34 +347,55 @@ fn the_leaf_verifies_for_the_name_its_apps_and_the_address() {
     );
 }
 
+/// Someone with the CA key signs a leaf for `name`.
+fn forge(ca: &Path, subnet: Option<Subnet>, name: &str) -> rcgen::Certificate {
+    let key =
+        rcgen::KeyPair::from_pem(&std::fs::read_to_string(ca.join(CA_KEY_FILE)).unwrap()).unwrap();
+    let issuer = rcgen::Issuer::new(ca_params("melissa-box", subnet, days_of(at(NOW))), key);
+    let mut p = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+    let k = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    p.not_before = rcgen::date_time_ymd(2026, 1, 1);
+    p.not_after = rcgen::date_time_ymd(2027, 1, 1);
+    p.signed_by(&k, &issuer).unwrap()
+}
+
+fn refused(err: &str) -> bool {
+    err.contains("NameConstraint") || err.contains("name constraint")
+}
+
 #[test]
 fn the_ca_cannot_vouch_for_other_names_or_addresses() {
     let dir = scratch("hn-constraint");
     let (ca, tls) = (dir.join("ca"), dir.join("tls"));
-    ensure_certificate(&ca, &tls, "melissa-box", None, at(NOW)).unwrap();
-    // Someone with the CA key signs for names outside the constraint: devices refuse them.
-    let key =
-        rcgen::KeyPair::from_pem(&std::fs::read_to_string(ca.join(CA_KEY_FILE)).unwrap()).unwrap();
-    let issuer = rcgen::Issuer::new(ca_params("melissa-box", days_of(at(NOW))), key);
+    let (info, _) = ensure_certificate(
+        &ca,
+        &tls,
+        "melissa-box",
+        lan([192, 168, 1, 20], 24),
+        0,
+        at(NOW),
+    )
+    .unwrap();
     let v = verifier(&tls);
+    // Outside the constraint, devices refuse what the key signs: other names, public
+    // addresses, IPv6, and private addresses on other networks (the router on another
+    // subnet, any 10.x).
     for name in [
         "example.com",
         "203.0.113.7",
         "fd00::1",
         "melissa-box.local.example.com",
+        "192.168.2.1",
+        "192.168.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
     ] {
-        let p = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
-        let k = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let mut p = p;
-        p.not_before = rcgen::date_time_ymd(2026, 1, 1);
-        p.not_after = rcgen::date_time_ymd(2027, 1, 1);
-        let forged = p.signed_by(&k, &issuer).unwrap();
-        let err = check(&v, forged.der(), name).unwrap_err();
-        assert!(
-            err.contains("NameConstraint") || err.contains("name constraint"),
-            "{name}: {err}"
-        );
+        let err = check(&v, forge(&ca, info.ca_subnet, name).der(), name).unwrap_err();
+        assert!(refused(&err), "{name}: {err}");
     }
+    // Inside the device's own /24 it could (the documented limit of a subnet constraint).
+    let inside = forge(&ca, info.ca_subnet, "192.168.1.1");
+    assert_eq!(check(&v, inside.der(), "192.168.1.1"), Ok(()));
     // The name constraint is critical (fail closed on a device that can't read it).
     let ca_der = std::fs::read(tls.join(CA_CERT_FILE)).unwrap();
     let oid_critical = [0x06, 0x03, 0x55, 0x1d, 0x1e, 0x01, 0x01, 0xff];
@@ -322,21 +405,77 @@ fn the_ca_cannot_vouch_for_other_names_or_addresses() {
 }
 
 #[test]
+fn a_ca_made_without_a_lan_address_names_no_address() {
+    let dir = scratch("hn-no-ip");
+    let (ca, tls) = (dir.join("ca"), dir.join("tls"));
+    let (info, _) = ensure_certificate(&ca, &tls, "melissa-box", None, 0, at(NOW)).unwrap();
+    assert_eq!((info.ip, info.ca_subnet), (None, None));
+    let v = verifier(&tls);
+    assert_eq!(check(&v, &leaf(&tls), "melissa-box.local"), Ok(()));
+    for name in ["192.168.1.20", "10.0.0.1", "fd00::1", "203.0.113.7"] {
+        let err = check(&v, forge(&ca, None, name).der(), name).unwrap_err();
+        assert!(refused(&err), "{name}: {err}");
+    }
+    // An address found later doesn't widen it: names only.
+    let (later, _) = ensure_certificate(
+        &ca,
+        &tls,
+        "melissa-box",
+        lan([192, 168, 1, 20], 24),
+        0,
+        at(NOW),
+    )
+    .unwrap();
+    assert_eq!(
+        (later.ip, later.ca_fingerprint),
+        (None, info.ca_fingerprint)
+    );
+}
+
+#[test]
 fn issued_again_only_when_something_changed() {
     let dir = scratch("hn-again");
     let (ca, tls) = (dir.join("ca"), dir.join("tls"));
-    let a = Some(Ipv4Addr::new(192, 168, 1, 20));
-    let b = Some(Ipv4Addr::new(10, 0, 0, 7));
-    let (first, _) = ensure_certificate(&ca, &tls, "melissa-box", a, at(NOW)).unwrap();
+    let a = lan([192, 168, 1, 20], 24);
+    let (first, _) = ensure_certificate(&ca, &tls, "melissa-box", a, 0, at(NOW)).unwrap();
     let pem = std::fs::read(tls.join(CERT_FILE)).unwrap();
-    let (_, changed) = ensure_certificate(&ca, &tls, "melissa-box", a, at(NOW + 86_400)).unwrap();
+    let (_, changed) =
+        ensure_certificate(&ca, &tls, "melissa-box", a, 0, at(NOW + 86_400)).unwrap();
     assert!(!changed);
     assert_eq!(std::fs::read(tls.join(CERT_FILE)).unwrap(), pem);
 
-    // The LAN address moved: a new leaf from the same CA, so devices keep trusting it.
-    let (moved, changed) = ensure_certificate(&ca, &tls, "melissa-box", b, at(NOW)).unwrap();
+    // A new address in the same subnet: a new leaf from the same CA, so devices keep trusting it.
+    let (moved, changed) = ensure_certificate(
+        &ca,
+        &tls,
+        "melissa-box",
+        lan([192, 168, 1, 37], 24),
+        0,
+        at(NOW),
+    )
+    .unwrap();
     assert!(changed);
     assert_eq!(moved.ca_fingerprint, first.ca_fingerprint);
+    assert_eq!(check(&verifier(&tls), &leaf(&tls), "192.168.1.37"), Ok(()));
+
+    // Another network: the CA isn't widened; the leaf names only <name>.local.
+    let (away, changed) =
+        ensure_certificate(&ca, &tls, "melissa-box", lan([10, 0, 0, 7], 24), 0, at(NOW)).unwrap();
+    assert!(changed);
+    assert_eq!(away.ca_fingerprint, first.ca_fingerprint);
+    assert_eq!(away.ip, None);
+    assert!(check(&verifier(&tls), &leaf(&tls), "10.0.0.7").is_err());
+    assert_eq!(
+        check(&verifier(&tls), &leaf(&tls), "melissa-box.local"),
+        Ok(())
+    );
+
+    // "Make a new certificate" (the round): a new CA for the network it is on now.
+    let (new_ca, changed) =
+        ensure_certificate(&ca, &tls, "melissa-box", lan([10, 0, 0, 7], 24), 1, at(NOW)).unwrap();
+    assert!(changed);
+    assert_ne!(new_ca.ca_fingerprint, first.ca_fingerprint);
+    assert_eq!(new_ca.ip, Some(Ipv4Addr::new(10, 0, 0, 7)));
     assert_eq!(check(&verifier(&tls), &leaf(&tls), "10.0.0.7"), Ok(()));
 
     // A public address is never put in.
@@ -344,7 +483,8 @@ fn issued_again_only_when_something_changed() {
         &ca,
         &tls,
         "melissa-box",
-        Some(Ipv4Addr::new(203, 0, 113, 5)),
+        lan([203, 0, 113, 5], 24),
+        1,
         at(NOW),
     )
     .unwrap();
@@ -352,13 +492,31 @@ fn issued_again_only_when_something_changed() {
 
     // A month before it expires: issued again.
     let late = NOW + (LEAF_DAYS as u64 - 20) * 86_400;
-    let (_, changed) = ensure_certificate(&ca, &tls, "melissa-box", None, at(late)).unwrap();
+    let (_, changed) = ensure_certificate(&ca, &tls, "melissa-box", None, 1, at(late)).unwrap();
     assert!(changed);
 
     // The host was renamed: a new CA (devices install it again).
-    let (renamed, changed) = ensure_certificate(&ca, &tls, "other-box", None, at(NOW)).unwrap();
+    let (renamed, changed) = ensure_certificate(&ca, &tls, "other-box", None, 1, at(NOW)).unwrap();
     assert!(changed);
-    assert_ne!(renamed.ca_fingerprint, first.ca_fingerprint);
+    assert_ne!(renamed.ca_fingerprint, new_ca.ca_fingerprint);
+}
+
+#[test]
+fn an_older_ca_for_every_private_range_is_made_again() {
+    let dir = scratch("hn-old-ca");
+    let (ca, tls) = (dir.join("ca"), dir.join("tls"));
+    let a = lan([192, 168, 1, 20], 24);
+    let (first, _) = ensure_certificate(&ca, &tls, "melissa-box", a, 0, at(NOW)).unwrap();
+    // What a CA from before the subnet rule left (no "scoped").
+    let meta = format!(
+        r#"{{"name":"melissa-box","fingerprint":"{}","not_after":{}}}"#,
+        first.ca_fingerprint,
+        NOW + 3000 * 86_400
+    );
+    std::fs::write(ca.join(CA_META_FILE), meta).unwrap();
+    let (again, changed) = ensure_certificate(&ca, &tls, "melissa-box", a, 0, at(NOW)).unwrap();
+    assert!(changed);
+    assert_ne!(again.ca_fingerprint, first.ca_fingerprint);
 }
 
 // --- the server's control ----------------------------------------------------------------------
@@ -369,6 +527,7 @@ struct FakeRoot {
     tls: PathBuf,
     setting: PathBuf,
     status: PathBuf,
+    host_file: PathBuf,
 }
 
 impl Applier for FakeRoot {
@@ -387,9 +546,9 @@ impl Applier for FakeRoot {
             let s = apply(
                 &N(&self.nft),
                 Inputs {
-                    setting: read_setting(&self.setting),
+                    setting: read_setting_file(&self.setting),
                     name: Some("melissa-box".into()),
-                    host_ip: Some(Ipv4Addr::new(192, 168, 1, 20)),
+                    host: read_host_lan(&self.host_file),
                     ca_dir: &self.ca,
                     tls_dir: &self.tls,
                     now: SystemTime::now(),
@@ -409,12 +568,14 @@ async fn the_control_turns_it_on_and_off() {
         tls: dir.join("tls"),
         setting: dir.join(FILE_NAME),
         status: dir.join("status.json"),
+        host_file: dir.join("lan.json"),
     });
+    std::fs::write(&root.host_file, r#"{"ipv4":"192.168.1.20","prefix":24}"#).unwrap();
     let c = HomeNetworkControl::new(Parts {
         setting: root.setting.clone(),
         status: root.status.clone(),
         tls_dir: root.tls.clone(),
-        host_file: dir.join("lan.json"),
+        host_file: root.host_file.clone(),
         request_dir: None,
         name: "melissa-box".into(),
         http_port: HTTP_PORT,
@@ -439,8 +600,30 @@ async fn the_control_turns_it_on_and_off() {
     assert!(c.ca_der().is_some());
     assert!(changes.has_changed().unwrap());
     changes.mark_unchanged();
+    assert_eq!(v.moved_to, None);
+
+    // The device moved to another network: names only, and it says so.
+    std::fs::write(&root.host_file, r#"{"ipv4":"10.0.0.7","prefix":24}"#).unwrap();
+    assert!(c.refresh().await, "root ran for the new address");
+    let v = c.view();
+    assert!(v.serving, "{v:?}");
+    assert_eq!(v.fallback, None);
+    assert_eq!(v.moved_to, Some(Ipv4Addr::new(10, 0, 0, 7)));
+    let old = v.fingerprint.clone();
+    // "Make a new certificate": a new CA for 10.0.0.0/24.
+    let v = c.new_certificate("owner").await.unwrap();
+    assert_ne!(v.fingerprint, old);
+    assert_eq!(v.moved_to, None);
+    assert_eq!(v.fallback.as_deref(), Some("https://10.0.0.7:7383"));
+    assert_eq!(read_setting_file(&root.setting).unwrap().ca_round, 1);
+    changes.mark_unchanged();
 
     let v = c.set(false, "owner").await.unwrap();
+    assert_eq!(
+        read_setting_file(&root.setting).unwrap().ca_round,
+        1,
+        "kept"
+    );
     assert!(!v.on && !v.serving);
     assert_eq!(*root.nft.lock().unwrap(), Some(false), "ports shut");
     assert!(changes.has_changed().unwrap());

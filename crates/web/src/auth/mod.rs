@@ -240,6 +240,7 @@ fn takes_password(path: &str) -> bool {
             | "/ui/account/password"
             | "/ui/settings/tailscale/serve"
             | "/ui/settings/remote/home-network/on"
+            | "/ui/settings/remote/home-network/new-certificate"
     ) || path.starts_with("/invite/")
 }
 

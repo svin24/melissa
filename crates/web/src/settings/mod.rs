@@ -577,6 +577,10 @@ pub(crate) fn ui_routes() -> Router<Ui> {
         .route(pages::REMOTE_URL, get(remote::page))
         .route(crate::components::HOME_NETWORK_SWITCH, post(remote::switch))
         .route(crate::components::HOME_NETWORK_ON, post(remote::turn_on))
+        .route(
+            crate::components::HOME_NETWORK_NEW_CA,
+            post(remote::new_certificate),
+        )
         .route(pages::TAILSCALE_URL, get(tailscale::page))
         .route("/ui/settings/tailscale", get(tailscale::region))
         .route("/ui/settings/tailscale/enable", post(tailscale::enable))

@@ -916,16 +916,37 @@ eq "SCHEDULE: a reinstall keeps the owner's" "sun-05" "$(unset SCHEDULE; INSTALL
     IMAGE=ghcr.io/svin24/melissa:edge AUTO_UPDATE=registry SCHEDULE=daily-03
 
     # The LAN address for home network HTTPS (lan.json): private addresses only, null otherwise.
-    lan_out() { (ROUTE_SRC=$1; ip() { echo "203.0.113.1 via 192.0.2.254 dev eth0 src $ROUTE_SRC uid 0"; }; lan; cat "$STATUS/lan.json") | sed 's/,"updated":[0-9]*}$/}/'; }
-    eq "lan.json: a private address" '{"format":1,"ipv4":"192.168.1.20"}' "$(lan_out 192.168.1.20)"
-    eq "lan.json: 172.16/12" '{"format":1,"ipv4":"172.20.0.5"}' "$(lan_out 172.20.0.5)"
-    eq "lan.json: a public address is not named" '{"format":1,"ipv4":null}' "$(lan_out 203.0.113.7)"
-    eq "lan.json: 172.32 is not private" '{"format":1,"ipv4":null}' "$(lan_out 172.32.0.1)"
-    lan_out 10.0.0.9 >/dev/null; before=$(cat "$STATUS/lan.json")
-    sleep 1; lan_out 10.0.0.9 >/dev/null
+    # fake_ip <route dev> <addr lines...>: `ip route get` says the dev; `ip -o addr show [dev X]`
+    # prints the lines (each "ifname cidr") for that dev, or all of them.
+    fake_ip() {
+        FAKE_DEV=$1; shift; FAKE_ADDRS=("$@")
+        ip() {
+            case "$*" in
+            "-4 route get "*) echo "203.0.113.1 via 192.0.2.254 dev $FAKE_DEV src 192.0.2.99 uid 0" ;;
+            "-4 -o addr show dev "*)
+                local l; for l in "${FAKE_ADDRS[@]}"; do
+                    [ "${l%% *}" = "$5" ] && echo "2: ${l%% *}    inet ${l#* } brd 192.0.2.255 scope global ${l%% *}"
+                done ;;
+            "-4 -o addr show scope global")
+                local l; for l in "${FAKE_ADDRS[@]}"; do echo "3: ${l%% *}    inet ${l#* } scope global ${l%% *}"; done ;;
+            esac
+            return 0
+        }
+    }
+    lan_out() { (fake_ip "$@"; lan; cat "$STATUS/lan.json") | sed 's/,"updated":[0-9]*}$/}/'; }
+    eq "lan.json: a private address" '{"format":1,"ipv4":"192.168.1.20","prefix":24}' "$(lan_out eth0 "eth0 192.168.1.20/24")"
+    eq "lan.json: 172.16/12" '{"format":1,"ipv4":"172.20.0.5","prefix":16}' "$(lan_out eth0 "eth0 172.20.0.5/16")"
+    eq "lan.json: a public address is not named" '{"format":1,"ipv4":null,"prefix":null}' "$(lan_out eth0 "eth0 203.0.113.7/24")"
+    eq "lan.json: 172.32 is not private" '{"format":1,"ipv4":null,"prefix":null}' "$(lan_out eth0 "eth0 172.32.0.1/24")"
+    eq "lan.json: never the VPN's address, the LAN's instead" '{"format":1,"ipv4":"192.168.1.20","prefix":24}' \
+        "$(lan_out wg0 "wg0 10.8.0.2/24" "tailscale0 10.9.0.1/32" "docker0 172.17.0.1/16" "eth0 192.168.1.20/24")"
+    eq "lan.json: only VPNs and bridges: none" '{"format":1,"ipv4":null,"prefix":null}' \
+        "$(lan_out tun0 "tun0 10.8.0.2/24" "podman0 10.88.0.1/16" "veth1@if2 10.42.0.5/24")"
+    lan_out eth0 "eth0 10.0.0.9/8" >/dev/null; before=$(cat "$STATUS/lan.json")
+    sleep 1; lan_out eth0 "eth0 10.0.0.9/8" >/dev/null
     eq "lan.json: unchanged content is not rewritten" "$before" "$(cat "$STATUS/lan.json")"
     touch "$REQUESTS/lan-scan"
-    (ip() { echo "203.0.113.1 dev eth0 src 10.1.1.1 uid 0"; }; requests >/dev/null)
+    (fake_ip eth0 "eth0 10.1.1.1/24"; requests >/dev/null)
     eq "lan-scan: the server's request writes it" '"ipv4":"10.1.1.1"' "$(grep -o '"ipv4":"[0-9.]*"' "$STATUS/lan.json")"
     eq "lan-scan: the request is gone" no "$(yes_no test -e "$REQUESTS/lan-scan")"
 

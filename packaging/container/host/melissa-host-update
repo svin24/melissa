@@ -40,8 +40,9 @@
 #   action.json  while something runs: {"action", "step", "version", "bytes_done", "bytes_total",
 #                 "started", "updated"}
 #   drives.json  the drives for backups and the disk check (format 1, see "Drives" below)
-#   lan.json     {"format":1,"ipv4","updated"}: the host's private LAN address or null (home
-#                network HTTPS: root's certificate names it as the IP fallback)
+#   lan.json     {"format":1,"ipv4","prefix","updated"}: the host's private LAN address and its
+#                prefix length, or null (home network HTTPS: root's certificate names it as the
+#                IP fallback; a new CA names its subnet, at most a /24); never a VPN's
 # While an update or rollback switches images, $STATE/in-progress says which (mode, old and new
 # image id, their versions): starts in between don't move the rollback tag, and a cut-off one is
 # finished or undone by `resume`.
@@ -1373,25 +1374,46 @@ drives_scan_later() {
 
 # --- The LAN address (home network HTTPS) ----------------------------------------------------------
 
-# lan: write lan.json, {"format":1,"ipv4":"<the host's LAN address or null>","updated":<secs>}.
-# The address is the source of the default route (towards a documentation address; nothing is
-# sent), only when it is private (RFC 1918): what root's certificate names as the IP fallback for
-# https://<name>.local. Written at every start, with the daily check and when the server asks
-# (lan-scan, every few minutes while home network HTTPS is on); unchanged content is not rewritten.
-lan_address() {
-    local a
-    a=$(ip -4 route get 203.0.113.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)
-    case "$a" in
-    10.*|192.168.*) echo "$a" ;;
-    172.1[6-9].*|172.2[0-9].*|172.3[01].*) echo "$a" ;;
+# lan: write lan.json, {"format":1,"ipv4":"<the host's LAN address or null>","prefix":<its
+# network's prefix length or null>,"updated":<secs>}. The address is a private (RFC 1918) one on
+# the interface of the default route (towards a documentation address; nothing is sent), or else
+# on another interface; never on a VPN, a tunnel or a container/VM bridge (lan_interface): what
+# root's certificate names as the IP fallback for https://<name>.local, and the subnet a new CA
+# may name. Written at every start, with the daily check and when the server asks (lan-scan,
+# every few minutes while home network HTTPS is on); unchanged content is not rewritten.
+lan_interface() { # lan_interface <name>: true for an interface on the home network itself
+    case "$1" in
+    lo|wg*|tun*|tap*|tailscale*|zt*|utun*|ppp*|nebula*|ipsec*|vti*|gre*|ip6tnl*|sit*) return 1 ;;
+    podman*|cni*|docker*|veth*|virbr*|br-*|flannel*|cali*|cilium*|lxc*|lxd*|vnet*|kube*) return 1 ;;
     esac
 }
 
+# lan_address: "<address> <prefix>", or nothing.
+lan_address() {
+    local dev
+    dev=$(ip -4 route get 203.0.113.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)
+    {
+        if [ -n "$dev" ]; then ip -4 -o addr show dev "$dev" scope global 2>/dev/null; fi
+        ip -4 -o addr show scope global 2>/dev/null
+    } | while read -r _ ifname _ cidr _; do
+        ifname=${ifname%%@*}
+        lan_interface "$ifname" || continue
+        case "${cidr%/*}" in
+        10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*)
+            echo "${cidr%/*} ${cidr#*/}"
+            break ;;
+        esac
+    done
+}
+
 lan() {
-    local a json
-    a=$(lan_address)
-    if [ -n "$a" ]; then a="\"$a\""; else a=null; fi
-    json="{\"format\":1,\"ipv4\":$a"
+    local a p json
+    read -r a p <<< "$(lan_address)"
+    case "$p" in
+    ''|*[!0-9]*) p=null ;;
+    esac
+    if [ -n "$a" ]; then a="\"$a\""; else a=null; p=null; fi
+    json="{\"format\":1,\"ipv4\":$a,\"prefix\":$p"
     if [ -r "$STATUS/lan.json" ] && [ "$(sed 's/,"updated":[0-9]*}$//' "$STATUS/lan.json")" = "$json" ]; then
         return 0
     fi

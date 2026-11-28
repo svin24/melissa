@@ -11,9 +11,18 @@
 //!   certificate and its fingerprint. On the main router too (Settings' "Show the steps here").
 //!   The plain listener serves nothing else (and the assets); no state-changing routes.
 //! - **Apps by name** ([`apps_layer`]): on the HTTPS listener, `<app>.<name>.local` (marked by
-//!   the front layer) is passed to that app's NodePort on 127.0.0.1, only while "Apps open to"
-//!   is Home network in force; the TLS server name must match the Host (front layer). Each app
-//!   has its own name, so apps never share cookies with each other or with Melissa.
+//!   the front layer) is passed to that app's NodePort on 127.0.0.1 (only a port in the app
+//!   range, `FIRST_PORT..=LAST_PORT`), only while "Apps open to" is Home network in force; the
+//!   TLS server name must match the Host (front layer). WebSocket tunnels hold a connection
+//!   slot and are closed when the switch goes off or "Apps open to" narrows.
+//! - **Cookies through the proxy**: Melissa's own cookies (`melissa_*`, with or without a
+//!   `__Host-`/`__Secure-` prefix: the session and the looks) are taken out of the Cookie
+//!   header an app gets, and every Set-Cookie from an app loses its Domain attribute, so the
+//!   cookies an app sets through the proxy are host-only on its own name: never sent to
+//!   Melissa or to another app. Not covered: script in an app's page can still set a cookie
+//!   for `.<name>.local` itself (`document.cookie`), and `*.<name>.local` is one site for
+//!   SameSite. Melissa's session cookie over HTTPS is `__Host-` (host-only, and a cookie with a
+//!   Domain can't take its name), so such a cookie can at most change a look preference.
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -32,7 +41,7 @@ use axum::{
 };
 use maud::Markup;
 use melissa_settings::{
-    app_access::AppAccess,
+    app_access::{AppAccess, AppAccessControl, FIRST_PORT, LAST_PORT},
     home_network::{HomeNetworkControl, CERT_PAGE, HTTPS_PORT, HTTP_PORT},
 };
 use serde::Deserialize;
@@ -57,6 +66,8 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 /// address and expiry are checked: every [`REFRESH_EVERY`]).
 const LOOK_EVERY: Duration = Duration::from_secs(30);
 const REFRESH_EVERY: Duration = Duration::from_secs(600);
+/// How often open WebSocket tunnels are checked against the switch and "Apps open to".
+const TUNNEL_CHECK: Duration = Duration::from_secs(2);
 
 // --- The certificate page ---------------------------------------------------------------------
 
@@ -378,10 +389,7 @@ pub(crate) async fn apps_layer(State(ui): State<Ui>, req: Request, next: Next) -
             .and_then(|a| a.port),
         _ => None,
     };
-    let node_port = port
-        .map(|p| i32::from(p) - ui.settings.app_port_offset())
-        .and_then(|p| u16::try_from(p).ok())
-        .filter(|p| *p != 0);
+    let node_port = port.and_then(|p| node_port(p, ui.settings.app_port_offset()));
     let Some(node_port) = node_port else {
         return (
             StatusCode::NOT_FOUND,
@@ -390,6 +398,14 @@ pub(crate) async fn apps_layer(State(ui): State<Ui>, req: Request, next: Next) -
             .into_response();
     };
     proxy(req, node_port).await
+}
+
+/// The NodePort inside for an app's host `port`: only in the app range, never Melissa's own
+/// ports or k3s's.
+fn node_port(port: u16, offset: i32) -> Option<u16> {
+    u16::try_from(i32::from(port) - offset)
+        .ok()
+        .filter(|p| (FIRST_PORT..=LAST_PORT).contains(p))
 }
 
 /// Headers that belong to one connection (RFC 9110 7.6.1), not passed on.
@@ -437,6 +453,103 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     headers.remove(header::UPGRADE);
 }
 
+/// One of Melissa's own cookies (the session, the looks), with or without a name prefix.
+fn melissa_cookie(name: &str) -> bool {
+    let name = name.trim();
+    let bare = name
+        .strip_prefix("__Host-")
+        .or_else(|| name.strip_prefix("__Secure-"))
+        .unwrap_or(name);
+    bare.starts_with("melissa_")
+}
+
+/// The Cookie header an app gets: without Melissa's cookies (gone when none is left).
+fn strip_melissa_cookies(headers: &mut HeaderMap) {
+    let kept: Vec<String> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| !melissa_cookie(pair.split('=').next().unwrap_or_default()))
+        .map(str::to_string)
+        .collect();
+    headers.remove(header::COOKIE);
+    if let Ok(v) = HeaderValue::from_str(&kept.join("; ")) {
+        if !kept.is_empty() {
+            headers.insert(header::COOKIE, v);
+        }
+    }
+}
+
+/// Every Set-Cookie from an app made host-only (its Domain attribute dropped): a cookie set
+/// through the proxy stays on the app's own name.
+fn host_only_cookies(headers: &mut HeaderMap) {
+    let cookies: Vec<HeaderValue> = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| {
+            // Not text: dropped rather than passed on unread.
+            let text = v.to_str().ok()?;
+            let parts: Vec<&str> = text
+                .split(';')
+                .enumerate()
+                .filter(|(i, attr)| {
+                    *i == 0
+                        || !attr
+                            .split('=')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .eq_ignore_ascii_case("domain")
+                })
+                .map(|(_, a)| a)
+                .collect();
+            HeaderValue::from_str(&parts.join(";")).ok()
+        })
+        .collect();
+    headers.remove(header::SET_COOKIE);
+    for c in cookies {
+        headers.append(header::SET_COOKIE, c);
+    }
+}
+
+/// A connection's place among [`MAX_CONNECTIONS`]. Every request carries a clone, so a
+/// WebSocket tunnel keeps the place after its connection hands over.
+#[derive(Clone)]
+struct Slot(#[allow(dead_code)] Arc<tokio::sync::OwnedSemaphorePermit>);
+
+/// A listener's WebSocket tunnels to apps, closed together ([`Tunnels::close`]) when the
+/// switch goes off or "Apps open to" narrows.
+#[derive(Clone, Default)]
+struct Tunnels(Arc<Mutex<tokio::task::JoinSet<()>>>);
+
+impl Tunnels {
+    fn set(&self) -> std::sync::MutexGuard<'_, tokio::task::JoinSet<()>> {
+        let mut set = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        while set.try_join_next().is_some() {}
+        set
+    }
+
+    fn spawn(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.set().spawn(task);
+    }
+
+    fn len(&self) -> usize {
+        self.set().len()
+    }
+
+    fn close(&self) {
+        self.set().abort_all();
+    }
+}
+
+/// Open tunnels may stay while the listener serves and apps are open to the home network.
+fn tunnels_may_stay(serving: bool, access: Option<&AppAccessControl>) -> bool {
+    serving && access.is_some_and(|a| a.view().for_links() == AppAccess::HomeNetwork)
+}
+
 type Client =
     hyper_util::client::legacy::Client<hyper_util::client::legacy::connect::HttpConnector, Body>;
 
@@ -457,6 +570,12 @@ async fn proxy(mut req: Request, port: u16) -> Response {
         .map(|c| c.0.ip());
     let host = req.headers().get(header::HOST).cloned();
     let upgrade = upgrade_of(req.headers());
+    let slot = req.extensions().get::<Slot>().cloned();
+    let tunnels = req.extensions().get::<Tunnels>().cloned();
+    if upgrade.is_some() && tunnels.is_none() {
+        // Only the listener tracks tunnels (and closes them).
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let path = req
         .uri()
         .path_and_query()
@@ -471,6 +590,7 @@ async fn proxy(mut req: Request, port: u16) -> Response {
     parts.version = axum::http::Version::HTTP_11;
     let h = &mut parts.headers;
     strip_hop_by_hop(h);
+    strip_melissa_cookies(h);
     h.remove(crate::front::VIA);
     h.insert("x-forwarded-proto", HeaderValue::from_static("https"));
     if let Some(host) = host {
@@ -504,12 +624,15 @@ async fn proxy(mut req: Request, port: u16) -> Response {
     };
     let mut answer = answer;
     if answer.status() == StatusCode::SWITCHING_PROTOCOLS {
-        let Some(downstream) = downstream else {
+        let (Some(downstream), Some(tunnels)) = (downstream, tunnels) else {
             return StatusCode::BAD_GATEWAY.into_response();
         };
         let upstream = hyper::upgrade::on(&mut answer);
-        let (parts, _) = answer.into_parts();
-        tokio::spawn(async move {
+        let (mut parts, _) = answer.into_parts();
+        host_only_cookies(&mut parts.headers);
+        tunnels.spawn(async move {
+            // The connection's slot stays taken while the tunnel is open.
+            let _slot = slot;
             let (Ok(down), Ok(up)) = (downstream.await, upstream.await) else {
                 return;
             };
@@ -524,6 +647,7 @@ async fn proxy(mut req: Request, port: u16) -> Response {
     }
     let (mut parts, body) = answer.into_parts();
     strip_hop_by_hop(&mut parts.headers);
+    host_only_cookies(&mut parts.headers);
     Response::from_parts(parts, Body::new(body))
 }
 
@@ -593,19 +717,22 @@ fn tls_config(home: &HomeNetworkControl) -> Result<Arc<rustls::ServerConfig>, ru
 }
 
 /// Accept connections until dropped (aborting the task closes the socket and every
-/// connection it carries). `tls`: terminate TLS first.
+/// connection it carries; the tunnels are the owner's to close). `tls`: terminate TLS first.
+/// Each connection, and each WebSocket tunnel it hands over to, holds one of `slots`.
 async fn accept_loop(
     listener: tokio::net::TcpListener,
     tls: Option<tokio_rustls::TlsAcceptor>,
     app: Router,
+    slots: Arc<tokio::sync::Semaphore>,
+    tunnels: Tunnels,
 ) {
-    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     let mut conns = tokio::task::JoinSet::new();
     loop {
         while conns.try_join_next().is_some() {}
         let Ok(slot) = slots.clone().acquire_owned().await else {
             return;
         };
+        let slot = Slot(Arc::new(slot));
         let (tcp, peer) = match listener.accept().await {
             Ok(c) => c,
             Err(e) => {
@@ -614,9 +741,9 @@ async fn accept_loop(
                 continue;
             }
         };
-        let (tls, app) = (tls.clone(), app.clone());
+        let (tls, app, tunnels) = (tls.clone(), app.clone(), tunnels.clone());
         conns.spawn(async move {
-            let _slot = slot;
+            let held = Held { slot, tunnels };
             match tls {
                 Some(acceptor) => {
                     let Ok(Ok(stream)) =
@@ -630,24 +757,38 @@ async fn accept_loop(
                         .1
                         .server_name()
                         .map(str::to_ascii_lowercase);
-                    serve_connection(stream, app, peer, sni).await;
+                    serve_connection(stream, app, peer, sni, held).await;
                 }
-                None => serve_connection(tcp, app, peer, None).await,
+                None => serve_connection(tcp, app, peer, None, held).await,
             }
         });
     }
 }
 
+/// What a connection's requests carry for the proxy: its slot and the listener's tunnels.
+#[derive(Clone)]
+struct Held {
+    slot: Slot,
+    tunnels: Tunnels,
+}
+
 /// HTTP/1.1 on one connection, with the peer's address and the TLS server name on every
 /// request.
-async fn serve_connection<IO>(io: IO, app: Router, peer: SocketAddr, sni: Option<String>)
-where
+async fn serve_connection<IO>(
+    io: IO,
+    app: Router,
+    peer: SocketAddr,
+    sni: Option<String>,
+    held: Held,
+) where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     use tower::ServiceExt;
     let svc = app.map_request(move |mut req: Request<hyper::body::Incoming>| {
         req.extensions_mut().insert(ConnectInfo(peer));
         req.extensions_mut().insert(TlsSni(sni.clone()));
+        req.extensions_mut().insert(held.slot.clone());
+        req.extensions_mut().insert(held.tunnels.clone());
         req
     });
     let svc = hyper_util::service::TowerToHyperService::new(svc);
@@ -659,9 +800,10 @@ where
         .await;
 }
 
-/// The two listeners while they run.
+/// The two listeners while they run, and the HTTPS listener's tunnels.
 struct Running {
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    tunnels: Tunnels,
 }
 
 impl Drop for Running {
@@ -669,6 +811,7 @@ impl Drop for Running {
         for t in &self.tasks {
             t.abort();
         }
+        self.tunnels.close();
     }
 }
 
@@ -682,18 +825,35 @@ async fn start(home: &HomeNetworkControl, app: &Router) -> std::io::Result<Runni
     let acceptor =
         tokio_rustls::TlsAcceptor::from(tls_config(home).map_err(std::io::Error::other)?);
     let app = crate::front::wrap(app.clone(), Front::home_network(home.clone()));
+    let tunnels = Tunnels::default();
+    let slots = || Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     Ok(Running {
         tasks: vec![
-            tokio::spawn(accept_loop(https, Some(acceptor), app)),
-            tokio::spawn(accept_loop(http, None, plain_router(home.clone()))),
+            tokio::spawn(accept_loop(
+                https,
+                Some(acceptor),
+                app,
+                slots(),
+                tunnels.clone(),
+            )),
+            // The certificate page proxies nothing; its tunnels stay empty.
+            tokio::spawn(accept_loop(
+                http,
+                None,
+                plain_router(home.clone()),
+                slots(),
+                Tunnels::default(),
+            )),
         ],
+        tunnels,
     })
 }
 
 /// Run the home network listeners for `app` (the full router) as long as the server runs:
-/// open while [`HomeNetworkControl::serving`], closed otherwise; and keep the certificate's
-/// LAN address and expiry current while on.
-pub fn spawn(home: HomeNetworkControl, app: Router) {
+/// open while [`HomeNetworkControl::serving`], closed otherwise; keep the certificate's LAN
+/// address and expiry current while on; and close the apps' WebSocket tunnels as soon as
+/// apps are no longer open to the home network (`access`).
+pub fn spawn(home: HomeNetworkControl, app: Router, access: Option<AppAccessControl>) {
     let refresher = home.clone();
     tokio::spawn(async move {
         loop {
@@ -723,9 +883,25 @@ pub fn spawn(home: HomeNetworkControl, app: Router) {
                 }
                 _ => {}
             }
-            tokio::select! {
-                r = changed.changed() => if r.is_err() { return },
-                _ = tokio::time::sleep(LOOK_EVERY) => {}
+            let next_look = tokio::time::Instant::now() + LOOK_EVERY;
+            loop {
+                tokio::select! {
+                    r = changed.changed() => {
+                        if r.is_err() { return }
+                        break;
+                    }
+                    _ = tokio::time::sleep_until(next_look) => break,
+                    _ = tokio::time::sleep(TUNNEL_CHECK) => {
+                        if let Some(r) = &running {
+                            if r.tunnels.len() > 0
+                                && !tunnels_may_stay(home.serving(), access.as_ref())
+                            {
+                                tracing::info!("home network: closing the apps' open connections");
+                                r.tunnels.close();
+                            }
+                        }
+                    }
+                }
             }
         }
     });
@@ -788,7 +964,11 @@ mod tests {
             &dir.join("ca"),
             &dir.join("tls"),
             "melissa-box",
-            Some(Ipv4Addr::new(192, 168, 1, 20)),
+            Some(melissa_settings::home_network::Lan {
+                ip: Ipv4Addr::new(192, 168, 1, 20),
+                prefix: 24,
+            }),
+            0,
             SystemTime::now(),
         )
         .unwrap();
@@ -821,7 +1001,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(tls_config(&home).unwrap());
-        let server = tokio::spawn(accept_loop(listener, Some(acceptor), app));
+        let server = tokio::spawn(accept_loop(
+            listener,
+            Some(acceptor),
+            app,
+            Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
+            Tunnels::default(),
+        ));
 
         let mut roots = rustls::RootCertStore::empty();
         roots
@@ -894,5 +1080,204 @@ mod tests {
             upgrade_of(&h).as_ref().map(|v| v.as_bytes()),
             Some(&b"websocket"[..])
         );
+    }
+
+    #[test]
+    fn the_proxy_reaches_only_the_app_range() {
+        assert_eq!(node_port(30001, 0), Some(30001));
+        assert_eq!(node_port(31001, 1000), Some(30001));
+        assert_eq!(node_port(30079, 0), Some(30079));
+        assert_eq!(node_port(30080, 0), None);
+        assert_eq!(node_port(29999, 0), None);
+        assert_eq!(node_port(7381, 0), None, "Melissa's own port");
+        assert_eq!(node_port(6443, 0), None, "k3s's API");
+        assert_eq!(node_port(30001, 30001), None);
+        assert_eq!(node_port(100, 1000), None);
+    }
+
+    #[test]
+    fn apps_never_get_melissas_cookies() {
+        let mut h = HeaderMap::new();
+        h.append(
+            header::COOKIE,
+            HeaderValue::from_static(
+                "__Host-melissa_session=s1; app_sid=a1; melissa_session=s2; melissa_theme=dark",
+            ),
+        );
+        h.append(
+            header::COOKIE,
+            HeaderValue::from_static("__Secure-melissa_x=1; lang=en; melissa=keep"),
+        );
+        strip_melissa_cookies(&mut h);
+        let all: Vec<&str> = h
+            .get_all(header::COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(all, ["app_sid=a1; lang=en; melissa=keep"]);
+        // Only Melissa's: no Cookie header at all.
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            HeaderValue::from_static("__Host-melissa_session=s1"),
+        );
+        strip_melissa_cookies(&mut h);
+        assert!(h.get(header::COOKIE).is_none());
+    }
+
+    #[test]
+    fn an_apps_cookies_stay_on_its_own_name() {
+        let mut h = HeaderMap::new();
+        for c in [
+            "sid=1; Domain=.melissa-box.local; Path=/; Secure; HttpOnly",
+            "x=2; path=/; DOMAIN=melissa-box.local",
+            "y=3; Max-Age=60",
+            "domain=4; Path=/",
+        ] {
+            h.append(header::SET_COOKIE, HeaderValue::from_static(c));
+        }
+        host_only_cookies(&mut h);
+        let all: Vec<&str> = h
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            all,
+            [
+                "sid=1; Path=/; Secure; HttpOnly",
+                "x=2; path=/",
+                "y=3; Max-Age=60",
+                "domain=4; Path=/",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn websocket_tunnels_hold_a_slot_and_close_on_demand() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // The app: answers the upgrade, then echoes.
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app_port = upstream.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = upstream.accept().await.unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                seen.extend_from_slice(&buf[..n]);
+            }
+            let req = String::from_utf8_lossy(&seen).to_ascii_lowercase();
+            assert!(req.contains("upgrade: websocket"), "{req}");
+            assert!(!req.contains("melissa_session"), "{req}");
+            s.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            loop {
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                    return;
+                }
+            }
+        });
+
+        // Melissa's listener, proxying everything to the app.
+        let app = Router::new().fallback(move |req: Request| proxy(req, app_port));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let slots = Arc::new(tokio::sync::Semaphore::new(4));
+        let tunnels = Tunnels::default();
+        let server = tokio::spawn(accept_loop(
+            listener,
+            None,
+            app,
+            slots.clone(),
+            tunnels.clone(),
+        ));
+
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(
+            b"GET /ws HTTP/1.1\r\nHost: nextcloud.melissa-box.local\r\nConnection: Upgrade\r\n\
+              Upgrade: websocket\r\nCookie: __Host-melissa_session=s1\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut head = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = c.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            head.extend_from_slice(&buf[..n]);
+        }
+        assert!(
+            head.starts_with(b"HTTP/1.1 101"),
+            "{:?}",
+            String::from_utf8_lossy(&head)
+        );
+        c.write_all(b"ping").await.unwrap();
+        let n = c.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ping");
+
+        // The connection handed over; the tunnel still holds its slot.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // (One more slot is always taken: the accept loop holds it for the next connection.)
+        assert_eq!(tunnels.len(), 1);
+        assert_eq!(slots.available_permits(), 2, "the tunnel counts");
+
+        // "Apps open to" narrowed (or the switch went off): closed, the slot back.
+        tunnels.close();
+        let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut buf))
+            .await
+            .expect("the tunnel closes")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(tunnels.len(), 0);
+        assert_eq!(slots.available_permits(), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tunnels_stay_only_while_apps_are_open_to_the_home_network() {
+        use melissa_settings::app_access::{write_status, Applier, Status};
+        assert!(!tunnels_may_stay(true, None));
+        let dir = std::env::temp_dir().join(format!("melissa-web-tunnels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        /// Root's helper: puts the setting in force.
+        struct Root(std::path::PathBuf, std::path::PathBuf);
+        impl Applier for Root {
+            fn apply(&self) -> melissa_agent::BoxFuture<'_, Result<(), String>> {
+                Box::pin(async move {
+                    let wanted = melissa_settings::app_access::read_setting(&self.0)?;
+                    let status = Status {
+                        wanted,
+                        open_to: Some(wanted),
+                        verified: true,
+                        errors: Vec::new(),
+                        at: 1,
+                    };
+                    write_status(&self.1, &status).map_err(|e| e.to_string())
+                })
+            }
+        }
+        let (setting, status) = (dir.join("app-access.toml"), dir.join("status.json"));
+        let access = AppAccessControl::new(
+            setting.clone(),
+            status.clone(),
+            Arc::new(Root(setting, status)),
+            None,
+        );
+        assert!(!tunnels_may_stay(true, Some(&access)), "this device only");
+        access.set(AppAccess::HomeNetwork, "test").await.unwrap();
+        assert!(tunnels_may_stay(true, Some(&access)));
+        assert!(!tunnels_may_stay(false, Some(&access)), "switch off");
+        access.set(AppAccess::Tailnet, "test").await.unwrap();
+        assert!(!tunnels_may_stay(true, Some(&access)), "narrowed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

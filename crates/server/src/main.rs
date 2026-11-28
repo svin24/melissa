@@ -750,9 +750,9 @@ fn home_network_command(args: &[String]) -> anyhow::Result<()> {
             let status = hn::apply(
                 &HomeNft::default(),
                 hn::Inputs {
-                    setting: hn::read_setting(&setting),
+                    setting: hn::read_setting_file(&setting),
                     name,
-                    host_ip: hn::read_host_ip(std::path::Path::new(hn::HOST_FILE)),
+                    host: hn::read_host_lan(std::path::Path::new(hn::HOST_FILE)),
                     ca_dir: std::path::Path::new(hn::CA_DIR),
                     tls_dir: std::path::Path::new(hn::TLS_DIR),
                     now: std::time::SystemTime::now(),
@@ -765,10 +765,12 @@ fn home_network_command(args: &[String]) -> anyhow::Result<()> {
             }
             match &status.certificate {
                 Some(c) => println!(
-                    "melissa-home-network: certificate for {}.local{} (CA {})",
+                    "melissa-home-network: certificate for {}.local{} (CA {}, addresses: {})",
                     c.name,
                     c.ip.map(|ip| format!(" and {ip}")).unwrap_or_default(),
-                    c.ca_fingerprint
+                    c.ca_fingerprint,
+                    c.ca_subnet
+                        .map_or_else(|| "none".to_string(), |s| s.to_string())
                 ),
                 None => println!("melissa-home-network: no certificate"),
             }
@@ -1230,6 +1232,8 @@ async fn serve(
         &dirs.config,
         Some(audit_for_auth.clone()),
     );
+    // Its WebSocket tunnels to apps close when "Apps open to" narrows.
+    let app_access_for_tunnels = start.app_access.clone();
     let settings = melissa_web::Settings::new(melissa_web::SettingsParts {
         store: ProviderStore::new(path, file),
         prefs,
@@ -1272,7 +1276,7 @@ async fn serve(
     let app = melissa_web::router_with_settings(board, mcp, lead.clone(), settings, auth);
     // Home network HTTPS (Settings → Remote access): its listeners open while it is on.
     if let Some(home) = home_network {
-        melissa_web::home_network::spawn(home, app.clone());
+        melissa_web::home_network::spawn(home, app.clone(), app_access_for_tunnels);
     }
     // The host's CLI (`chat`, `ask`, `confirm`, ...) talks over a local socket that only root
     // and Melissa's user can open: no password on the box itself, the owner's authority.

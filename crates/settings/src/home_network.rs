@@ -9,10 +9,13 @@
 //! - **The local CA** ([`CA_DIR`], 0700 root): made once, the first time it is turned on. Its
 //!   private key never leaves that directory, so neither the `melissa` user nor an agent can
 //!   read it. A critical X.509 Name Constraints extension limits it to `<name>.local` and the
-//!   names below it, and to the private IPv4 ranges (RFC 1918); no other name or address, and
-//!   no IPv6 address, verifies under it. A leaked key can't vouch for any other website. The
-//!   ranges (not today's address) are what let the LAN address change while devices keep the
-//!   same CA.
+//!   names below it, and to the home network subnet the device was on when the CA was made
+//!   (its own prefix, never wider than a /24; [`Subnet`]); no other name or address, and no
+//!   IPv6 address, verifies under it. Without a LAN address then, it may name no address at
+//!   all. A new LAN address inside that subnet gets a new leaf from the same CA; one outside
+//!   it doesn't widen the CA: the leaf then names only `<name>.local`, and the owner may make
+//!   a new CA ([`HomeNetworkControl::new_certificate`], with the password; every device
+//!   installs it again).
 //! - **The leaf certificate** ([`TLS_DIR`], 2750 root:melissa; the key 0640): for `<name>.local`,
 //!   `*.<name>.local` (the apps, `crate`-external: `melissa_web::home_network`) and the host's
 //!   current LAN address as an IP fallback. Issued by root and handed to the server; issued
@@ -91,8 +94,11 @@ const LEAF_DAYS: i64 = 397;
 const RENEW_DAYS: i64 = 30;
 /// How long the CA is valid.
 const CA_DAYS: i64 = 3650;
-/// The private IPv4 ranges the CA may sign addresses in (RFC 1918).
-const CA_V4: [([u8; 4], u8); 3] = [
+/// The CA names a subnet no wider than this (a /24: the device's own network, not every
+/// private address).
+pub const CA_MIN_PREFIX: u8 = 24;
+/// The private IPv4 ranges a LAN address must be in (RFC 1918).
+const PRIVATE_V4: [([u8; 4], u8); 3] = [
     ([10, 0, 0, 0], 8),
     ([172, 16, 0, 0], 12),
     ([192, 168, 0, 0], 16),
@@ -129,46 +135,69 @@ pub fn available() -> bool {
 
 // --- the setting file --------------------------------------------------------------------
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+/// The setting file.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SettingFile {
+pub struct Setting {
+    /// The switch.
     #[serde(default)]
-    enabled: bool,
+    pub enabled: bool,
+    /// Bumped by "Make a new certificate": root makes a new CA when its own differs.
+    #[serde(default)]
+    pub ca_round: u32,
 }
 
 /// Read the setting. A missing file is off. Errors never quote the file (root reads a file the
 /// server's user writes): not a regular file (a symlink is refused), too big, or not valid.
-pub fn read_setting(path: &Path) -> Result<bool, String> {
+pub fn read_setting_file(path: &Path) -> Result<Setting, String> {
+    use std::os::unix::fs::OpenOptionsExt;
     let shown = path.display();
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        // No symlink; a FIFO (or device) left here can't block root's open: it's refused by
+        // the type check on the open handle below. O_NONBLOCK changes nothing for a file.
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path);
+    let file = match file {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Setting::default()),
+        // ELOOP: the last component is a symlink.
+        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+            return Err(format!("{shown} is not a regular file"))
+        }
         Err(e) => return Err(format!("cannot read {shown}: {}", e.kind())),
     };
-    if !meta.file_type().is_file() {
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot read {shown}: {}", e.kind()))?;
+    if !meta.is_file() {
         return Err(format!("{shown} is not a regular file"));
     }
     let mut text = String::new();
-    std::fs::File::open(path)
-        .and_then(|f| f.take(MAX_SETTING_BYTES + 1).read_to_string(&mut text))
+    file.take(MAX_SETTING_BYTES + 1)
+        .read_to_string(&mut text)
         .map_err(|e| format!("cannot read {shown}: {}", e.kind()))?;
     if text.len() as u64 > MAX_SETTING_BYTES {
         return Err(format!("{shown} is too big"));
     }
     crate::parse_versioned(path, &crate::formats::HOME_NETWORK, &text, |t| {
-        toml::from_str::<SettingFile>(t)
+        toml::from_str::<Setting>(t)
             .map_err(|_| SettingsError::Invalid(format!("{shown} is not a valid setting")))
     })
-    .map(|f| f.enabled)
     .map_err(|e| e.to_string())
 }
 
-fn write_setting(path: &Path, enabled: bool) -> Result<(), SettingsError> {
+/// The switch alone ([`read_setting_file`]).
+pub fn read_setting(path: &Path) -> Result<bool, String> {
+    read_setting_file(path).map(|s| s.enabled)
+}
+
+fn write_setting(path: &Path, setting: Setting) -> Result<(), SettingsError> {
     crate::save_versioned(
         path,
         &crate::formats::HOME_NETWORK,
         "# Open Melissa on the home network over HTTPS (Settings → Remote access), written by Melissa.\n",
-        &SettingFile { enabled },
+        &setting,
     )
 }
 
@@ -178,23 +207,80 @@ fn write_setting(path: &Path, enabled: bool) -> Result<(), SettingsError> {
 struct HostFile {
     #[serde(default)]
     ipv4: Option<String>,
+    #[serde(default)]
+    prefix: Option<u8>,
 }
 
-/// The host's LAN address from the host helper's `lan.json` (`{"ipv4": "192.168.1.20"}`):
-/// only a private IPv4 address the CA may sign counts.
-pub fn read_host_ip(path: &Path) -> Option<Ipv4Addr> {
+/// The host's LAN address and its network's prefix length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lan {
+    pub ip: Ipv4Addr,
+    pub prefix: u8,
+}
+
+/// The host's LAN address from the host helper's `lan.json`
+/// (`{"ipv4": "192.168.1.20", "prefix": 24}`): only a private IPv4 address counts. Without a
+/// prefix (or a bad one) it is taken as a /24.
+pub fn read_host_lan(path: &Path) -> Option<Lan> {
     let text = read_small(path).ok()?;
     let f: HostFile = serde_json::from_str(&text).ok()?;
     let ip: Ipv4Addr = f.ipv4?.trim().parse().ok()?;
-    in_ca_ranges(ip).then_some(ip)
+    let prefix = f
+        .prefix
+        .filter(|p| (1..=32).contains(p))
+        .unwrap_or(CA_MIN_PREFIX);
+    is_private(ip).then_some(Lan { ip, prefix })
 }
 
-/// Inside the ranges the CA's name constraint permits.
-pub fn in_ca_ranges(ip: Ipv4Addr) -> bool {
-    CA_V4.iter().any(|(net, prefix)| {
-        let mask = u32::MAX << (32 - u32::from(*prefix));
-        u32::from(ip) & mask == u32::from(Ipv4Addr::from(*net))
-    })
+/// The host's LAN address ([`read_host_lan`]).
+pub fn read_host_ip(path: &Path) -> Option<Ipv4Addr> {
+    read_host_lan(path).map(|l| l.ip)
+}
+
+fn mask(prefix: u8) -> u32 {
+    match prefix {
+        0 => 0,
+        p => u32::MAX << (32 - u32::from(p.min(32))),
+    }
+}
+
+/// A private IPv4 address (RFC 1918).
+pub fn is_private(ip: Ipv4Addr) -> bool {
+    PRIVATE_V4
+        .iter()
+        .any(|(net, prefix)| u32::from(ip) & mask(*prefix) == u32::from(Ipv4Addr::from(*net)))
+}
+
+/// The addresses the CA may name: the device's home network subnet when the CA was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subnet {
+    pub net: Ipv4Addr,
+    pub prefix: u8,
+}
+
+impl Subnet {
+    /// `lan`'s own network, but no wider than a /24 ([`CA_MIN_PREFIX`]); `None` for an
+    /// address that isn't private.
+    pub fn of(lan: Lan) -> Option<Self> {
+        if !is_private(lan.ip) {
+            return None;
+        }
+        let prefix = lan.prefix.clamp(CA_MIN_PREFIX, 32);
+        Some(Self {
+            net: Ipv4Addr::from(u32::from(lan.ip) & mask(prefix)),
+            prefix,
+        })
+    }
+
+    pub fn contains(&self, ip: Ipv4Addr) -> bool {
+        u32::from(ip) & mask(self.prefix) == u32::from(self.net)
+    }
+}
+
+impl std::fmt::Display for Subnet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.net, self.prefix)
+    }
 }
 
 fn read_small(path: &Path) -> std::io::Result<String> {
@@ -218,6 +304,9 @@ pub struct CertInfo {
     pub ca_fingerprint: String,
     /// When the leaf expires (seconds since the epoch).
     pub not_after: u64,
+    /// The addresses the CA may name (`None`: none, only names).
+    #[serde(default)]
+    pub ca_subnet: Option<Subnet>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -225,6 +314,14 @@ struct CaMeta {
     name: String,
     fingerprint: String,
     not_after: u64,
+    /// The CA is limited to `subnet` (false: an older CA for every private range, made again).
+    #[serde(default)]
+    scoped: bool,
+    #[serde(default)]
+    subnet: Option<Subnet>,
+    /// The setting's `ca_round` it was made for.
+    #[serde(default)]
+    round: u32,
 }
 
 /// SHA-256 of `der` as upper-case hex pairs joined by colons.
@@ -274,7 +371,7 @@ fn secs_of_day(days: i64) -> u64 {
     u64::try_from(days.max(0)).unwrap_or(0) * 86_400
 }
 
-fn ca_params(name: &str, today: i64) -> rcgen::CertificateParams {
+fn ca_params(name: &str, subnet: Option<Subnet>, today: i64) -> rcgen::CertificateParams {
     use rcgen::{
         BasicConstraints, CidrSubnet, DistinguishedName, DnType, GeneralSubtree, IsCa,
         KeyUsagePurpose, NameConstraints,
@@ -287,14 +384,24 @@ fn ca_params(name: &str, today: i64) -> rcgen::CertificateParams {
     p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     let mut permitted = vec![GeneralSubtree::DnsName(format!("{name}.local"))];
-    permitted.extend(
-        CA_V4.iter().map(|(net, prefix)| {
-            GeneralSubtree::IpAddress(CidrSubnet::from_v4_prefix(*net, *prefix))
-        }),
-    );
+    // An address type with no permitted subtree would be unconstrained (RFC 5280 4.2.1.10):
+    // without a subnet every address is excluded instead.
+    let excluded = match subnet {
+        Some(s) => {
+            permitted.push(GeneralSubtree::IpAddress(CidrSubnet::from_v4_prefix(
+                s.net.octets(),
+                s.prefix,
+            )));
+            Vec::new()
+        }
+        None => vec![
+            GeneralSubtree::IpAddress(CidrSubnet::from_v4_prefix([0; 4], 0)),
+            GeneralSubtree::IpAddress(CidrSubnet::from_v6_prefix([0; 16], 0)),
+        ],
+    };
     p.name_constraints = Some(NameConstraints {
         permitted_subtrees: permitted,
-        excluded_subtrees: Vec::new(),
+        excluded_subtrees: excluded,
     });
     p.not_before = date!(today - 1);
     p.not_after = date!(today + CA_DAYS);
@@ -351,23 +458,26 @@ fn write_file(dir: &Path, name: &str, data: &[u8], mode: u32) -> Result<(), Stri
     res.map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-/// The CA for `name`: the one in `ca_dir`, or a new one (the first time, or after the host
-/// was renamed: devices then install it again). Returns its key, its parameters (to sign
-/// with), its certificate (DER) and its fingerprint.
+/// The CA in place (or just made).
+struct Ca {
+    key: rcgen::KeyPair,
+    params: rcgen::CertificateParams,
+    der: Vec<u8>,
+    fingerprint: String,
+    subnet: Option<Subnet>,
+    new: bool,
+}
+
+/// The CA for `name`: the one in `ca_dir`, or a new one (the first time, after the host was
+/// renamed, or when the owner asked for one with `round`: devices then install it again). A
+/// new CA names `lan`'s subnet; one in place keeps the subnet it was made with.
 fn ensure_ca(
     ca_dir: &Path,
     name: &str,
+    lan: Option<Lan>,
+    round: u32,
     today: i64,
-) -> Result<
-    (
-        rcgen::KeyPair,
-        rcgen::CertificateParams,
-        Vec<u8>,
-        String,
-        bool,
-    ),
-    String,
-> {
+) -> Result<Ca, String> {
     std::fs::create_dir_all(ca_dir)
         .map_err(|e| format!("cannot create {}: {e}", ca_dir.display()))?;
     let meta: Option<CaMeta> = read_small(&ca_dir.join(CA_META_FILE))
@@ -379,18 +489,28 @@ fn ensure_ca(
     let der = std::fs::read(ca_dir.join(CA_CERT_FILE)).ok();
     if let (Some(meta), Some(key), Some(der)) = (meta, key, der) {
         let still = meta.name == name
+            && meta.scoped
+            && meta.round == round
             && meta.fingerprint == fingerprint(&der)
             && meta.not_after > secs_of_day(today + LEAF_DAYS);
         if still {
             // The same subject and key (so the same key identifier) as when it was made:
             // leaves issued now chain to the certificate devices installed.
-            let params = ca_params(name, today);
-            return Ok((key, params, der, meta.fingerprint, false));
+            let params = ca_params(name, meta.subnet, today);
+            return Ok(Ca {
+                key,
+                params,
+                der,
+                fingerprint: meta.fingerprint,
+                subnet: meta.subnet,
+                new: false,
+            });
         }
     }
+    let subnet = lan.and_then(Subnet::of);
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .map_err(|e| format!("cannot make the CA key: {e}"))?;
-    let params = ca_params(name, today);
+    let params = ca_params(name, subnet, today);
     let cert = params
         .self_signed(&key)
         .map_err(|e| format!("cannot make the CA certificate: {e}"))?;
@@ -402,10 +522,20 @@ fn ensure_ca(
         name: name.to_string(),
         fingerprint: print.clone(),
         not_after: secs_of_day(today + CA_DAYS),
+        scoped: true,
+        subnet,
+        round,
     };
     let meta = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
     write_file(ca_dir, CA_META_FILE, &meta, 0o600)?;
-    Ok((key, params, der, print, true))
+    Ok(Ca {
+        key,
+        params,
+        der,
+        fingerprint: print,
+        subnet,
+        new: true,
+    })
 }
 
 /// Read what the leaf in `tls_dir` is for (the server reads it too).
@@ -414,20 +544,33 @@ pub fn read_info(tls_dir: &Path) -> Option<CertInfo> {
     serde_json::from_str(&text).ok()
 }
 
-/// Make sure a CA exists and the leaf in `tls_dir` is for `name` and `ip`, chains to the CA and
-/// has a month left; issue it again otherwise. Returns what is in place and whether it changed.
+/// Make sure a CA exists (for `ca_round`) and the leaf in `tls_dir` is for `name` and `lan`'s
+/// address when the CA may name it, chains to the CA and has a month left; issue it again
+/// otherwise. Returns what is in place and whether it changed.
 pub fn ensure_certificate(
     ca_dir: &Path,
     tls_dir: &Path,
     name: &str,
-    ip: Option<Ipv4Addr>,
+    lan: Option<Lan>,
+    ca_round: u32,
     now: SystemTime,
 ) -> Result<(CertInfo, bool), String> {
     let name = valid_name(name)
         .ok_or_else(|| "the host's name can't be used as <name>.local".to_string())?;
-    let ip = ip.filter(|a| in_ca_ranges(*a));
+    let lan = lan.filter(|l| is_private(l.ip));
     let today = days_of(now);
-    let (ca_key, ca_params, ca_der, ca_print, new_ca) = ensure_ca(ca_dir, &name, today)?;
+    let Ca {
+        key: ca_key,
+        params: ca_params,
+        der: ca_der,
+        fingerprint: ca_print,
+        subnet,
+        new: new_ca,
+    } = ensure_ca(ca_dir, &name, lan, ca_round, today)?;
+    // Outside the CA's subnet (the device moved): names only, until a new CA.
+    let ip = lan
+        .map(|l| l.ip)
+        .filter(|ip| subnet.is_some_and(|s| s.contains(*ip)));
     std::fs::create_dir_all(tls_dir)
         .map_err(|e| format!("cannot create {}: {e}", tls_dir.display()))?;
     let have = read_info(tls_dir);
@@ -436,6 +579,7 @@ pub fn ensure_certificate(
             && i.name == name
             && i.ip == ip
             && i.ca_fingerprint == ca_print
+            && i.ca_subnet == subnet
             && i.not_after > secs_of_day(today + RENEW_DAYS)
             && tls_dir.join(CERT_FILE).is_file()
             && tls_dir.join(KEY_FILE).is_file()
@@ -455,6 +599,7 @@ pub fn ensure_certificate(
         ip,
         ca_fingerprint: ca_print,
         not_after: secs_of_day(today + LEAF_DAYS),
+        ca_subnet: subnet,
     };
     // The key first and the info last: a server reading in between sees the old info and
     // retries; it never pairs a new certificate with an old key for long.
@@ -574,9 +719,9 @@ impl Status {
 /// What root acts on: the setting (as read), the host's name and LAN address, the
 /// directories and the clock.
 pub struct Inputs<'a> {
-    pub setting: Result<bool, String>,
+    pub setting: Result<Setting, String>,
     pub name: Option<String>,
-    pub host_ip: Option<Ipv4Addr>,
+    pub host: Option<Lan>,
     pub ca_dir: &'a Path,
     pub tls_dir: &'a Path,
     pub now: SystemTime,
@@ -584,10 +729,11 @@ pub struct Inputs<'a> {
 
 /// Root: the certificate (only when on), then the ports, failing closed.
 pub fn apply(nft: &dyn Nft, inputs: Inputs<'_>) -> Status {
-    let (wanted, mut errors) = match inputs.setting {
-        Ok(on) => (on, Vec::new()),
-        Err(e) => (false, vec![e]),
+    let (setting, mut errors) = match inputs.setting {
+        Ok(s) => (s, Vec::new()),
+        Err(e) => (Setting::default(), vec![e]),
     };
+    let wanted = setting.enabled;
     let mut certificate = read_info(inputs.tls_dir);
     let mut open = wanted;
     if wanted {
@@ -600,7 +746,8 @@ pub fn apply(nft: &dyn Nft, inputs: Inputs<'_>) -> Status {
                 inputs.ca_dir,
                 inputs.tls_dir,
                 name,
-                inputs.host_ip,
+                inputs.host,
+                setting.ca_round,
                 inputs.now,
             ) {
                 Ok((info, _)) => certificate = Some(info),
@@ -699,6 +846,9 @@ pub struct View {
     pub fingerprint: Option<String>,
     /// The ports are open and the certificate is in place.
     pub serving: bool,
+    /// The device's LAN address when the CA can't name it (the device moved to another
+    /// network): the address works by name only until a new certificate is made.
+    pub moved_to: Option<Ipv4Addr>,
     /// Why it isn't what the switch says, in words for the owner.
     pub problem: Option<String>,
 }
@@ -878,8 +1028,13 @@ impl HomeNetworkControl {
             Some(_) if cert.is_none() => Some("Melissa couldn't make her certificate.".into()),
             Some(_) => Some("Couldn't open the ports.".into()),
         };
+        let moved_to = cert.as_ref().and_then(|c| {
+            self.host_ip()
+                .filter(|ip| !c.ca_subnet.is_some_and(|s| s.contains(*ip)))
+        });
         View {
             on,
+            moved_to,
             name: self.inner.parts.name.clone(),
             address: self.https_url(&host),
             fallback: ip.map(|ip| self.https_url(&ip.to_string())),
@@ -907,7 +1062,14 @@ impl HomeNetworkControl {
     pub async fn set(&self, on: bool, actor: &str) -> Result<View, HomeNetworkError> {
         let _one_at_a_time = self.inner.lock.lock().await;
         let before = self.setting();
-        write_setting(&self.inner.parts.setting, on)?;
+        let round = self.setting_file().ca_round;
+        write_setting(
+            &self.inner.parts.setting,
+            Setting {
+                enabled: on,
+                ca_round: round,
+            },
+        )?;
         if on {
             self.ask_host_scan();
         }
@@ -942,6 +1104,49 @@ impl HomeNetworkControl {
         }
     }
 
+    /// "Make a new certificate" (while on; the caller checked the password): root makes a new
+    /// CA for the current LAN subnet and a leaf from it. Every device installs it again.
+    /// Audited `settings.home_network`.
+    pub async fn new_certificate(&self, actor: &str) -> Result<View, HomeNetworkError> {
+        let _one_at_a_time = self.inner.lock.lock().await;
+        let mut setting = read_setting_file(&self.inner.parts.setting)
+            .map_err(|e| HomeNetworkError::Apply(e.to_string()))?;
+        if !setting.enabled {
+            return Err(HomeNetworkError::Apply("It is off.".into()));
+        }
+        let old = self.certificate().map(|c| c.ca_fingerprint);
+        setting.ca_round = setting.ca_round.wrapping_add(1);
+        write_setting(&self.inner.parts.setting, setting)?;
+        self.ask_host_scan();
+        let ran = self.run_root().await;
+        let view = self.view();
+        let made = ran.is_ok()
+            && view.problem.is_none()
+            && view.fingerprint.is_some()
+            && view.fingerprint != old;
+        let outcome = match (&ran, made) {
+            (_, true) => format!("new CA {}", view.fingerprint.as_deref().unwrap_or_default()),
+            (Err(e), false) => format!("not made: {e}"),
+            (Ok(()), false) => "not made".to_string(),
+        };
+        self.audit(
+            actor,
+            &format!("home network HTTPS: new certificate; {outcome}"),
+        );
+        if made {
+            Ok(view)
+        } else {
+            Err(HomeNetworkError::Apply(
+                view.problem
+                    .unwrap_or_else(|| "root's helper did not make it".into()),
+            ))
+        }
+    }
+
+    fn setting_file(&self) -> Setting {
+        read_setting_file(&self.inner.parts.setting).unwrap_or_default()
+    }
+
     /// Ask the host helper to look at the LAN address again (an empty request file).
     fn ask_host_scan(&self) {
         if let Some(dir) = &self.inner.parts.request_dir {
@@ -969,7 +1174,11 @@ impl HomeNetworkControl {
         let now = days_of(SystemTime::now());
         let due = match (self.certificate(), self.status()) {
             (Some(c), Some(s)) => {
-                c.ip != self.host_ip() || c.not_after <= secs_of_day(now + RENEW_DAYS) || !s.open
+                // The address the leaf should name: the host's, while the CA may name it.
+                let want = self
+                    .host_ip()
+                    .filter(|ip| c.ca_subnet.is_some_and(|n| n.contains(*ip)));
+                c.ip != want || c.not_after <= secs_of_day(now + RENEW_DAYS) || !s.open
             }
             _ => true,
         };
