@@ -13,6 +13,7 @@ melissa-web = { workspace = true }
 melissa-cluster = { workspace = true }
 melissa-appspec = { workspace = true }
 melissa-backup = { workspace = true }
+melissa-push = { workspace = true }
 melissa-settings = { workspace = true }
 melissa-voice = { workspace = true }
 k8s-openapi = { workspace = true }

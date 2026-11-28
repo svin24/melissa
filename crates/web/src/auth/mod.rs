@@ -121,10 +121,12 @@ pub(crate) enum Need {
 
 /// Paths anyone may open (signed in or not).
 fn public(path: &str) -> bool {
-    matches!(path, "/login" | "/claim" | "/healthz" | "/reset-status")
-        || ["/assets/", "/invite/", "/mcp/"]
-            .iter()
-            .any(|p| path.starts_with(p))
+    matches!(
+        path,
+        "/login" | "/claim" | "/healthz" | "/reset-status" | "/sw.js"
+    ) || ["/assets/", "/invite/", "/mcp/"]
+        .iter()
+        .any(|p| path.starts_with(p))
 }
 
 /// Owner-only for now (PLAN 6c step 1): People, providers, app access, Tailscale, updates, force

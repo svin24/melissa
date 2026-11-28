@@ -750,6 +750,11 @@ eq "CHANNEL on a reinstall switches it, automatic updates stay off" "ghcr.io/svi
     "$(img CHANNEL=stable)"
 eq "IMAGE wins over CHANNEL" "ghcr.io/svin24/melissa:26.12.0 registry" \
     "$(img CHANNEL=beta IMAGE=ghcr.io/svin24/melissa:26.12.0)"
+printf 'IMAGE=ghcr.io/svin24/melissa:stable\nAUTO_UPDATE=registry\nUI_PORT=9090\n' > "$tr_dir/install.env"
+eq "CHANNEL=edge (the default, but given) switches a stable install back" "ghcr.io/svin24/melissa:edge registry" \
+    "$(img CHANNEL=edge)"
+eq "a channel switch keeps the other choices and doesn't list IMAGE as kept" " AUTO_UPDATE=registry UI_PORT=9090" \
+    "$(unset IMAGE AUTO_UPDATE UI_PORT; export INSTALL_ENV="$tr_dir/install.env" CHANNEL=beta; . "$here/install.sh"; echo "$KEPT" | grep -o ' AUTO_UPDATE=[a-z]*\| UI_PORT=[0-9]*\| IMAGE=[^ ]*' | paste -sd '')"
 # A channel with nothing published: the pull says so in words, a network error doesn't.
 pull_out() { # <podman pull output> <status> <ref>: what pull_image says, and whether it stopped
     (PULL_SAYS=$1 PULL_RC=$2

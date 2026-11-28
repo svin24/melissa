@@ -4,7 +4,8 @@
 // or dropping files, previews of picked files (the attach button still works), voice input
 // (its button stays hidden), the model picker's filter, search, favorites and shortcuts
 // (without script it lists every model and each pick is a plain form post) and the details
-// panel's sheet on narrow screens (without script it is a section below the chat).
+// panel's sheet on narrow screens (without script it is a section below the chat) and
+// notifications on this device (Settings → Account; without script Turn on stays disabled).
 (function () {
   "use strict";
 
@@ -2243,7 +2244,7 @@
   // extension closes their EventSource); the new chat opens its own. What doesn't come back as
   // a part of a page (an error, a redirect to sign in, another kind of page) loads as a whole
   // page. Without script every link is a plain page load.
-  var PAGE_PATHS = /^\/(chat|approvals|chats(\/\d+)?|agents\/[^/?#]+)?(\?|$)/;
+  var PAGE_PATHS = /^\/(chat|approvals|attention|chats(\/\d+)?|agents\/[^/?#]+)?(\?|$)/;
 
   function here() {
     return window.location.pathname + window.location.search;
@@ -2646,11 +2647,233 @@
 
   // === End of phone views =====================================================================
 
+  // === Notifications on this device (Settings → Account) =====================================
+  // The server renders every state of the row (data-push-state); this shows the one that is
+  // true for this browser and runs Turn on (permission, service worker, subscription, saved
+  // on the server), Send a test and Turn off. Nothing is built here, only shown or hidden.
+
+  function pushBox() {
+    var box = document.getElementById("push-device");
+    return box && box.getAttribute("data-push") === "ready" ? box : null;
+  }
+
+  function pushShow(box, state) {
+    each(box.querySelectorAll("[data-push-state]"), function (el) {
+      el.hidden = el.getAttribute("data-push-state") !== state;
+    });
+    each(box.querySelectorAll("[data-push-note]"), function (el) {
+      el.hidden = true;
+    });
+    var on = box.querySelector('[data-push-action="on"]');
+    if (on) {
+      on.disabled = false;
+    }
+  }
+
+  function pushNote(box, name) {
+    var note = box.querySelector('[data-push-note="' + name + '"]');
+    if (note) {
+      note.hidden = false;
+    }
+  }
+
+  function pushJson(url, body) {
+    return postSame(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  }
+
+  function pushSupported() {
+    return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+  }
+
+  // The browser's subscription, if any (registers the service worker on the way).
+  function pushSubscription() {
+    return navigator.serviceWorker.register("/sw.js", { scope: "/" }).then(function (reg) {
+      return navigator.serviceWorker.ready.then(function () {
+        return reg.pushManager.getSubscription().then(function (sub) {
+          return { reg: reg, sub: sub };
+        });
+      });
+    });
+  }
+
+  function keyBytes(b64) {
+    var s = b64.replace(/-/g, "+").replace(/_/g, "/");
+    while (s.length % 4) {
+      s += "=";
+    }
+    var raw = window.atob(s);
+    var out = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) {
+      out[i] = raw.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function pushState(box) {
+    if (!window.isSecureContext) {
+      pushShow(box, "https");
+      return;
+    }
+    if (!pushSupported()) {
+      pushShow(box, "unsupported");
+      return;
+    }
+    if (Notification.permission === "denied") {
+      pushShow(box, "blocked");
+      return;
+    }
+    pushSubscription()
+      .then(function (x) {
+        if (!x.sub || Notification.permission !== "granted") {
+          pushShow(box, "off");
+          return;
+        }
+        return pushJson("/ui/push/check", { endpoint: x.sub.endpoint })
+          .then(function (res) {
+            return res.ok ? res.json() : { on: false };
+          })
+          .then(function (j) {
+            pushShow(box, j && j.on ? "on" : "off");
+          });
+      })
+      .catch(function () {
+        pushShow(box, "off");
+      });
+  }
+
+  function pushTurnOn(box) {
+    pushShow(box, "asking");
+    Notification.requestPermission()
+      .then(function (perm) {
+        if (perm === "denied") {
+          pushShow(box, "blocked");
+          return;
+        }
+        if (perm !== "granted") {
+          pushShow(box, "off");
+          return;
+        }
+        return Promise.all([
+          pushSubscription(),
+          fetch("/ui/push/key", { credentials: "same-origin" }).then(function (r) {
+            if (!r.ok) {
+              throw new Error("key");
+            }
+            return r.json();
+          }),
+        ])
+          .then(function (both) {
+            var x = both[0];
+            var key = keyBytes(both[1].key);
+            // A subscription made with another key can't be reused.
+            var old = x.sub ? x.sub.unsubscribe() : Promise.resolve();
+            return old.then(function () {
+              return x.reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+            });
+          })
+          .then(function (sub) {
+            return pushJson("/ui/push/subscribe", sub.toJSON());
+          })
+          .then(function (res) {
+            if (!res.ok) {
+              // 409: this browser's notifications belong to another person here.
+              throw new Error(res.status === 409 ? "other" : "subscribe");
+            }
+            pushShow(box, "on");
+          });
+      })
+      .catch(function (err) {
+        pushShow(box, "off");
+        pushNote(box, err && err.message === "other" ? "other" : "failed");
+      });
+  }
+
+  function pushTurnOff(box) {
+    pushSubscription()
+      .then(function (x) {
+        if (!x.sub) {
+          return;
+        }
+        var endpoint = x.sub.endpoint;
+        return x.sub.unsubscribe().then(function () {
+          return pushJson("/ui/push/unsubscribe", { endpoint: endpoint });
+        });
+      })
+      .then(
+        function () {
+          pushShow(box, "off");
+        },
+        function () {
+          pushShow(box, "off");
+        }
+      );
+  }
+
+  function pushTest(box, button) {
+    button.disabled = true;
+    each(box.querySelectorAll("[data-push-note]"), function (el) {
+      el.hidden = true;
+    });
+    pushSubscription()
+      .then(function (x) {
+        if (!x.sub) {
+          throw new Error("none");
+        }
+        return pushJson("/ui/push/test", { endpoint: x.sub.endpoint });
+      })
+      .then(function (res) {
+        if (res.status === 404) {
+          pushShow(box, "off");
+          return;
+        }
+        pushNote(box, res.ok ? "sent" : "unsent");
+      })
+      .catch(function () {
+        pushNote(box, "unsent");
+      })
+      .then(function () {
+        button.disabled = false;
+      });
+  }
+
+  function initPush() {
+    var box = pushBox();
+    if (box && !box.hasAttribute("data-push-seen")) {
+      box.setAttribute("data-push-seen", "");
+      pushState(box);
+    }
+  }
+
+  document.addEventListener("click", function (e) {
+    var button = e.target.closest ? e.target.closest("[data-push-action]") : null;
+    var box = pushBox();
+    if (!button || !box || !box.contains(button)) {
+      return;
+    }
+    var action = button.getAttribute("data-push-action");
+    if (action === "on") {
+      pushTurnOn(box);
+    } else if (action === "off") {
+      pushTurnOff(box);
+    } else if (action === "test") {
+      pushTest(box, button);
+    }
+  });
+
+  document.addEventListener("htmx:afterSwap", initPush);
+
+  // === End of notifications ===================================================================
+
   document.addEventListener("DOMContentLoaded", function () {
     initDismiss();
     initPanel();
     initPage();
     initSidebar();
     initMain("");
+    initPush();
   });
 })();

@@ -8,6 +8,7 @@ mod agents;
 mod api;
 mod app_list;
 mod apps;
+pub mod attention;
 pub mod auth;
 pub mod components;
 mod details;
@@ -23,6 +24,7 @@ mod looks;
 mod markdown;
 mod pages;
 mod panel;
+mod push;
 mod settings;
 mod setup_password;
 mod state;
@@ -49,6 +51,7 @@ use melissa_agent::{
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 
+pub use attention::{Attention, BackupFacts, BackupRun, InstallRefused, Sources};
 pub use auth::{bind_host, pages::log_setup_code, serve_host, Auth, Gate, Viewer};
 pub use axum::Router;
 pub use front::{serve, Front};
@@ -127,12 +130,17 @@ pub fn router_with_settings(
     )
     .with_board(board.clone())
     .with_auth(auth.clone());
+    // Needs attention's periodic check (the server's store only; not in tests).
+    if ui.settings.attention().watching() {
+        attention::watch(ui.clone());
+    }
     let gate = Gate::new(auth);
     let app = ui_routes(board, Some(ui.clone()))
         .merge(ui::routes(ui.clone()))
         .merge(apps::routes(ui.clone()))
         .merge(setup_password::routes(ui.clone()))
         .merge(auth::pages::settings_routes().with_state(ui.clone()))
+        .merge(push::routes().with_state(ui.clone()))
         .merge(settings::api_routes(ui))
         .merge(api::tool_routes(mcp.clone()))
         .merge(
@@ -184,6 +192,7 @@ fn ui_routes(board: TaskBoard, ui: Option<ui::Ui>) -> Router {
         .route("/tasks/{id}/fragment", get(task_fragment))
         .route("/tasks/{id}/cancel", post(cancel_task))
         .route("/assets/{*path}", get(asset))
+        .route("/sw.js", get(service_worker))
         .fallback(|| async { (StatusCode::NOT_FOUND, pages::not_found()) })
         .with_state(Tasks { board, ui })
 }
@@ -314,6 +323,27 @@ async fn asset(Path(path): Path<String>) -> Response {
                     } else {
                         "no-cache"
                     },
+                ),
+            ],
+            file.data.into_owned(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// The service worker for Web Push notifications (`assets/sw.js`), at the root so it may
+/// handle every page's notifications (`Service-Worker-Allowed: /`). No session needed: it
+/// holds nothing private, and browsers fetch it again to look for updates.
+async fn service_worker() -> Response {
+    match Assets::get("sw.js") {
+        Some(file) => (
+            [
+                (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-cache"),
+                (
+                    header::HeaderName::from_static("service-worker-allowed"),
+                    "/",
                 ),
             ],
             file.data.into_owned(),
@@ -630,9 +660,11 @@ mod tests {
 
         mod about;
         mod apps;
+        mod attention;
         mod auth;
         mod details;
         mod mobile;
+        mod push;
         mod reauth;
         mod reset;
         mod setup;
@@ -986,6 +1018,10 @@ mod tests {
             tailscale: Option<melissa_settings::tailscale::TailscaleControl>,
             /// First-run setup on (its own tests; the others open the chat directly).
             onboarding: bool,
+            /// Needs attention (in memory; its tests give it sources).
+            attention: crate::attention::Attention,
+            /// Web Push (the Account row's tests).
+            push: Option<melissa_push::PushService>,
         }
 
         impl SettingsFixture {
@@ -1008,6 +1044,10 @@ mod tests {
                     setup: None,
                     tailscale: None,
                     onboarding: false,
+                    attention: crate::attention::Attention::in_memory(
+                        crate::attention::Sources::none(),
+                    ),
+                    push: None,
                 }
             }
 
@@ -1136,6 +1176,8 @@ mod tests {
                         Some(melissa_agent::AuditLog::new(self.dir.join("audit.jsonl"))),
                     )),
                     onboarding: self.onboarding,
+                    attention: self.attention.clone(),
+                    push: self.push.clone(),
                 })
             }
 

@@ -1,0 +1,31 @@
+[package]
+name = "melissa-push"
+version = "0.0.2"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Melissa's Web Push: VAPID (RFC 8292), aes128gcm payload encryption (RFC 8291) and the subscriptions"
+
+[dependencies]
+melissa-statefile = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+# P-256 ECDH and ECDSA, HMAC-SHA256 and AES-128-GCM for Web Push. Already in the build through
+# rustls (kube-rs, hyper-rustls); no new crates.
+ring = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
+hyper-rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# Paused time for the send deadline's test.
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

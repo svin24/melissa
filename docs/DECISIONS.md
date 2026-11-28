@@ -2242,4 +2242,4 @@ everywhere modern hardware is"); nothing else. Why: "modern Linux devices with m
   zero in the month: Ubuntu's form, as the owner asked; strict SemVer parsers refuse `27.01.0` (Melissa's own
   code compares the numbers). Alternatives: `YY.M.N` (strict SemVer, not Ubuntu's look), an edge date-time
   instead of a count (depends on commit clocks), rewriting `Cargo.toml` per release (more churn, no gain).
-  Nothing is tagged or released by this; the first beta is the owner's call. Open items: PLAN question 114.
+  Nothing is tagged or released by this; the first beta is the owner's call. Open items: PLAN question 116.

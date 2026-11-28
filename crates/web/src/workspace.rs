@@ -3,8 +3,9 @@
 //! panel's recent activity. Words only; the markup is in `components::agent`.
 //!
 //! Groups, top to bottom (an agent is in exactly one, the first that applies; 2026-11-21):
-//! - **Needs attention**: an approval it asked for waits, its last turn failed, or an app it
-//!   looks after has a problem.
+//! - **Needs attention**: an approval it asked for waits, its provider's sign-in expired
+//!   (Needs attention's check, `crate::attention`), its last turn failed, or an app it looks
+//!   after has a problem.
 //! - **Pinned**: Melissa (always) and the helpers the user pinned (working or not).
 //! - **Working**: a turn runs (a job or a message); shown last, at the bottom.
 //! - **Idle**: everything else, no heading, most recently active first; shown between Pinned
@@ -23,13 +24,16 @@ use melissa_agent::{
 use crate::{
     components::{
         agent_groups, sidebar, ActivityLine, AgentMenu, Avatar, GroupKind, HeadStatus, Health,
-        MenuWho, Nav, SideAgent, SideDevice, SideGroup, Sidebar, UpdateHint,
+        MenuWho, Nav, SideAgent, SideDevice, SideGroup, Sidebar, StatusHint, UpdateHint,
     },
     feed::{approval_words, tool_words, Clock, Lookup},
     pages::{agent_href, MELISSA_CHAT_URL},
     state::{phase_words, Apps, ClusterSnapshot, Keeper},
     ui::Ui,
 };
+
+/// An agent's sidebar status when its provider's sign-in is gone.
+pub const SIGN_IN_EXPIRED: &str = "Sign-in expired";
 
 /// Where an agent's menu items lead.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +134,8 @@ pub struct SideData {
     pub waiting: usize,
     /// The name the owner gave this device in setup (display only), if any.
     pub this_device: Option<String>,
+    /// The section bar's status item (the owner's; others see nothing open).
+    pub attention: StatusHint,
 }
 
 impl SideData {
@@ -180,6 +186,7 @@ pub fn sidebar_markup(
         groups: &groups,
         current: nav,
         update,
+        status: &side.attention,
         new_agent: NEW_AGENT_URL,
         waiting: side.waiting,
     })
@@ -325,11 +332,18 @@ impl Ui {
         let lead_busy = self.lead.status().turn.is_some();
         let lead_asks = asking.iter().any(|a| a.as_deref() == Some("lead"));
         let lead_failed = self.lead.failed();
+        let expired = self.settings.attention().signed_out();
         let (group, status, head) = if lead_asks {
             (
                 GroupKind::Attention,
                 Some("Permission needed".to_string()),
                 Some(HeadStatus::NeedsPermission),
+            )
+        } else if expired.contains("lead") {
+            (
+                GroupKind::Attention,
+                Some(SIGN_IN_EXPIRED.to_string()),
+                Some(HeadStatus::Failed),
             )
         } else if lead_failed {
             (
@@ -362,13 +376,15 @@ impl Ui {
         });
 
         for a in agents.list() {
-            entries.push(self.helper_entry(&a, &asking, apps, &device));
+            entries.push(self.helper_entry(&a, &asking, apps, &device, &expired));
         }
+        let owner = crate::auth::signed_in().is_some_and(|p| p.is_owner());
         SideData {
             entries,
             devices,
             waiting: pending.len(),
             this_device,
+            attention: self.settings.attention().hint(owner),
         }
     }
 
@@ -378,6 +394,7 @@ impl Ui {
         asking: &[Option<String>],
         apps: &[crate::state::App],
         device: &str,
+        expired: &std::collections::BTreeSet<String>,
     ) -> SideEntry {
         let mine: Vec<&crate::state::App> = apps
             .iter()
@@ -393,6 +410,12 @@ impl Ui {
                 GroupKind::Attention,
                 Some("Permission needed".to_string()),
                 Some(HeadStatus::NeedsPermission),
+            )
+        } else if expired.contains(&a.id) {
+            (
+                GroupKind::Attention,
+                Some(SIGN_IN_EXPIRED.to_string()),
+                Some(HeadStatus::Failed),
             )
         } else if a.failed {
             (

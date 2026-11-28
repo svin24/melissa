@@ -183,6 +183,8 @@ struct RawStatus {
     #[serde(default)]
     just_updated: Option<RawUpdated>,
     #[serde(default)]
+    datastore_error: Option<String>,
+    #[serde(default)]
     channels: Option<ChannelReleases>,
 }
 
@@ -321,6 +323,10 @@ pub struct ImageStatus {
     /// The last successful update (from which version to which, and when).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub just_updated: Option<JustUpdated>,
+    /// A datastore restore that failed half way during an update's rollback: the helper's
+    /// words (Details only), until the owner removes the marker on the host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub datastore_error: Option<String>,
     /// Which channels have a published image, as the last check found (older helpers: None).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channels: Option<ChannelReleases>,
@@ -573,6 +579,7 @@ pub fn parse_status(json: &str) -> Result<ImageStatus, SettingsError> {
         tz_offset: text(raw.tz_offset, 8),
         held,
         just_updated,
+        datastore_error: text(raw.datastore_error, 400),
         channels: raw.channels,
     };
     // An update that is already downloaded is shown once, as staged.

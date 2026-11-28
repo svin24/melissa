@@ -153,7 +153,10 @@ pub fn rail_for(nav: Nav, f: &Frame<'_>, current_agent: Option<&str>) -> Markup 
         _ => None,
     };
     if crate::panel::main_only() {
-        sidebar_update(f.side, current)
+        html! {
+            (sidebar_update(f.side, current))
+            (crate::components::status_tab(&f.side.attention, nav == Nav::Attention, true))
+        }
     } else {
         sidebar_markup(nav, f.side, current, &f.update)
     }
