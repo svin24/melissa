@@ -238,9 +238,11 @@ Kept separate from the container-first text above on purpose (two tracks, two au
 - **HTTPS from other devices (owner, 2026-11-28; DECISIONS; `docs/design/HTTPS-ACCESS-2026-11-28.md`):**
   phase 1 is Melissa's own `tailscale serve` (ts.net certificate, tailnet only), turned on in Settings →
   Tailscale with the password, to a second loopback listener (`[web] proxy_listen`), the only one that trusts
-  forwarded headers. Passwords are refused over plain HTTP except from this device. Phase 2 is LAN HTTPS
-  from a root-held, name-constrained local CA (`<host>.local`, port 7383; Q22). Apps are never served over
-  HTTPS on the UI hostname.
+  forwarded headers. Passwords are refused over plain HTTP except from this device. Phase 2 (built
+  2026-11-28) is home network HTTPS from a root-held, name-constrained local CA (`<name>.local`, port 7383,
+  the certificate page on 7380; Settings → Remote access; Q22, Q117). Apps are never served on the UI's own
+  name: on the home network each app has its own, `<app>.<name>.local`. The LAN ports are 7380–7383 (the
+  UI's loopback port moved from 8080 to 7381; reinstalls keep their port).
 - Public exposure goes through an edge agent (VPS) over the mesh, not by opening home router ports.
 - The LAN UI must keep working with no internet.
 
@@ -942,7 +944,9 @@ Roadmap (rough, phases may overlap):
     generates. Android apps often refuse user-installed CAs; how will the Android app and browsers trust it?
     **Answered for the UI (owner, 2026-11-28; DECISIONS "HTTPS access from other devices"):** phase 1 is
     Melissa's own `tailscale serve` (built); phase 2 is a root-held, name-constrained local CA for
-    `<host>.local` on port 7383 (not built; the Android app pins the CA). App TLS stays open (Q56).
+    `<host>.local` on port 7383 (built 2026-11-28, needs real devices: Q117; the Android app pins the CA).
+    Apps open over HTTPS by name on the home network, `https://<app>.<name>.local:7383` (built 2026-11-28);
+    on the tailnet they stay plain HTTP on their ports (Q56).
 23. ~~Datastore snapshots before staging an update that bumps k3s's Kubernetes minor (rollback restores binaries, not
     /var).~~ Built 2026-11-28 (DECISIONS): `melissa-host-update` stops Melissa before every update's image switch
     and copies k3s's `server/db`, `server/cred` (with the Secrets key) and `server/token` off the volume into
@@ -1926,3 +1930,20 @@ Roadmap (rough, phases may overlap):
     stable release needs a GitHub Release (not only the tag), and a beta must not be published as a full
     GitHub Release (mark it pre-release, or make none). (e) Old `:sha-<rev>` tags stay in the registry;
     no retention yet (101h).
+117. Home network HTTPS and app links by name, open items (2026-11-28; `docs/design/HTTPS-ACCESS-2026-11-28.md`
+    phase 2; built and tested against fakes and a real rustls client only). Needs real devices: (a) mDNS:
+    the host's avahi answers `<name>.local`, but nothing answers `<app>.<name>.local`; publish app names from
+    the host (avahi hosts file or `avahi-publish`, a host-side change), point the router's DNS at Melissa
+    later, or show the IP fallback? Windows and Android resolve `.local` unreliably. (b) The CA install steps
+    (board 4b copy) on Android and iOS, and Firefox's switch on Android. (c) Name Constraints on every OS and
+    browser: fail-closed by design, but a client that rejects them makes the setup fail. (d) The CA may sign
+    for any RFC 1918 IPv4 address (so the leaf can follow the LAN address without a new CA): a stolen CA key
+    could impersonate any private address, not only this device's. Narrow it to the current /24, accepting
+    a new CA when the network changes? (e) `*.<name>.local` are one site: an app can set cookies for
+    `.<name>.local` that Melissa's UI then receives (Melissa ignores all but its `__Host-` cookie over
+    HTTPS) and SameSite doesn't separate them. (f) The leaf key is readable by the `melissa` uid (group), so
+    an unsandboxed agent (Q85h) could impersonate Melissa on the LAN until the next re-issue; root-side TLS
+    termination would close that. (g) NodePorts on 127.0.0.1 inside the container need kube-proxy's
+    `route_localnet` (k3s sets it in iptables mode). (h) Per-person app access on these names (members'
+    apps) needs a "sign in with Melissa" step on the proxy; today it follows "Apps open to" like the ports.
+    (i) The device choice wraps to two lines at 390 px on the certificate page.

@@ -2243,3 +2243,23 @@ everywhere modern hardware is"); nothing else. Why: "modern Linux devices with m
   code compares the numbers). Alternatives: `YY.M.N` (strict SemVer, not Ubuntu's look), an edge date-time
   instead of a count (depends on commit clocks), rewriting `Cargo.toml` per release (more churn, no gain).
   Nothing is tagged or released by this; the first beta is the owner's call. Open items: PLAN question 116.
+- **2026-11-28 — Home network HTTPS (phase 2), app links by name, and the LAN ports 7380–7383 (owner).**
+  Settings → Tailscale becomes Settings → Remote access: a Home network card ("Open Melissa on your home
+  network", turned on with the password) above a Tailscale card (its page, one level down). On: Melissa
+  answers `https://<name>.local:7383` (and the LAN address as a fallback) with a leaf from a local CA root
+  holds (the key never readable by the melissa uid or agents; critical Name Constraints: `<name>.local`, its
+  subdomains, the private IPv4 ranges; the leaf re-issued when the LAN address changes, so devices keep
+  trusting the same CA). A plain-HTTP certificate page on 7380 (no sign-in, no state-changing route) hands
+  out the CA with steps per device and "Check it works"; Settings shows a QR code of it (made on the server
+  as SVG with the `qrcode` crate). Apps open as `https://<app>.<name>.local:7383`: the server picks the app
+  by the TLS name and Host and passes the request to its NodePort, only while "Apps open to" is Home network;
+  an app's details get an Address card with one row per network; tailnet links stay `100.64.0.x:port`. The
+  LAN listeners are open only while the switch is on (nft in the container, fail closed). No HSTS on `.local`;
+  cookies are `Secure` over HTTPS. The UI's loopback port moves from 8080 to 7381 for new installs; reinstalls
+  keep theirs. Port 443 is not for the MVP. Why: phones and laptops at home get HTTPS (passwords, passkeys,
+  notifications) without Tailscale or the internet; root-held and name-constrained so a leaked key can't
+  vouch for other sites. rcgen over openssl: in-process, one code path for root and tests, no shell quoting.
+  The server's own proxy over the k3s ingress: no new controller, and the app access rule is checked in the
+  same place. Alternatives: a public domain with ACME (needs internet and a domain), the k3s ingress (Traefik
+  is off), name-only constraints (the IP fallback would need a new CA on every network change). Design:
+  `docs/design/HTTPS-ACCESS-2026-11-28.md` phase 2; open items: PLAN question 117.

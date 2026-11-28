@@ -9,8 +9,11 @@ Q87f, Q110. Names and addresses below are placeholders (`melissa-box.example-tai
 - **Phase 1 (built): Tailscale serve.** Melissa's own tailscaled terminates HTTPS with a Let's Encrypt
   certificate for `<node>.<tailnet>.ts.net` and proxies to a second loopback listener in the server. The owner
   turns it on from Settings → Tailscale, with the password. Only tailnet devices reach it.
-- **Phase 2 (not built): LAN HTTPS.** A root-held, name-constrained local CA issues a certificate for
-  `<host>.local`, served on port 7383. Devices that trust the CA get HTTPS on the LAN without Tailscale.
+- **Phase 2 (built 2026-11-28, needs real devices): home network HTTPS.** A root-held, name-constrained
+  local CA issues a certificate for `<name>.local`, `*.<name>.local` and the LAN address, served on port
+  7383; a plain certificate page on 7380 hands out the CA. Settings → Remote access (was Settings →
+  Tailscale) turns it on with the password. Apps open by name, `https://<app>.<name>.local:7383`. See
+  "Phase 2: how it works" below.
 - **Later: a confirm service on its own hostname.** Root's on-screen confirmations (PLAN Q108) can't live on
   the ts.net origin. `ts.net` is on the Public Suffix List, so every node is its own site, but the `melissa`
   uid (and so an unsandboxed agent, Q85h) can rewrite Melissa's serve config and put anything on that origin.
@@ -94,6 +97,13 @@ host 127.0.0.1:UI_PORT --> container :8081 (socket proxy)
   is refused over plain HTTP. Add the name to `[web] hosts` to browse; sign in through SSH, Tailscale serve
   or (later) phase 2. **Owner accepted (2026-11-28)** that signing in over plain HTTP from another device on
   the LAN is refused; LAN HTTPS (phase 2) is the fix (PLAN Q110 (i)).
+- **The UI port moved to 7381** (phase 2, 2026-11-28). A new install publishes the UI on
+  `127.0.0.1:7381`. A reinstall keeps the old port: install.sh keeps `UI_PORT` from `install.env`, and an
+  `install.env` from before UI_PORT was recorded means 8080 (it says so). Move an existing install with
+  `UI_PORT=7381 sudo ./install.sh` and update SSH tunnels and the host's `tailscale serve` to the new port.
+  Inside the container the server still listens on 127.0.0.1:8080. The home network ports (7380, 7383)
+  are new: free them on the host or set `LAN_HTTP_PORT`/`LAN_HTTPS_PORT` (the links then name those).
+- **Settings → Tailscale** is now a page of Settings → Remote access; `/settings/tailscale` still works.
 
 ## Not done (security review 2026-11-28)
 
@@ -112,9 +122,75 @@ host 127.0.0.1:UI_PORT --> container :8081 (socket proxy)
 - That `tailscale serve` sends `X-Forwarded-Proto: https` and appends to `X-Forwarded-For` (Q87f).
 - The certificate is fetched on the first visit; the first page load can take a few seconds.
 
-## Phase 2 sketch (not built)
+## Phase 2: how it works (built 2026-11-28)
 
-Root holds a local CA with a name constraint (`<host>.local` and the device's LAN addresses only), so a
-leaked CA key can't sign for other names. The server gets a leaf certificate from root and listens with TLS
-on 7383. Devices install the CA once (a download page plus its fingerprint shown on screen). Android apps and
-some browsers refuse user-installed CAs: the Android app (6b) pins the CA instead. Open: Q22.
+Owner decisions 2026-11-28 (DECISIONS "Home network HTTPS"); Penpot drafts "Home network HTTPS" and "App
+links by name". Placeholders below: `melissa-box`, `192.0.2.10`.
+
+**Ports (the LAN range, 7380–7383).** 7380: the plain-HTTP certificate page. 7381: the web UI on the host's
+loopback (`UI_PORT`; was 8080, see Migration). 7382: kept free for pairing (Q105). 7383: HTTPS. Port 443 is
+not used for the MVP. The Quadlet publishes 7380 and 7383 on `LAN_BIND` (0.0.0.0); the container's nft table
+`melissa_home_network` decides who gets in.
+
+**The name.** `<name>` is install.sh's `LAN_NAME`, by default the host's short hostname in lower case
+(`LAN_NAME=none`: no home network HTTPS). It reaches the server as `MELISSA_LAN_NAME`. mDNS: the host's
+avahi already answers for `<hostname>.local` on Fedora (checked: `avahi-resolve -n <hostname>.local`
+answers, nsswitch has `mdns4_minimal`), so Melissa adds no daemon. Avahi does **not** answer for
+`<app>.<name>.local`: app names by mDNS need a host-side publisher (an `/etc/avahi/hosts` entry per app, or
+`avahi-publish -a`), not built; until then app names resolve only where something else answers them (a
+router's DNS, a hosts file). Open: Q117.
+
+**Root's unit `melissa-home-network.service`** (oneshot, `CAP_NET_ADMIN`, started by the server through a
+polkit rule that allows only this unit and only `start`; also at boot before the server):
+
+- reads the switch (`/etc/melissa/home-network.toml`, the `melissa` uid writes it), the name and the LAN
+  address the host helper reports (`/run/melissa-update/lan.json`, RFC 1918 only);
+- keeps the CA in `/var/lib/melissa-container/home-network-ca` (0700 root): ECDSA P-256, 10 years,
+  `pathLen 0`, a **critical Name Constraints** extension: permitted DNS `<name>.local` (which covers its
+  subdomains) and the IPv4 ranges 10/8, 172.16/12, 192.168/16; no IPv6 (all IPv6 names are refused). The
+  melissa uid and agents can't read the key;
+- issues the leaf (`<name>.local`, `*.<name>.local`, the LAN address; 397 days, re-issued 30 days before
+  expiry, when the name, the address or the CA changes) into `/var/lib/melissa-container/home-network-tls`
+  (2750 root:melissa; `key.pem` 0640, `cert.pem` and `ca.der` 0644);
+- loads the nft table: TCP 7380 and 7383 from `lo` always, from private addresses not on `cni0` (pods) or
+  `tailscale0` only while on, everything else dropped; reads it back to verify. **Fail closed**: if the
+  certificate can't be made or the table can't be verified, the ports stay shut;
+- writes `/run/melissa-home-network/status.json`.
+
+rcgen (in-process, the rustls project's crate) makes the certificates rather than openssl: one code path
+for root and the tests, no shell quoting of names, and the name constraints are tested against rustls'
+verifier (forged leaves for `example.com`, `203.0.113.7`, `fd00::1` are rejected).
+
+**The LAN address changes** (a new router, DHCP): the host helper writes `lan.json` at start and daily and
+on request (`lan-scan`); the server asks every 10 minutes while on and starts root's unit when the address
+or expiry calls for a new leaf. The CA stays, so devices keep trusting it.
+
+**The server** (`melissa_web::home_network`) listens on 0.0.0.0:7383 (rustls, HTTP/1.1, 10 s handshake,
+256 connections) and 0.0.0.0:7380 only while the switch is on and root reports the ports open with a
+certificate in place; it closes both when turned off. The leaf is read again when root replaces it. The
+front layer (`front.rs`, `Kind::HomeNetwork`): HTTPS without trusting any header; Host must be
+`<name>.local`, the LAN address in the certificate (or the one the host reports), or `<app>.<name>.local`;
+a Host that differs from the TLS server name is refused (421); no HSTS on `.local` (an app's plain links on
+the same name must keep working). Session cookies are `__Host-` and `Secure` there; passwords are taken
+over it. The plain listener answers only `GET /certificate`, `/certificate/ca.crt`, `/certificate/check.svg`,
+the assets and `/` (a redirect): no sign-in, no state-changing route, no data beyond the CA's public
+certificate and its fingerprint.
+
+**Apps by name.** On the HTTPS listener `<app>.<name>.local` goes to that app's NodePort on 127.0.0.1
+(the app's port minus `[apps] port_offset`), only while "Apps open to" is Home network in force (else 403);
+WebSocket upgrades are carried through. Chosen over the k3s ingress: no new controller, and the app access
+rule is checked in the same place. Each app has its own name, so apps don't share cookies with each other or
+with Melissa (but `*.<name>.local` are one site for SameSite purposes). The Apps list shows the name to
+visitors on the home network; an app's details get an Address card with one row per network (Home network
+by name, Tailnet `http://100.64.0.x:<NodePort>`, This device `http://localhost:<port>`), and a "Set up
+this device" notice where the page didn't come by the name.
+
+**Devices** install the CA from the certificate page (a QR code in Settings → Remote access opens it by
+LAN address), with steps for Android, iPhone, Windows, macOS and Linux and "Check it works" (an image from
+the HTTPS address; the page's CSP allows that one origin). Android apps and some browsers refuse
+user-installed CAs: the Android app (6b) pins the CA instead. Open: Q22, Q117.
+
+Needs real devices: mDNS for `<name>.local` on Android and Windows; the CA install steps on Android and
+iOS (the profile flow, "Certificate Trust Settings"); name-constraint handling on every OS and browser
+(fail-closed: a client that can't read it rejects the certificate); NodePorts on 127.0.0.1 inside the
+container (kube-proxy's `route_localnet`).
