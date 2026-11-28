@@ -2015,13 +2015,19 @@ Roadmap (rough, phases may overlap):
     not pushed yet (Q83).
 116. Release versions, open items (2026-11-28; DECISIONS "Release versions: YY.MM.N"; built: `crates/version`,
     `scripts/version.sh`, CI tags, install.sh/get.sh `CHANNEL=beta`, the helper's `channels` and
-    `no_release`). Nothing is tagged yet. Open: (a) should a stable tag also move `:beta`, so beta devices
-    never sit on an older beta after its stable is out (today `:beta` moves only on beta tags)? (b) Switching
+    `no_release`). Nothing is tagged yet. Open: (a) Done (2026-11-28): a stable tag also moves `:beta`
+    (beta follows stable). Releases (owner, same day): every `v*` tag gets a GitHub Release from CI after the
+    image is published and verified, stable as a release and beta as a pre-release; the owner only pushes the
+    tag and approves `stable`. Still to do for it: the host helper's `channels` check and install.sh's
+    `CHANNEL=beta|stable` look at the `:beta`/`:stable` image tags, not at Releases, so a tag whose Release
+    CI failed to create (after the image went out) is seen by them but not by get.sh. Make them consistent
+    (the helper asking the releases API too?). (b) Switching
     the channel from Settings (101c) needs a safe downgrade path first: edge to beta or stable usually goes
     back to an older image and k3s datastore (the update path only restores snapshots on a rollback). (c)
     The Nix package still names its version from `crates/server/Cargo.toml` (0.0.2); give it the flake's
-    date and revision, or `0.0.0-dev`? (d) Done (2026-11-28): get.sh follows the image's channel tags
-    (`:beta`, `:stable`), no longer GitHub's releases/latest. (e) Old `:sha-<rev>` tags stay in the registry;
+    date and revision, or `0.0.0-dev`? (d) Done (2026-11-28): get.sh follows GitHub Releases through the
+    public releases API (stable: newest release; beta: newest pre-release or release, whichever is newer;
+    tags without a Release ignored; API errors and the rate limit stop it with a message). (e) Old `:sha-<rev>` tags stay in the registry;
     no retention yet (101h).
 117. Settings → Help, open items (2026-11-28; section 6 "Settings → Help"). (a) The design's LAN HTTPS
     lines (port 7383, "Install the certificate") wait for phase 2 of HTTPS access; today the remote topic

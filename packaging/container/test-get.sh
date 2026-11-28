@@ -34,9 +34,19 @@ cat > "$bin/uname" <<'EOF'
 #!/bin/sh
 echo "${FAKE_OS:-Linux}"
 EOF
+# GitHub's releases API: serves the file $FAKE_RELEASES (none: an empty answer) with HTTP status
+# $FAKE_HTTP (200); FAKE_CURL_FAIL makes it fail like a network error.
 cat > "$bin/curl" <<'EOF'
 #!/bin/sh
-exit 0
+echo "curl $*" >> "$FAKE_LOG"
+out=
+while [ "$#" -gt 0 ]; do
+    case "$1" in -o) out=$2; shift ;; esac
+    shift
+done
+[ -z "${FAKE_CURL_FAIL:-}" ] || { echo "curl: (6) Could not resolve host: api.github.com" >&2; exit 6; }
+[ -z "$out" ] || cat "${FAKE_RELEASES:-/dev/null}" > "$out"
+printf '%s' "${FAKE_HTTP:-200}"
 EOF
 cat > "$bin/systemctl" <<'EOF'
 #!/bin/sh
@@ -133,6 +143,29 @@ image edge "$edge_id" "$key"
 image 26.12.0 2222222222222222222222222222222222222222222222222222222222222222 "$key"
 image tampered 3333333333333333333333333333333333333333333333333333333333333333 "$t/other.pub"
 image old 4444444444444444444444444444444444444444444444444444444444444444 "$key" no-install
+b1_id=5555555555555555555555555555555555555555555555555555555555555555
+b2_id=6666666666666666666666666666666666666666666666666666666666666666
+n1_id=7777777777777777777777777777777777777777777777777777777777777777
+image 26.12.0-beta.1 "$b1_id" "$key"
+image 26.12.0-beta.2 "$b2_id" "$key"
+image 26.12.1-beta.1 "$n1_id" "$key"
+
+# GitHub's releases JSON as the API prints it (nested objects, text with commas and quotes, a body that
+# mentions the keys). releases "TAG:pre|rel" ...: newest first, as the API lists them.
+releases() {
+    printf '['
+    sep=
+    for r in "$@"; do
+        printf '%s\n  {\n    "url": "https://api.github.com/repos/svin24/melissa/releases/1",\n' "$sep"
+        printf '    "author": {\n      "login": "someone",\n      "type": "User"\n    },\n'
+        printf '    "tag_name": "%s",\n    "target_commitish": "master",\n    "name": "%s",\n' "${r%%:*}" "${r%%:*}"
+        printf '    "draft": false,\n    "prerelease": %s,\n' "$([ "${r##*:}" = pre ] && echo true || echo false)"
+        printf '    "assets": [\n      {\n        "name": "a",\n        "uploader": { "login": "x" }\n      }\n    ],\n'
+        printf '    "body": "Notes, with \\"tag_name\\": \\"v99.12.9\\", \\"prerelease\\": true and more"\n  }'
+        sep=,
+    done
+    printf '\n]\n'
+}
 
 # --- the pinned key ----------------------------------------------------------------------------
 eq "key: get.sh pins melissa-signing.pub (trust.sh's key)" "$(cat "$key")" "$MELISSA_KEY"
@@ -253,12 +286,117 @@ EOF
 eq "main: wrong signature: the image was never opened" no "$(yes_no grep -qE '^(create|cp) ' "$FAKE_LOG")"
 eq "main: wrong signature: temporary directory removed" "" "$(ls -A "$t/tmp")"
 
-# A channel without releases.
+# --- beta and stable are GitHub releases ---------------------------------------------------------
+# The newest of each kind, by version (not by list order); beta follows stable.
+rv() { releases "$@" | release_version "$ch"; }
+ch=stable
+eq "releases: stable is the newest release, not a pre-release" 26.12.0 "$(rv v26.12.1-beta.1:pre v26.12.0:rel v26.12.0-beta.2:pre v26.11.3:rel)"
+eq "releases: stable ignores pre-releases only" "" "$(rv v26.12.1-beta.1:pre v26.12.0-beta.2:pre)"
+eq "releases: stable by version, not list order" 26.12.1 "$(rv v26.12.0:rel v26.12.1:rel v26.11.9:rel)"
+eq "releases: 26.12.10 is newer than 26.12.9" 26.12.10 "$(rv v26.12.9:rel v26.12.10:rel)"
+ch=beta
+eq "releases: beta is the newest pre-release when it is ahead" 26.12.1-beta.1 "$(rv v26.12.1-beta.1:pre v26.12.0:rel v26.12.0-beta.2:pre)"
+eq "releases: beta follows a stable that is newer" 26.12.0 "$(rv v26.12.0:rel v26.12.0-beta.2:pre v26.12.0-beta.1:pre)"
+eq "releases: beta.10 is newer than beta.9" 26.12.0-beta.10 "$(rv v26.12.0-beta.9:pre v26.12.0-beta.10:pre)"
+eq "releases: beta with only pre-releases" 26.12.0-beta.2 "$(rv v26.12.0-beta.1:pre v26.12.0-beta.2:pre)"
+eq "releases: beta with only releases" 26.11.0 "$(rv v26.11.0:rel)"
+eq "releases: none" "" "$(rv)"
+eq "releases: tags of the wrong form are ignored" 26.12.0 "$(rv v99.13.0:rel v26.12.0-edge.5:pre latest:rel v27.1.0:rel v26.12.0:rel nightly:pre)"
+eq "releases: a pre-release of a stable-looking tag is ignored" "" "$(rv v26.12.0:pre)"
+eq "releases: a release with a beta tag is ignored" "" "$(rv v26.12.0-beta.1:rel)"
+eq "releases: text in a body is not a release" "" "$(printf '[{"tag_name": "v26.12.0", "body": "x, \\"prerelease\\": false"}]' | release_version beta)"
+eq "releases: one-line JSON works too" 26.12.0 "$(printf '[{"tag_name":"v26.12.0","draft":false,"prerelease":false}]' | release_version beta)"
+
+rel=$t/releases.json
+FAKE_RELEASES=$rel; export FAKE_RELEASES
+# A beta device: pre-release 26.12.1-beta.1 is the newest (a tag v26.12.2-beta.1 without a Release
+# is not in the list, so it is ignored).
+releases v26.12.1-beta.1:pre v26.12.0:rel v26.12.0-beta.2:pre v26.12.0-beta.1:pre > "$rel"
+: > "$FAKE_LOG"
+out=$(CHANNEL=beta run_main)
+eq "main beta: exit 0" 0 "$?"
+has "main beta: asks the releases API, unauthenticated" "curl -sS --max-time 30 -H Accept: application/vnd.github+json -o $t/tmp/melissa-get." "$(cat "$FAKE_LOG")"
+has "main beta: ...at the public URL" "https://api.github.com/repos/svin24/melissa/releases?per_page=100" "$(cat "$FAKE_LOG")"
+has "main beta: names the pre-release" "beta is 26.12.1-beta.1" "$out"
+has "main beta: installs that release's image" "ran install.sh of $n1_id" "$out"
+has "main beta: install.sh still follows the beta name" "env=CHANNEL:beta IMAGE: " "$out"
+has "main beta: the pull was of the version's tag" "pull --signature-policy $t/tmp/melissa-get." "$(cat "$FAKE_LOG")"
+has "main beta: ...ghcr.io/svin24/melissa:26.12.1-beta.1" "ghcr.io/svin24/melissa:26.12.1-beta.1" "$(grep '^pull' "$FAKE_LOG")"
+eq "main beta: the name beta is on that image" "$n1_id" "$(cat "$FAKE_LOCAL/beta")"
+rm -f "$FAKE_LOCAL"/*
+# Beta follows stable: the release is newer than the newest pre-release.
+releases v26.12.1:rel v26.12.1-beta.2:pre v26.12.0:rel > "$rel"
+image 26.12.1 8888888888888888888888888888888888888888888888888888888888888888 "$key"
+out=$(CHANNEL=beta run_main)
+has "main beta follows stable: names the release" "beta is 26.12.1" "$out"
+has "main beta follows stable: its image" "ran install.sh of 8888888888888888888888888888888888888888888888888888888888888888" "$out"
+rm -f "$FAKE_LOCAL"/*
+# Stable ignores the newer pre-release.
+releases v26.12.1-beta.1:pre v26.12.0:rel v26.12.0-beta.2:pre > "$rel"
 : > "$FAKE_LOG"
 out=$(CHANNEL=stable run_main)
-eq "main: no stable release: exit 1" 1 "$?"
-has "main: no stable release: says so" "there are no releases on the stable channel yet" "$out"
-eq "main: no stable release: nothing opened" no "$(yes_no grep -qE '^(create|cp) ' "$FAKE_LOG")"
+eq "main stable: exit 0" 0 "$?"
+has "main stable: names the release" "stable is 26.12.0" "$out"
+has "main stable: its image" "ran install.sh of 2222222222222222222222222222222222222222222222222222222222222222" "$out"
+eq "main stable: nothing of the pre-release pulled" no "$(yes_no grep -q 'beta' <<EOF
+$(grep '^pull' "$FAKE_LOG")
+EOF
+)"
+rm -f "$FAKE_LOCAL"/*
+# A recorded beta install, no CHANNEL: the channel is looked up again.
+echo 'IMAGE=ghcr.io/svin24/melissa:beta' > "$STATE/install.env"
+releases v26.12.0-beta.2:pre v26.12.0-beta.1:pre > "$rel"
+out=$(run_main)
+has "main: a recorded beta image follows the releases" "beta is 26.12.0-beta.2" "$out"
+rm -f "$STATE/install.env" "$FAKE_LOCAL"/*
+# edge and IMAGE never ask GitHub.
+: > "$FAKE_LOG"
+CHANNEL=edge run_main >/dev/null
+IMAGE=ghcr.io/svin24/melissa:26.12.0 run_main >/dev/null
+eq "main: edge and IMAGE do not ask GitHub" no "$(yes_no grep -q '^curl' "$FAKE_LOG")"
+rm -f "$FAKE_LOCAL"/*
+
+# No releases at all, or none of the kind: stops, nothing opened.
+for ch in stable beta; do
+    echo '[]' > "$rel"
+    : > "$FAKE_LOG"
+    out=$(CHANNEL=$ch run_main)
+    eq "main $ch: no releases: exit 1" 1 "$?"
+    has "main $ch: no releases: says so" "there are no releases on the $ch channel yet" "$out"
+    eq "main $ch: no releases: nothing pulled or opened" "" "$(grep -E '^(pull|create|cp) ' "$FAKE_LOG")"
+done
+releases v26.12.0-beta.1:pre > "$rel"
+out=$(CHANNEL=stable run_main)
+eq "main stable: only pre-releases: exit 1" 1 "$?"
+has "main stable: only pre-releases: says so" "there are no releases on the stable channel yet" "$out"
+# A release whose image is not published.
+releases v26.12.5:rel > "$rel"
+out=$(CHANNEL=stable run_main)
+eq "main stable: release without an image: exit 1" 1 "$?"
+has "main stable: ...says so" "ghcr.io/svin24/melissa:26.12.5 is not in the registry" "$out"
+
+# The API failing: rate limit, other HTTP errors, no network. Never a guess, nothing pulled.
+releases v26.12.0:rel > "$rel"
+for status in 403 429; do
+    : > "$FAKE_LOG"
+    out=$(FAKE_HTTP=$status; export FAKE_HTTP; CHANNEL=stable run_main)
+    eq "api $status: exit 1" 1 "$?"
+    has "api $status: says the limit is used up" "limit for anonymous requests is used up" "$out"
+    has "api $status: offers IMAGE or edge" "IMAGE=ghcr.io/svin24/melissa:<version> (or CHANNEL=edge)" "$out"
+    eq "api $status: nothing pulled" "" "$(grep '^pull' "$FAKE_LOG")"
+done
+out=$(FAKE_HTTP=500; export FAKE_HTTP; CHANNEL=beta run_main)
+eq "api 500: exit 1" 1 "$?"
+has "api 500: says so" "could not read Melissa's releases from GitHub (HTTP 500)" "$out"
+: > "$FAKE_LOG"
+out=$(FAKE_CURL_FAIL=yes; export FAKE_CURL_FAIL; CHANNEL=beta run_main)
+eq "api unreachable: exit 1" 1 "$?"
+has "api unreachable: says so" "could not read Melissa's releases from GitHub (HTTP 000)" "$out"
+has "api unreachable: curl's own reason is shown" "Could not resolve host" "$out"
+eq "api unreachable: nothing pulled" "" "$(grep '^pull' "$FAKE_LOG")"
+eq "main: temporary directory removed after these" "" "$(ls -A "$t/tmp")"
+unset FAKE_RELEASES
+rm -f "$FAKE_LOCAL"/*
 
 out=$(FAKE_UID=1000; export FAKE_UID; : > "$FAKE_LOG"; run_main)
 eq "main: not root: exit 1" 1 "$?"

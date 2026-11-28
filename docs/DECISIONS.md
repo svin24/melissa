@@ -2243,6 +2243,19 @@ everywhere modern hardware is"); nothing else. Why: "modern Linux devices with m
   code compares the numbers). Alternatives: `YY.M.N` (strict SemVer, not Ubuntu's look), an edge date-time
   instead of a count (depends on commit clocks), rewriting `Cargo.toml` per release (more churn, no gain).
   Nothing is tagged or released by this; the first beta is the owner's call. Open items: PLAN question 116.
+  **Decided later the same day (owner: "betas and stable releases will be tagged as GitHub releases, with
+  stable ones being releases and betas being pre-releases"):** every `v*` tag gets a GitHub Release once its
+  image is published and verified: stable `vYY.MM.N` a normal release, `vYY.MM.N-beta.K` a pre-release, with
+  generated notes, created by CI (a `release` job after `publish` and `verify`, `gh` with GITHUB_TOKEN, the
+  only job with `contents: write`). The owner only pushes the tag and approves the `stable` environment.
+  A stable tag also moves `:beta` (beta follows stable, PLAN 116a), so beta devices never sit on an older
+  beta than the stable. get.sh (CHANNEL=beta or stable) reads GitHub's public releases API
+  (unauthenticated; its rate limit stops it with a message instead of a guess): stable is the newest
+  release that is not a pre-release; beta is the newer of the newest pre-release and the newest release;
+  tags without a GitHub Release are ignored; it pulls that version's image tag and names it `:beta` or
+  `:stable` locally. Why the API and not the releases atom feed: the feed does not say whether an entry is a
+  pre-release. install.sh and the host helper's `channels` check still use the `:beta` and `:stable` image
+  tags (see PLAN 116).
 - **2026-11-28 — Home network HTTPS (phase 2), app links by name, and the LAN ports 7380–7383 (owner).**
   Settings → Tailscale becomes Settings → Remote access: a Home network card ("Open Melissa on your home
   network", turned on with the password) above a Tailscale card (its page, one level down). On: Melissa
