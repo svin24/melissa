@@ -767,6 +767,9 @@ struct StreamState {
     cluster: tokio::sync::watch::Receiver<u64>,
     /// Wakes when Needs attention changed (the status item, agents signed out).
     attention: tokio::sync::watch::Receiver<u64>,
+    /// Who is looking: every event is worked out as them, and the stream ends when their
+    /// session or role no longer allows it.
+    viewer: crate::auth::ViewerScope,
 }
 
 /// What woke a stream.
@@ -1085,6 +1088,7 @@ fn stream(
     let cluster = ui.cluster.changes();
     let attention = ui.settings.attention().changes();
     let state = StreamState {
+        viewer: crate::auth::viewer_scope(),
         attention,
         settings,
         details,
@@ -1107,140 +1111,153 @@ fn stream(
         side,
         earlier,
     };
-    let events = futures::stream::unfold(state, |mut st| async move {
-        if st.reload {
-            if st.cursor == u64::MAX {
-                return None;
+    // Each event is worked out as the viewer: the request's sign-in scope ends when the
+    // response starts, and what the sidebar, the cards and the menus show depends on it.
+    let events = futures::stream::unfold(state, |st| {
+        let viewer = st.viewer.clone();
+        async move { viewer.run(next_event(st)).await }
+    });
+    Sse::new(events).keep_alive(KeepAlive::default())
+}
+
+/// The stream's next event (None: it ends).
+async fn next_event(mut st: StreamState) -> Option<(Result<Event, Infallible>, StreamState)> {
+    if st.reload {
+        if st.cursor == u64::MAX {
+            return None;
+        }
+        st.cursor = u64::MAX;
+        return Some((Ok(Event::default().event("reload").data("")), st));
+    }
+    loop {
+        // The log first: chat events that came with a roster change go out with it.
+        let lead_log = st.lead_log.clone();
+        let lead_cursor = st.lead_cursor;
+        let lead_wait = async move {
+            match lead_log {
+                Some(l) => {
+                    l.wait_since(lead_cursor, 1, STREAM_WAIT).await;
+                }
+                None => std::future::pending::<()>().await,
             }
+        };
+        let woke = tokio::select! {
+            biased;
+            page = st.log.wait_since(st.cursor, 200, STREAM_WAIT) => Woke::Log(page),
+            () = changed(&mut st.roster) => Woke::Other,
+            () = changed(&mut st.settings) => Woke::Settings,
+            () = changed(&mut st.cluster) => Woke::Other,
+            () = changed(&mut st.attention) => Woke::Other,
+            () = lead_wait => Woke::Other,
+        };
+        // Signed out, removed, or no longer allowed this chat (made a member): the
+        // stream ends; a reconnect meets the sign-in gate again.
+        if !st.viewer.still_allowed() {
+            return None;
+        }
+        if let Some(l) = &st.lead_log {
+            // A helper's chat: Melissa may have handed an app over or deleted a helper.
+            let seen = l.since(st.lead_cursor, EventLog::CAPACITY);
+            if seen.events.iter().any(|r| moves_apps(&r.event)) {
+                st.ui.cluster.refresh_soon();
+            }
+            st.lead_cursor = seen.next.max(st.lead_cursor);
+        }
+        if matches!(woke, Woke::Settings) {
+            // A helper renamed: the services list says who looks after what.
+            st.ui.cluster.refresh_soon();
+        }
+        let page = match woke {
+            Woke::Log(page) if !page.events.is_empty() => page,
+            // The helpers changed, Melissa's chat moved on (approvals, jobs), or it was
+            // quiet (a helper's status may still have changed by turns in its own chat).
+            _ => {
+                let side = st.side_now().await;
+                let mut html = st.roster_update(side);
+                if let Some(h) = st.head_change() {
+                    html.push_str(&oob_inner(CHAT_STATUS_ID, status_pill(h)).into_string());
+                }
+                html.push_str(&st.look_change());
+                html.push_str(&st.details_change().await);
+                if html.is_empty() {
+                    continue;
+                }
+                return Some((Ok(st.event(html)), st));
+            }
+        };
+        if page.events.iter().any(|r| moves_apps(&r.event)) {
+            st.ui.cluster.refresh_soon();
+        }
+        let details = page.events.iter().any(|r| touches_details(&r.event));
+        let mut changes = Vec::new();
+        for rec in &page.events {
+            changes.extend(st.feed.apply(rec, &st.ui));
+        }
+        st.cursor = page.next;
+        if changes.contains(&Change::Reset) {
+            // A new chat (only in logs from before one chat per agent): start over.
+            st.reload = true;
             st.cursor = u64::MAX;
             return Some((Ok(Event::default().event("reload").data("")), st));
         }
-        loop {
-            // The log first: chat events that came with a roster change go out with it.
-            let lead_log = st.lead_log.clone();
-            let lead_cursor = st.lead_cursor;
-            let lead_wait = async move {
-                match lead_log {
-                    Some(l) => {
-                        l.wait_since(lead_cursor, 1, STREAM_WAIT).await;
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            let woke = tokio::select! {
-                biased;
-                page = st.log.wait_since(st.cursor, 200, STREAM_WAIT) => Woke::Log(page),
-                () = changed(&mut st.roster) => Woke::Other,
-                () = changed(&mut st.settings) => Woke::Settings,
-                () = changed(&mut st.cluster) => Woke::Other,
-                () = changed(&mut st.attention) => Woke::Other,
-                () = lead_wait => Woke::Other,
-            };
-            if let Some(l) = &st.lead_log {
-                // A helper's chat: Melissa may have handed an app over or deleted a helper.
-                let seen = l.since(st.lead_cursor, EventLog::CAPACITY);
-                if seen.events.iter().any(|r| moves_apps(&r.event)) {
-                    st.ui.cluster.refresh_soon();
-                }
-                st.lead_cursor = seen.next.max(st.lead_cursor);
-            }
-            if matches!(woke, Woke::Settings) {
-                // A helper renamed: the services list says who looks after what.
-                st.ui.cluster.refresh_soon();
-            }
-            let page = match woke {
-                Woke::Log(page) if !page.events.is_empty() => page,
-                // The helpers changed, Melissa's chat moved on (approvals, jobs), or it was
-                // quiet (a helper's status may still have changed by turns in its own chat).
-                _ => {
-                    let side = st.side_now().await;
-                    let mut html = st.roster_update(side);
-                    if let Some(h) = st.head_change() {
-                        html.push_str(&oob_inner(CHAT_STATUS_ID, status_pill(h)).into_string());
-                    }
-                    html.push_str(&st.look_change());
-                    html.push_str(&st.details_change().await);
-                    if html.is_empty() {
-                        continue;
-                    }
-                    return Some((Ok(st.event(html)), st));
-                }
-            };
-            if page.events.iter().any(|r| moves_apps(&r.event)) {
-                st.ui.cluster.refresh_soon();
-            }
-            let details = page.events.iter().any(|r| touches_details(&r.event));
-            let mut changes = Vec::new();
-            for rec in &page.events {
-                changes.extend(st.feed.apply(rec, &st.ui));
-            }
-            st.cursor = page.next;
-            if changes.contains(&Change::Reset) {
-                // A new chat (only in logs from before one chat per agent): start over.
-                st.reload = true;
-                st.cursor = u64::MAX;
-                return Some((Ok(Event::default().event("reload").data("")), st));
-            }
-            // Text pieces alone don't move anyone in the sidebar.
-            let moved = changes
-                .iter()
-                .any(|c| matches!(c, Change::Status | Change::Waiting | Change::Added(_)));
-            let roster = if moved {
-                let side = st.side_now().await;
-                st.roster_update(side)
-            } else {
-                String::new()
-            };
-            let head = if moved { st.head_change() } else { None };
-            let backend = st.ui.backend(st.who(), &st.feed);
-            let picker = changes
-                .contains(&Change::Status)
-                .then(|| st.ui.picker(st.who(), None))
-                .flatten();
-            let links = st.ui.file_links(st.who());
-            let panel = if changes.contains(&Change::Files) && st.view == View::Chat {
-                let ui = st.ui.clone();
-                let owner = crate::files::owner_of(st.who());
-                tokio::task::spawn_blocking(move || ui.panel_of_owner(&owner))
-                    .await
-                    .ok()
-            } else {
-                None
-            };
-            let files = panel.as_ref().map(|p| p.view());
-            let agent_view = st.agent.as_ref().and_then(|id| st.ui.agent(id));
-            let lead_name = st.ui.lead.agents().lead_name();
-            let x = EntryCtx {
-                links: &links,
-                speaker: speaker_of(agent_view.as_ref(), &lead_name),
-                clock: st.feed.clock(),
-                threads: st.owner.then_some(st.who()),
-                unread: None,
-            };
-            let mut html = pages::stream_update(
-                &st.feed,
-                &changes,
-                st.view,
-                st.who(),
-                &pages::StreamExtras {
-                    backend: backend.as_deref(),
-                    picker: picker.as_ref(),
-                    entry: &x,
-                    files: files.as_ref(),
-                    status: head,
-                },
-            );
-            html.push_str(&roster);
-            if details {
-                html.push_str(&st.details_change().await);
-            }
-            if html.is_empty() {
-                continue;
-            }
-            return Some((Ok(st.event(html)), st));
+        // Text pieces alone don't move anyone in the sidebar.
+        let moved = changes
+            .iter()
+            .any(|c| matches!(c, Change::Status | Change::Waiting | Change::Added(_)));
+        let roster = if moved {
+            let side = st.side_now().await;
+            st.roster_update(side)
+        } else {
+            String::new()
+        };
+        let head = if moved { st.head_change() } else { None };
+        let backend = st.ui.backend(st.who(), &st.feed);
+        let picker = changes
+            .contains(&Change::Status)
+            .then(|| st.ui.picker(st.who(), None))
+            .flatten();
+        let links = st.ui.file_links(st.who());
+        let panel = if changes.contains(&Change::Files) && st.view == View::Chat {
+            let ui = st.ui.clone();
+            let owner = crate::files::owner_of(st.who());
+            tokio::task::spawn_blocking(move || ui.panel_of_owner(&owner))
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let files = panel.as_ref().map(|p| p.view());
+        let agent_view = st.agent.as_ref().and_then(|id| st.ui.agent(id));
+        let lead_name = st.ui.lead.agents().lead_name();
+        let x = EntryCtx {
+            links: &links,
+            speaker: speaker_of(agent_view.as_ref(), &lead_name),
+            clock: st.feed.clock(),
+            threads: st.owner.then_some(st.who()),
+            unread: None,
+        };
+        let mut html = pages::stream_update(
+            &st.feed,
+            &changes,
+            st.view,
+            st.who(),
+            &pages::StreamExtras {
+                backend: backend.as_deref(),
+                picker: picker.as_ref(),
+                entry: &x,
+                files: files.as_ref(),
+                status: head,
+            },
+        );
+        html.push_str(&roster);
+        if details {
+            html.push_str(&st.details_change().await);
         }
-    });
-    Sse::new(events).keep_alive(KeepAlive::default())
+        if html.is_empty() {
+            continue;
+        }
+        return Some((Ok(st.event(html)), st));
+    }
 }
 
 /// Largest message request body: the files' limit plus room for the text and the form's

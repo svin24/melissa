@@ -96,6 +96,30 @@ async fn each_role_reaches_exactly_its_routes() {
             "/ui/apps/nextcloud/network/internet".into(),
             managers,
         ),
+        // Updates: the owner's and admins'.
+        ("GET", "/settings/updates".into(), managers),
+        ("POST", "/ui/settings/updates/apply".into(), managers),
+        ("POST", "/ui/settings/updates/rollback".into(), managers),
+        // Help: everyone reads it; Check again (and the diagnostics) are the owner's.
+        ("GET", "/settings/help".into(), all),
+        ("GET", "/ui/settings/help".into(), all),
+        // Backups and restoring: the owner's alone, not admins' (2026-11-28 review).
+        ("GET", "/settings/backups".into(), owner),
+        ("GET", "/ui/settings/backups".into(), owner),
+        ("POST", "/ui/settings/backups/run".into(), owner),
+        ("POST", "/ui/settings/backups/restore".into(), owner),
+        ("POST", "/ui/settings/backups/restore-all".into(), owner),
+        ("POST", "/ui/settings/backups/reinstall".into(), owner),
+        ("POST", "/ui/settings/backups/recovery-key".into(), owner),
+        (
+            "POST",
+            "/ui/settings/backups/recovery-key/reveal".into(),
+            owner,
+        ),
+        ("GET", "/setup/restore".into(), owner),
+        ("GET", "/ui/setup/restore".into(), owner),
+        ("POST", "/ui/setup/restore/key".into(), owner),
+        ("POST", "/ui/setup/restore/start".into(), owner),
         // Resetting the device: the owner's alone.
         ("GET", "/settings/reset".into(), owner),
         ("POST", "/api/settings/reset".into(), &[]),
@@ -108,14 +132,30 @@ async fn each_role_reaches_exactly_its_routes() {
             }
             let got = status(&b, session(&b, who), method, uri).await;
             if may.contains(&who) {
+                // Let through (401 here is "your password again", not a refusal).
                 assert!(
-                    got != StatusCode::FORBIDDEN && got != StatusCode::UNAUTHORIZED,
+                    got != StatusCode::FORBIDDEN,
                     "{who:?} {method} {uri}: {got}"
                 );
             } else {
                 assert_eq!(got, StatusCode::FORBIDDEN, "{who:?} {method} {uri}");
             }
         }
+    }
+    // Help: an admin reads the topics, never the diagnostics or the owner's checks.
+    let req = as_(&b.admin, "GET", "/settings/help")
+        .body(Body::empty())
+        .unwrap();
+    let (_, _, page) = send(&b.app, req).await;
+    assert!(!page.contains("Copy diagnostics"), "{page}");
+    // The gate marks restoring owner-only (the handlers check `owner_only()` again).
+    for uri in [
+        "/ui/settings/backups/restore",
+        "/ui/settings/backups/restore-all",
+        "/ui/settings/backups/reinstall",
+        "/ui/settings/backups/recovery-key",
+    ] {
+        assert!(crate::auth::need(uri) == crate::auth::Need::Owner, "{uri}");
     }
     // Approve: never a member, not even with the request in front of them.
     let got = status(
@@ -136,6 +176,122 @@ async fn each_role_reaches_exactly_its_routes() {
     .await;
     assert_eq!(got, StatusCode::OK);
     assert!(b.lead.confirmations().get(c.id).is_none());
+}
+
+/// A member's chat stream (`/ui/agents/<theirs>/stream`), opened where the page ends.
+async fn member_stream(b: &TestBox) -> (Body, String) {
+    let bob = b.member.view.person.id.clone();
+    let mine = b.lead.agents().personal_chat(&bob).unwrap().id;
+    let log = b.lead.agents().events_of(&mine).unwrap();
+    let uri = format!(
+        "/ui/agents/{mine}/stream?since={}&epoch={}",
+        log.last_seq(),
+        log.epoch()
+    );
+    let res = b
+        .app
+        .clone()
+        .oneshot(as_(&b.member, "GET", &uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    (res.into_body(), mine)
+}
+
+/// The next SSE frame within 5 s (None: the stream ended).
+async fn frame(body: &mut Body) -> Option<String> {
+    let f = tokio::time::timeout(Duration::from_secs(5), body.frame())
+        .await
+        .expect("an SSE frame (or the end) within 5 s")?
+        .unwrap();
+    Some(String::from_utf8_lossy(&f.into_data().unwrap()).into_owned())
+}
+
+/// Every event of a member's stream is worked out as the member, also after the request that
+/// opened it is over: the sidebar never turns into the owner's (2026-11-28 review).
+#[tokio::test]
+async fn a_members_stream_shows_their_sidebar_past_the_first_event() {
+    let b = TestBox::new();
+    let (mut body, mine) = member_stream(&b).await;
+    // The owner's helper: the roster changes for everyone's streams.
+    b.lead
+        .agents()
+        .registry()
+        .create("Ledger", "stuck", None, "lead")
+        .unwrap();
+    // Then a message in bob's own chat: an event the member's stream must send.
+    let log = b.lead.agents().events_of(&mine).unwrap();
+    log.push(LeadEvent::UserMessage {
+        owner_msg: None,
+        turn: 1,
+        text: "Hello from bob".into(),
+        attachments: vec![],
+        scheduled: None,
+    });
+    let mut all = String::new();
+    while !all.contains("Hello from bob") {
+        all.push_str(&frame(&mut body).await.expect("stream still open"));
+    }
+    for leak in ["Ledger", "Lead agent", "Needs attention"] {
+        assert!(!all.contains(leak), "{leak} in a member's stream: {all}");
+    }
+}
+
+/// A stream ends when its viewer no longer may see it: signed out, or made a member.
+#[tokio::test]
+async fn streams_end_when_the_session_or_role_goes() {
+    let b = TestBox::new();
+    // Signed out: bob's chat stream ends at its next wake.
+    let (mut body, mine) = member_stream(&b).await;
+    b.auth.sign_out(&b.member.token, "test");
+    let log = b.lead.agents().events_of(&mine).unwrap();
+    log.push(LeadEvent::UserMessage {
+        owner_msg: None,
+        turn: 1,
+        text: "after sign-out".into(),
+        attachments: vec![],
+        scheduled: None,
+    });
+    let mut seen = String::new();
+    while let Some(f) = frame(&mut body).await {
+        seen.push_str(&f);
+    }
+    assert!(!seen.contains("after sign-out"), "{seen}");
+    // Made a member: an admin's stream of Melissa's chat ends.
+    let (since, epoch) = (b.lead.events().last_seq(), b.lead.events().epoch());
+    let res = b
+        .app
+        .clone()
+        .oneshot(
+            as_(
+                &b.admin,
+                "GET",
+                &format!("/ui/stream?since={since}&epoch={epoch}"),
+            )
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let mut body = res.into_body();
+    let cy = b.admin.view.person.id.clone();
+    let ana = b.owner.view.person.id.clone();
+    b.auth
+        .set_role(&cy, melissa_auth::Role::Member, &ana, "test")
+        .unwrap();
+    b.lead.events().push(LeadEvent::UserMessage {
+        owner_msg: None,
+        turn: 1,
+        text: "for managers".into(),
+        attachments: vec![],
+        scheduled: None,
+    });
+    let mut seen = String::new();
+    while let Some(f) = frame(&mut body).await {
+        seen.push_str(&f);
+    }
+    assert!(!seen.contains("for managers"), "{seen}");
 }
 
 /// Roles: the owner and admins give them, the password is asked again (People is

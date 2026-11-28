@@ -78,6 +78,35 @@ struct HostLocal;
 struct Current {
     csrf: Option<String>,
     person: Option<Person>,
+    /// Is the request's session still there, and does its person's role still allow the
+    /// path? None: nothing to check (the host socket, public pages, tests without the gate).
+    alive: Option<Alive>,
+}
+
+type Alive = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The signed-in viewer of a request, kept for work that outlives the request's own scope
+/// (a stream's later events): [`ViewerScope::run`] renders as that viewer again, and
+/// [`ViewerScope::still_allowed`] says whether they may still see it.
+#[derive(Clone, Default)]
+pub(crate) struct ViewerScope(Current);
+
+/// The viewer of the request being handled.
+pub(crate) fn viewer_scope() -> ViewerScope {
+    ViewerScope(CURRENT.try_with(Clone::clone).unwrap_or_default())
+}
+
+impl ViewerScope {
+    /// Run `f` as this viewer ([`signed_in`] and [`csrf_token`] answer as in the request).
+    pub(crate) async fn run<F: std::future::Future>(&self, f: F) -> F::Output {
+        CURRENT.scope(self.0.clone(), f).await
+    }
+
+    /// Still signed in (the session not signed out, expired or removed) with a role that
+    /// allows the request's path (a person made a member, or removed, loses it at once).
+    pub(crate) fn still_allowed(&self) -> bool {
+        self.0.alive.as_ref().is_none_or(|alive| alive())
+    }
 }
 
 tokio::task_local! {
@@ -526,6 +555,7 @@ pub(crate) async fn layer(State(gate): State<Gate>, req: Request, next: Next) ->
                 reauth_fresh: true,
             },
             None,
+            None,
             "host",
             req,
             next,
@@ -553,6 +583,7 @@ pub(crate) async fn layer(State(gate): State<Gate>, req: Request, next: Next) ->
             Some(v) => Current {
                 csrf: Some(v.csrf),
                 person: Some(v.person),
+                alive: None,
             },
             None => Current::default(),
         };
@@ -616,6 +647,22 @@ pub(crate) async fn layer(State(gate): State<Gate>, req: Request, next: Next) ->
 
     let name = view.person.username.clone();
     let csrf = view.csrf.clone();
+    // Checked again by work that outlives the request (a stream's later events).
+    let alive: Alive = {
+        let gate = gate.clone();
+        let token = session_cookie(req.headers());
+        let method = req.method().clone();
+        let path = path.clone();
+        let id = view.person.id.clone();
+        std::sync::Arc::new(move || {
+            token
+                .as_deref()
+                .and_then(|t| gate.auth.session(t))
+                .is_some_and(|v| {
+                    v.person.id == id && allowed(&gate, &v.person, &method, &path, need).is_ok()
+                })
+        })
+    };
     let res = run_as(
         Viewer {
             person: view.person.clone(),
@@ -623,6 +670,7 @@ pub(crate) async fn layer(State(gate): State<Gate>, req: Request, next: Next) ->
             reauth_fresh: view.reauth_fresh,
         },
         Some(csrf),
+        Some(alive),
         &name,
         req,
         next,
@@ -697,6 +745,7 @@ async fn keep_action(req: Request) -> Result<(Request, Option<pending::Action>),
 async fn run_as(
     viewer: Viewer,
     csrf: Option<String>,
+    alive: Option<Alive>,
     audit_name: &str,
     mut req: Request,
     next: Next,
@@ -704,6 +753,7 @@ async fn run_as(
     let current = Current {
         csrf,
         person: Some(viewer.person.clone()),
+        alive,
     };
     let id = viewer.person.id.clone();
     let owner = viewer.person.is_owner();
