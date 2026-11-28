@@ -866,8 +866,30 @@ impl crate::ui::Ui {
     }
 
     /// Tell the owner's devices (Web Push, where they turned it on).
+    /// The title and the sentence only (lock screens show them); a click opens the item's
+    /// page (its action's), else Needs attention.
     async fn notify(&self, items: &[Item]) {
-        let _ = items;
+        let Some(push) = self.settings.push() else {
+            return;
+        };
+        let owners: Vec<String> = self
+            .auth
+            .people()
+            .into_iter()
+            .filter(|p| p.is_owner())
+            .map(|p| p.id)
+            .collect();
+        if owners.is_empty() {
+            return;
+        }
+        for i in items {
+            let url = i
+                .action
+                .as_ref()
+                .map_or(crate::components::ATTENTION_URL, |(_, href)| href.as_str());
+            let notice = melissa_push::Notice::new(&i.title, &i.body, url, &i.key);
+            push.notify(&owners, &notice).await;
+        }
     }
 }
 

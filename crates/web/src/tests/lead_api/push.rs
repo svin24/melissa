@@ -201,6 +201,50 @@ async fn push_calls_need_a_session_and_this_site() {
 }
 
 #[tokio::test]
+async fn a_new_needs_attention_item_goes_to_the_owners_browsers_once() {
+    let (service, fake, dir) = push("attention");
+    let auth = crate::auth::Auth::in_memory().with_cost(melissa_auth::Cost::Test);
+    let (code, _) = auth.setup_code().unwrap().unwrap();
+    let owner = auth
+        .claim(&code, "ana", "owner-password", "test", "Test")
+        .unwrap();
+    let sub: melissa_push::Subscription = serde_json::from_value(subscription(FCM)).unwrap();
+    service
+        .subscribe(&owner.view.person.id, sub, "Firefox on Linux")
+        .unwrap();
+    let settings = Settings::detached_with_push(service);
+    let (_, mcp, lead) = lead_parts(None, false);
+    let ui = crate::ui::Ui::new(
+        lead.clone(),
+        crate::state::ClusterCache::new(mcp, Some(lead)),
+        settings.clone(),
+    )
+    .with_auth(auth);
+    settings.attention().install_refused(
+        &crate::attention::InstallRefused {
+            app: "nextcloud".into(),
+            needed: 20 << 30,
+            free: 12 << 30,
+            total: 466 << 30,
+            drive: None,
+        },
+        crate::attention::now_secs(),
+    );
+    ui.check_attention().await;
+    {
+        let sent = fake.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].endpoint, FCM);
+        // Encrypted for the browser: the words aren't on the wire in the clear.
+        assert!(!String::from_utf8_lossy(&sent[0].body).contains("Nextcloud"));
+    }
+    // The next check: nothing new, nothing sent.
+    ui.check_attention().await;
+    assert_eq!(fake.sent.lock().unwrap().len(), 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
 async fn without_web_push_the_row_says_so() {
     let b = TestBox::new();
     let req = as_(&b.member, "GET", "/settings/account")
