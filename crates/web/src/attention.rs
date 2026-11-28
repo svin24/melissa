@@ -188,8 +188,6 @@ struct Saved {
     resolved: Vec<Resolved>,
     /// Things that happened and aren't in any status file (an install refused for space).
     events: Vec<Item>,
-    /// The last check (unix seconds).
-    checked: u64,
     /// Backends Melissa has seen signed in: only those "need signing in again" (a provider
     /// never signed in is first-run setup's business, not an alert).
     signed_in: BTreeSet<String>,
@@ -201,7 +199,16 @@ struct State {
     signed_out: BTreeSet<String>,
     /// The file is a newer Melissa's: read, never written.
     read_only: bool,
+    /// The last check (unix seconds; not kept: the file is written only when what it holds
+    /// changes, not every minute).
+    checked: u64,
+    /// When a check last saved (for [`NOTIFIED_SAVE_SECS`]).
+    saved_at: u64,
 }
+
+/// An unchanged file is still saved this often while items stay open, so the times they were
+/// last seen survive a restart (no repeat notification for them).
+const NOTIFIED_SAVE_SECS: u64 = 3600;
 
 struct Inner {
     file: Option<PathBuf>,
@@ -253,6 +260,8 @@ impl Attention {
                     saved,
                     signed_out: BTreeSet::new(),
                     read_only,
+                    checked: 0,
+                    saved_at: 0,
                 }),
                 changes: tokio::sync::watch::Sender::new(0),
                 watch,
@@ -306,7 +315,7 @@ impl Attention {
 
     /// When Melissa last looked (None: not yet).
     pub(crate) fn checked(&self) -> Option<u64> {
-        Some(self.state().saved.checked).filter(|c| *c > 0)
+        Some(self.state().checked).filter(|c| *c > 0)
     }
 
     /// Remember the backends seen signed in now; returns every backend ever seen signed in.
@@ -367,7 +376,11 @@ impl Attention {
         let item = Item {
             key: format!("install:{}:{now}", refusal.app),
             severity: Severity::Warn,
-            title: format!("{app} didn't install"),
+            title: if refusal.update {
+                format!("{app} didn't update")
+            } else {
+                format!("{app} didn't install")
+            },
             body,
             when: When::At,
             at: now,
@@ -411,7 +424,14 @@ impl Attention {
         let mut st = self.state();
         let before_hint = hint_of(&st.saved.open);
         let before_out = std::mem::replace(&mut st.signed_out, signed_out);
+        let saved_at = st.saved_at;
         let saved = &mut st.saved;
+        let before = (
+            saved.events.len(),
+            saved.dismissed.len(),
+            saved.resolved.len(),
+            saved.resolved.first().map(|r| (r.key.clone(), r.at)),
+        );
         saved
             .events
             .retain(|e| now.saturating_sub(e.at) < KEEP_SECS);
@@ -468,18 +488,36 @@ impl Attention {
             })
             .cloned()
             .collect();
+        // When each open item was last seen (in memory every check; a new key is saved).
+        let mut first_seen = false;
         for i in &open {
-            saved.notified.insert(i.key.clone(), now);
+            first_seen |= saved.notified.insert(i.key.clone(), now).is_none();
         }
+        let notified_before = saved.notified.len();
         saved
             .notified
             .retain(|_, t| now.saturating_sub(*t) < KEEP_SECS);
         let changed = saved.open != open;
         saved.open = open;
-        saved.checked = now;
+        let after = (
+            saved.events.len(),
+            saved.dismissed.len(),
+            saved.resolved.len(),
+            saved.resolved.first().map(|r| (r.key.clone(), r.at)),
+        );
+        // Written only when what it holds changed (not every minute), and hourly while items
+        // stay open so their last-seen times survive a restart.
+        let dirty = changed
+            || first_seen
+            || before != after
+            || saved.notified.len() != notified_before
+            || (!saved.open.is_empty() && now.saturating_sub(saved_at) >= NOTIFIED_SAVE_SECS);
+        st.checked = now;
         let moved = changed || before_out != st.signed_out;
-        // Saved every check: the time of the last check shows on the page.
-        self.save(&st);
+        if dirty {
+            st.saved_at = now;
+            self.save(&st);
+        }
         let after_hint = hint_of(&st.saved.open);
         drop(st);
         if moved || before_hint != after_hint {
@@ -498,6 +536,8 @@ pub struct InstallRefused {
     pub total: u64,
     /// The drive with the most room: its name and free bytes.
     pub drive: Option<(String, u64)>,
+    /// An update of an installed app (its new volumes didn't fit), else an install.
+    pub update: bool,
 }
 
 fn hint_of(open: &[Item]) -> StatusHint {
@@ -856,13 +896,17 @@ impl crate::ui::Ui {
     }
 
     /// One check: compute, store, notify the owner's devices about new items.
-    pub(crate) async fn check_attention(&self) {
+    /// One check. Notifying runs on its own (push services can be slow; the sends have their
+    /// own deadline), so a check never waits for it; its handle is returned for tests.
+    pub(crate) async fn check_attention(&self) -> Option<tokio::task::JoinHandle<()>> {
         let now = now_secs();
         let (items, signed_out) = self.attention_now(now).await;
         let fresh = self.settings.attention().apply(now, items, signed_out);
-        if !fresh.is_empty() {
-            self.notify(&fresh).await;
+        if fresh.is_empty() || self.settings.push().is_none() {
+            return None;
         }
+        let ui = self.clone();
+        Some(tokio::spawn(async move { ui.notify(&fresh).await }))
     }
 
     /// Tell the owner's devices (Web Push, where they turned it on).

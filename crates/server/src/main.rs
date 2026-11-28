@@ -497,6 +497,7 @@ async fn main() -> anyhow::Result<()> {
                     free: r.free,
                     total: r.total,
                     drive: r.drive.clone(),
+                    update: r.update,
                 },
                 melissa_web::attention::now_secs(),
             );

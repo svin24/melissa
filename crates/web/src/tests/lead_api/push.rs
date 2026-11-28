@@ -126,6 +126,11 @@ async fn people_turn_notifications_on_for_their_own_browser() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let owner_id = b.owner.view.person.id.clone();
     assert!(service.is_subscribed(&owner_id, FCM));
+    // The same browser for another person: refused, never moved.
+    let (status, body) = call(&b.app, &b.member, "/ui/push/subscribe", subscription(FCM)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body.contains("on for another person"), "{body}");
+    assert!(service.is_subscribed(&owner_id, FCM));
 
     // Anything else is refused (no requests to the LAN or other hosts).
     for bad in [
@@ -153,6 +158,10 @@ async fn people_turn_notifications_on_for_their_own_browser() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].endpoint, FCM);
     assert!(sent[0].authorization.starts_with("vapid t="));
+    // Again right away: one test per browser every 10 s.
+    let (status, _) = call(&b.app, &b.owner, "/ui/push/test", endpoint.clone()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(fake.sent.lock().unwrap().len(), 1);
 
     // Turn off.
     let (status, _) = call(&b.app, &b.owner, "/ui/push/unsubscribe", endpoint).await;
@@ -227,10 +236,16 @@ async fn a_new_needs_attention_item_goes_to_the_owners_browsers_once() {
             free: 12 << 30,
             total: 466 << 30,
             drive: None,
+            update: false,
         },
         crate::attention::now_secs(),
     );
-    ui.check_attention().await;
+    // The check doesn't wait for the sends; the test does.
+    ui.check_attention()
+        .await
+        .expect("something to notify")
+        .await
+        .unwrap();
     {
         let sent = fake.sent.lock().unwrap();
         assert_eq!(sent.len(), 1);
@@ -239,7 +254,7 @@ async fn a_new_needs_attention_item_goes_to_the_owners_browsers_once() {
         assert!(!String::from_utf8_lossy(&sent[0].body).contains("Nextcloud"));
     }
     // The next check: nothing new, nothing sent.
-    ui.check_attention().await;
+    assert!(ui.check_attention().await.is_none());
     assert_eq!(fake.sent.lock().unwrap().len(), 1);
     std::fs::remove_dir_all(&dir).ok();
 }

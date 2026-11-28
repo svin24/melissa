@@ -1029,7 +1029,9 @@ Roadmap (rough, phases may overlap):
     margin of 10 %, at least 1 GiB. The system disk's free space comes from the host's `drives.json`,
     else `statvfs` on k3s's data directory. An install that would leave less than the "full" floor
     (5 % or 5 GiB, the smaller; `melissa_settings::disk`) is refused with the numbers and the drives
-    with room; unknown space refuses nothing. `update_app` and per-app quotas are not checked yet.
+    with room; unknown space refuses nothing. Bringing back an uninstalled app without a spec counts
+    one image allowance. `update_app` with a spec counts only its new volumes (an update adding none is
+    never refused). Per-app quotas are not enforced yet.
 37. `POST /api/tools/{name}` and the confirmation inbox are reachable by any local process until the
     loopback API has auth. Sandboxed agents no longer reach it (2026-11-18: deny-by-default egress, each
     sandbox only sees its own MCP socket), except backends configured with `network = "host"`; other local
@@ -1893,7 +1895,7 @@ Roadmap (rough, phases may overlap):
     `/settings/backups`, which isn't built (Q113 (c)). (b) The design says GB; Melissa shows binary units,
     so the thresholds are 20 GiB and 5 GiB: owner to confirm. (c) "Sign-in expired" means the provider CLI's
     sign-in is gone (no login file) after Melissa saw it signed in once; an expired token that still has its
-    file isn't detected yet. (d) `update_app` doesn't check disk space yet (only `deploy_app`).
+    file isn't detected yet. (d) `update_app` counts only new volumes, not the new image it pulls.
     (e) On phones Dismiss is the close icon (with its words for screen readers), not the word. (f) Approval
     rows read "<agent> asks: <action>" (the existing approval words), not "<agent> wants to ...". (g)
     `/approvals` stays as the full card list (links from Apps and the resolve redirects go there);

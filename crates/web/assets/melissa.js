@@ -2780,14 +2780,15 @@
           })
           .then(function (res) {
             if (!res.ok) {
-              throw new Error("subscribe");
+              // 409: this browser's notifications belong to another person here.
+              throw new Error(res.status === 409 ? "other" : "subscribe");
             }
             pushShow(box, "on");
           });
       })
-      .catch(function () {
+      .catch(function (err) {
         pushShow(box, "off");
-        pushNote(box, "failed");
+        pushNote(box, err && err.message === "other" ? "other" : "failed");
       });
   }
 

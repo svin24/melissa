@@ -4011,7 +4011,7 @@ async fn a_cancelled_wait_stops_polling() {
 mod network_tests;
 
 /// A deploy that would fill the system disk is refused before anyone is asked (no card), with
-/// the numbers; nothing is applied. Bringing back an uninstalled app (no spec) isn't checked.
+/// the numbers; nothing is applied. (Updates and bringing an app back: `space.rs`'s tests.)
 #[tokio::test]
 async fn a_deploy_that_would_fill_the_disk_is_refused_before_asking() {
     use melissa_settings::disk::Space;

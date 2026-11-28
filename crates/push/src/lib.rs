@@ -71,7 +71,19 @@ pub enum PushError {
     NotSubscribed,
     #[error("the push service refused it (HTTP {0})")]
     Refused(u16),
+    /// The browser's endpoint is saved for another person (a shared browser): they turn it
+    /// off first. Never moved silently, so nobody takes over another person's notifications.
+    #[error("notifications on this browser are on for another person")]
+    OtherPerson,
+    /// A test to this browser went out in the last [`TEST_EVERY`].
+    #[error("a test notification was just sent to this browser")]
+    TooSoon,
 }
+
+/// At most one test notification per browser this often.
+pub const TEST_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+/// A notification goes to every browser at once; what hasn't answered by then is dropped.
+pub const NOTIFY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// A browser's subscription as `PushSubscription.toJSON()` gives it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -204,6 +216,8 @@ struct Inner {
     transport: Arc<dyn Transport>,
     /// The file was written by a newer Melissa: read, never saved over.
     read_only: bool,
+    /// When each browser (endpoint) last got a test notification ([`TEST_EVERY`]).
+    tests: Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 impl std::fmt::Debug for PushService {
@@ -236,6 +250,7 @@ impl PushService {
                 subs: Mutex::new(subs),
                 transport,
                 read_only,
+                tests: Mutex::default(),
             }),
         })
     }
@@ -286,8 +301,14 @@ impl PushService {
             return Err(PushError::BadSubscription("user"));
         }
         let mut subs = self.subs();
+        // One browser belongs to one person; the same person again replaces their entry.
+        if subs
+            .iter()
+            .any(|s| s.endpoint == sub.endpoint && s.user != user)
+        {
+            return Err(PushError::OtherPerson);
+        }
         let mut next = subs.clone();
-        // One browser belongs to whoever subscribed it last.
         next.retain(|s| s.endpoint != sub.endpoint);
         next.push(Stored {
             user: user.to_string(),
@@ -355,22 +376,31 @@ impl PushService {
         self.subs().iter().filter(|s| s.user == user).count()
     }
 
-    /// Send `notice` to every browser of `users`; how many took it. Failures are logged
-    /// (without the endpoint); browsers the push service no longer knows are forgotten.
+    /// Send `notice` to every browser of `users` at once; how many took it within
+    /// [`NOTIFY_DEADLINE`] (the rest are dropped). Failures are logged (without the endpoint);
+    /// browsers the push service no longer knows are forgotten.
     pub async fn notify(&self, users: &[String], notice: &Notice) -> usize {
-        let targets: Vec<Stored> = self
-            .subs()
-            .iter()
-            .filter(|s| users.contains(&s.user))
-            .cloned()
-            .collect();
-        let mut sent = 0;
-        for s in targets {
-            match self.send_to(&s, notice).await {
-                Ok(()) => sent += 1,
-                Err(e) => tracing::warn!(service = %origin_of(&s.endpoint), "push not sent: {e}"),
-            }
+        let mut sends = tokio::task::JoinSet::new();
+        for s in self.subs().iter().filter(|s| users.contains(&s.user)) {
+            let (me, s, notice) = (self.clone(), s.clone(), notice.clone());
+            sends.spawn(async move {
+                let r = me.send_to(&s, &notice).await;
+                if let Err(e) = &r {
+                    tracing::warn!(service = %origin_of(&s.endpoint), "push not sent: {e}");
+                }
+                r.is_ok()
+            });
         }
+        let mut sent = 0;
+        let all = async {
+            while let Some(done) = sends.join_next().await {
+                sent += usize::from(matches!(done, Ok(true)));
+            }
+        };
+        if tokio::time::timeout(NOTIFY_DEADLINE, all).await.is_err() {
+            tracing::warn!("push: some browsers not reached within the deadline");
+        }
+        // Dropping the set cancels what is still running.
         sent
     }
 
@@ -382,6 +412,19 @@ impl PushService {
             .find(|s| s.user == user && s.endpoint == endpoint)
             .cloned()
             .ok_or(PushError::NotSubscribed)?;
+        {
+            let mut tests = self
+                .inner
+                .tests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = std::time::Instant::now();
+            tests.retain(|_, at| now.duration_since(*at) < TEST_EVERY);
+            if tests.contains_key(endpoint) {
+                return Err(PushError::TooSoon);
+            }
+            tests.insert(endpoint.to_string(), now);
+        }
         self.send_to(&target, &Notice::test()).await
     }
 
@@ -524,6 +567,63 @@ mod tests {
 
         assert!(push.unsubscribe("bob", &browser(3).endpoint).unwrap());
         assert!(!push.unsubscribe("bob", &browser(3).endpoint).unwrap());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[tokio::test]
+    async fn a_browser_stays_with_its_person_and_tests_are_spaced() {
+        let d = dir("conflict");
+        let fake = Arc::new(Fake::default());
+        *fake.status.lock().unwrap() = 201;
+        let push = PushService::with_transport(&d, fake.clone()).unwrap();
+        push.subscribe("ada", browser(1), "x").unwrap();
+        // The same person again: replaced, fine. Another person: refused, ada keeps it.
+        push.subscribe("ada", browser(1), "x").unwrap();
+        assert!(matches!(
+            push.subscribe("bob", browser(1), "x"),
+            Err(PushError::OtherPerson)
+        ));
+        assert!(push.is_subscribed("ada", &browser(1).endpoint));
+        assert!(!push.is_subscribed("bob", &browser(1).endpoint));
+
+        // One test per browser every TEST_EVERY.
+        push.send_test("ada", &browser(1).endpoint).await.unwrap();
+        assert!(matches!(
+            push.send_test("ada", &browser(1).endpoint).await,
+            Err(PushError::TooSoon)
+        ));
+        assert_eq!(fake.sent.lock().unwrap().len(), 1);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A push service that never answers.
+    struct Hang;
+    impl Transport for Hang {
+        fn send(
+            &self,
+            _: Outgoing,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u16, PushError>> + Send + '_>>
+        {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_push_service_is_given_up_at_the_deadline() {
+        let d = dir("hang");
+        let push = PushService::with_transport(&d, Arc::new(Hang)).unwrap();
+        push.subscribe("ada", browser(1), "x").unwrap();
+        push.subscribe("ada", browser(2), "x").unwrap();
+        let started = tokio::time::Instant::now();
+        let n = push
+            .notify(&["ada".into()], &Notice::new("t", "b", "/attention", "k"))
+            .await;
+        assert_eq!(n, 0);
+        assert_eq!(
+            started.elapsed(),
+            NOTIFY_DEADLINE,
+            "both at once, then given up"
+        );
         std::fs::remove_dir_all(&d).ok();
     }
 

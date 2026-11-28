@@ -73,6 +73,15 @@ async fn subscribe(
             Json(json!({"error": e.to_string()})),
         )
             .into_response(),
+        Err(melissa_push::PushError::OtherPerson) => (
+            StatusCode::CONFLICT,
+            Json(
+                json!({"error": "Notifications on this browser are on for another person \
+                on this Melissa. They can turn them off in Settings → Account on this \
+                browser; then turn them on here."}),
+            ),
+        )
+            .into_response(),
         Err(e) => {
             tracing::error!("saving a push subscription: {e}");
             (
@@ -128,6 +137,8 @@ async fn test(
     match push.send_test(&viewer.person.id, &e.endpoint).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(melissa_push::PushError::NotSubscribed) => StatusCode::NOT_FOUND.into_response(),
+        // One test per browser every 10 s.
+        Err(melissa_push::PushError::TooSoon) => StatusCode::TOO_MANY_REQUESTS.into_response(),
         Err(e) => {
             tracing::warn!("test notification not sent: {e}");
             StatusCode::BAD_GATEWAY.into_response()

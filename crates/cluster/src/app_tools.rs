@@ -1450,11 +1450,13 @@ impl Tool for DeployApp {
     fn check_args(&self, args: &Value) -> Result<(), ToolError> {
         check_deploy_args(args, Mode::New)?;
         // Before anyone is asked: an install that would fill the system disk is refused.
-        // Without a spec (an uninstalled app brought back) its volumes are already there.
+        // Without a spec (an uninstalled app brought back) its volumes are already there; its
+        // images may not be.
         if let Some(disk) = &self.0.settings.disk {
             let args = arg_object(args)?;
-            if let Some(spec) = spec_arg(args)? {
-                disk.check(&app_arg(args)?, &spec)?;
+            match spec_arg(args)? {
+                Some(spec) => disk.check(&app_arg(args)?, &spec)?,
+                None => disk.check_existing(&app_arg(args)?)?,
             }
         }
         Ok(())
@@ -1533,7 +1535,15 @@ impl Tool for UpdateApp {
     }
 
     fn check_args(&self, args: &Value) -> Result<(), ToolError> {
-        check_deploy_args(args, Mode::Update)
+        check_deploy_args(args, Mode::Update)?;
+        // Before anyone is asked: new volumes that would fill the system disk are refused.
+        if let Some(disk) = &self.0.settings.disk {
+            let args = arg_object(args)?;
+            if let Some(spec) = spec_arg(args)? {
+                disk.check_update(&app_arg(args)?, &spec)?;
+            }
+        }
+        Ok(())
     }
 
     fn describe_call(&self, args: &Value) -> Option<String> {

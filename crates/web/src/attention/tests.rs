@@ -41,6 +41,35 @@ fn red_wins_and_the_count_is_every_open_item() {
 }
 
 #[test]
+fn the_file_is_written_when_its_content_changes_not_every_check() {
+    let file = temp("writes");
+    let a = Attention::open(file.clone(), Sources::none());
+    let disk = vec![item("disk:low", Severity::Warn, false)];
+    // Nothing open, nothing to keep: no file.
+    a.apply(100, vec![], BTreeSet::new());
+    assert!(!file.exists());
+    // A new item: written.
+    a.apply(160, disk.clone(), BTreeSet::new());
+    assert!(file.exists());
+    std::fs::remove_file(&file).unwrap();
+    // The same again a minute later: not written; the check time is still known.
+    a.apply(220, disk.clone(), BTreeSet::new());
+    assert!(!file.exists());
+    assert_eq!(a.checked(), Some(220));
+    // Still open an hour on: written once, so a restart doesn't notify it again.
+    a.apply(160 + NOTIFIED_SAVE_SECS, disk.clone(), BTreeSet::new());
+    assert!(file.exists());
+    let again = Attention::open(file.clone(), Sources::none());
+    assert!(again
+        .apply(200 + NOTIFIED_SAVE_SECS, disk, BTreeSet::new())
+        .is_empty());
+    // Resolved: written.
+    std::fs::remove_file(&file).unwrap();
+    again.apply(300 + NOTIFIED_SAVE_SECS, vec![], BTreeSet::new());
+    assert!(file.exists());
+}
+
+#[test]
 fn ongoing_items_resolve_by_themselves_and_past_ones_can_be_dismissed() {
     let file = temp("dismiss");
     let a = Attention::open(file.clone(), Sources::none());
@@ -115,6 +144,7 @@ fn a_refused_install_shows_until_dismissed() {
             free: 12 << 30,
             total: 466 << 30,
             drive: Some(("WD Elements".into(), 1900 << 30)),
+            update: false,
         },
         500,
     );

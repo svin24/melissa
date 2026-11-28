@@ -284,6 +284,9 @@ fn push_rows(start: PushStart) -> Markup {
                     div data-push-note="failed" hidden {
                         (notice("Couldn't turn notifications on. Try again.", Tone::Caution))
                     }
+                    div data-push-note="other" hidden {
+                        (notice("Notifications on this browser are on for another person on this Melissa. They turn them off in Settings → Account here first.", Tone::Caution))
+                    }
                 }),
             )))
             (state("asking", setting_row(

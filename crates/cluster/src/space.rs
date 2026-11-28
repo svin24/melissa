@@ -42,6 +42,8 @@ pub struct SpaceRefusal {
     pub total: u64,
     /// The drive with the most room, if the host reports one: (name, free bytes).
     pub drive: Option<(String, u64)>,
+    /// An update of an installed app (else an install).
+    pub update: bool,
 }
 
 /// Called once per refused install.
@@ -77,16 +79,64 @@ impl DiskCheck {
         }
     }
 
-    /// Refuse `spec` for `app` when it would not fit (see the module docs).
+    /// Refuse installing `spec` as `app` when it would not fit (see the module docs).
     pub fn check(&self, app: &str, spec: &AppSpec) -> Result<(), ToolError> {
+        let containers = spec.containers.len();
+        let images = (containers as u64).saturating_mul(IMAGE_ALLOWANCE);
+        self.decide(
+            app,
+            false,
+            self.new_volumes(app, spec),
+            images,
+            &format!(
+                "images about {} for {containers} container{}",
+                size_words(images),
+                if containers == 1 { "" } else { "s" }
+            ),
+        )
+    }
+
+    /// Refuse bringing back an uninstalled `app` without a new spec (its volumes are still
+    /// there; its images may have been removed): one image allowance.
+    pub fn check_existing(&self, app: &str) -> Result<(), ToolError> {
+        self.decide(
+            app,
+            false,
+            0,
+            IMAGE_ALLOWANCE,
+            &format!("images about {}", size_words(IMAGE_ALLOWANCE)),
+        )
+    }
+
+    /// Refuse an update of `app` to `spec` whose new volumes would not fit. Only new volumes
+    /// count (an update replaces its images); an update adding none is never refused.
+    pub fn check_update(&self, app: &str, spec: &AppSpec) -> Result<(), ToolError> {
+        let volumes = self.new_volumes(app, spec);
+        if volumes == 0 {
+            return Ok(());
+        }
+        self.decide(app, true, volumes, 0, "no new images counted")
+    }
+
+    /// The requested sizes of `spec`'s volumes that `app` doesn't have yet.
+    fn new_volumes(&self, app: &str, spec: &AppSpec) -> u64 {
         let ns = namespace_of(app);
-        let volumes: u64 = spec
-            .volumes
+        spec.volumes
             .iter()
             .filter(|v| !(self.volume_exists)(&ns, &pvc_name(app, &v.name)))
             .filter_map(|v| binary_quantity(&v.size))
-            .fold(0u64, u64::saturating_add);
-        let images = (spec.containers.len() as u64).saturating_mul(IMAGE_ALLOWANCE);
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Refuse when `volumes` + `images` + the margin would leave less than the floor free.
+    fn decide(
+        &self,
+        app: &str,
+        update: bool,
+        volumes: u64,
+        images: u64,
+        image_words: &str,
+    ) -> Result<(), ToolError> {
         let subtotal = volumes.saturating_add(images);
         let margin = margin(subtotal);
         let needed = subtotal.saturating_add(margin);
@@ -110,20 +160,22 @@ impl DiskCheck {
                 free: space.free,
                 total: space.total,
                 drive: drive.clone(),
+                update,
             });
         }
-        let containers = spec.containers.len();
         let mut text = format!(
-            "not deployed: not enough space on the system disk for `{app}`. Free: {} of {}; \
-             needed about {} (volumes {}, images about {} for {containers} container{}, \
-             margin {}); Melissa keeps at least {} free so the apps already installed can \
-             keep writing.",
+            "{}: not enough space on the system disk for `{app}`. Free: {} of {}; \
+             needed about {} (new volumes {}, {image_words}, margin {}); Melissa keeps at \
+             least {} free so the apps already installed can keep writing.",
+            if update {
+                "not updated"
+            } else {
+                "not deployed"
+            },
             size_words(space.free),
             size_words(space.total),
             size_words(needed),
             size_words(volumes),
-            size_words(images),
-            if containers == 1 { "" } else { "s" },
             size_words(margin),
             size_words(floor),
         );
@@ -284,6 +336,34 @@ mod tests {
         // 3 + 1 + 1 = 5 GiB would fit in 9, but leave 4 under the 5 GiB floor.
         assert!(c.check("notes", &spec(&[("new", "3Gi")], 1)).is_err());
         c.check("notes", &spec(&[("new", "2Gi")], 1)).unwrap();
+    }
+
+    #[test]
+    fn updates_count_new_volumes_and_a_comeback_counts_an_image() {
+        // 9 GiB free of 100 GiB: floor 5 GiB.
+        let (c, seen) = check(9 * GIB, 100 * GIB, None);
+        // No new volume: never refused, even this close to the floor.
+        c.check_update("notes", &spec(&[("old", "20Gi")], 3))
+            .unwrap();
+        // A new 3 GiB volume: 3 + 1 margin leaves 5, at the floor; 4 GiB doesn't.
+        c.check_update("notes", &spec(&[("new", "3Gi")], 1))
+            .unwrap();
+        let err = c
+            .check_update("notes", &spec(&[("new", "4Gi")], 1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not updated:"), "{err}");
+        assert!(err.contains("new volumes 4.0 GiB"), "{err}");
+        assert!(seen.lock().unwrap()[0].update);
+        // Back without a spec: 1 GiB image + 1 GiB margin.
+        c.check_existing("notes").unwrap();
+        let (tight, seen) = check(6 * GIB, 100 * GIB, None);
+        let err = tight.check_existing("notes").unwrap_err().to_string();
+        assert!(
+            err.contains("not deployed:") && err.contains("images about 1.0 GiB"),
+            "{err}"
+        );
+        assert!(!seen.lock().unwrap()[0].update);
     }
 
     #[test]
