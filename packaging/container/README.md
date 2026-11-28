@@ -15,7 +15,8 @@ Files: `Containerfile` (image), `packages.txt`, `rootfs/` (container-only files 
 - Linux with systemd, cgroup v2 (all of cpu, cpuset, io, memory, pids), podman 5 or newer, root.
 - Kernel modules `br_netfilter` and `overlay` (install.sh loads them and adds
   `/etc/modules-load.d/melissa.conf`).
-- Free host ports: the UI port (8080) and the app range (30000–30079).
+- Free host ports: the UI port (7381; 8080 before 2026-11-28, kept on reinstall), the home network ports
+  7380 and 7383 (see "Ports") and the app range (30000–30079).
 - The host provides networking, DNS, time and SSH. None of that is in the image. Tailscale is the host's
   when it runs it; otherwise the image carries its own, off until the owner enables it (Settings → Tailscale).
 - Ubuntu: no AppArmor profile that restricts `bwrap` (see "Ubuntu and AppArmor"; the preflight checks it).
@@ -65,7 +66,8 @@ A reinstall keeps the image recorded in `/var/lib/melissa-container/install.env`
 (That is true of every setting below, see "Reinstall".)
 
 Settings (environment of install.sh): `CHANNEL` (edge), `IMAGE` (`ghcr.io/svin24/melissa:$CHANNEL`),
-`VERIFY` (yes), `UI_PORT` (8080), `UI_BIND` (127.0.0.1), `APP_PORT_BASE`
+`VERIFY` (yes), `UI_PORT` (7381), `UI_BIND` (127.0.0.1), `LAN_NAME` (the host's short name; `none`: no
+home network HTTPS), `LAN_HTTP_PORT` (7380), `LAN_HTTPS_PORT` (7383), `LAN_BIND` (0.0.0.0), `APP_PORT_BASE`
 (30000), `BIND` (0.0.0.0: app ports on every address; Melissa's filter lets only this device in until you
 change Settings → Apps, see "Who may open apps"), `APP_ADDRESSES`
 (see "Network"), `ALLOW_ADDRESS_MISMATCH` (no), `AUTO_UPDATE` (`registry` | `local` | `off`),
@@ -239,7 +241,33 @@ firewall may still need that port opened for direct connections from other netwo
 While it is enabled, tailscaled talks to Tailscale's coordination server and DERP relays; no logs are sent to
 Tailscale (`--no-logs-no-support`). Check it with `sudo podman exec melissa tailscale status`.
 `uninstall.sh --purge` logs the node out before deleting its state. Changing `HOST_TAILSCALE` later needs
-install.sh again.
+install.sh again. (Settings → Tailscale is now a page of Settings → Remote access.)
+
+### Ports
+| Host port | Setting | What |
+|---|---|---|
+| 7380 | `LAN_HTTP_PORT` | The certificate page (plain HTTP), only while home network HTTPS is on |
+| 7381 | `UI_PORT` | The web UI on `UI_BIND` (127.0.0.1); 8080 on installs from before 2026-11-28, kept on reinstall |
+| 7382 | | Kept free (pairing, PLAN 105) |
+| 7383 | `LAN_HTTPS_PORT` | Melissa and her apps over HTTPS on the home network, only while it is on |
+| 30000–30079 | `APP_PORT_BASE` | Apps (Settings → Apps decides who gets in) |
+
+To move an older install to 7381: `sudo UI_PORT=7381 packaging/container/install.sh`, then change SSH
+tunnels and the host's `tailscale serve` to the new port.
+
+### Home network HTTPS (Settings → Remote access)
+"Open Melissa on your home network" asks for your password, then root's `melissa-home-network.service`
+(inside the container) makes a local CA (once, key readable by root only, limited by Name Constraints to
+`<name>.local`, its subdomains and private IPv4 addresses), issues a certificate for `<name>.local`,
+`*.<name>.local` and the LAN address, and opens 7380 and 7383 to private addresses (nft table
+`melissa_home_network`; fail closed). `<name>` is `LAN_NAME`, by default the host's short name; the host's
+avahi answers `<name>.local` (Fedora has it on), Melissa adds no daemon. App names (`<app>.<name>.local`)
+aren't published by mDNS yet. Each phone or laptop installs the CA once from
+`http://<name>.local:7380/certificate` (Settings shows a QR code). The host helper reports the LAN address
+(`/run/melissa-update/lan.json`); when it changes, the certificate is issued again from the same CA. Check
+it with `sudo podman exec melissa melissa-server home-network status` and
+`sudo podman exec melissa nft list table inet melissa_home_network`. A host firewall must let 7380 and 7383
+in from the LAN. Design: `docs/design/HTTPS-ACCESS-2026-11-28.md`, phase 2.
 
 ### Signing in
 The first person to open the UI claims it: Melissa asks for a one-time **setup code**, printed at the end
@@ -253,11 +281,14 @@ needs no password: it uses a local socket only root and Melissa's user can open,
 ### From another machine
 Melissa takes passwords only over HTTPS or from this device: a sign-in over plain HTTP from another
 device is refused. Keep `UI_BIND=127.0.0.1` and use:
-- Melissa's own Tailscale: Settings → Tailscale → Open Melissa from your other devices (above).
-- Tailscale on the host: `sudo tailscale serve --bg http://127.0.0.1:8080` (your `UI_PORT`) serves it on
-  your tailnet over HTTPS; Settings → Tailscale shows the command. Only for a tailnet of people you trust
-  (no Funnel).
-- SSH: `ssh -L 8080:127.0.0.1:8080 you@host`, then open http://127.0.0.1:8080 on your machine.
+- At home: Settings → Remote access → Open Melissa on your home network (above, "Home network HTTPS").
+- Melissa's own Tailscale: Settings → Remote access → Tailscale → Open Melissa from your other devices
+  (above).
+- Tailscale on the host: `sudo tailscale serve --bg http://127.0.0.1:7381` (your `UI_PORT`) serves it on
+  your tailnet over HTTPS; Settings → Remote access → Tailscale shows the command. Only for a tailnet of
+  people you trust (no Funnel).
+- SSH: `ssh -L 7381:127.0.0.1:7381 you@host` (your `UI_PORT`), then open http://127.0.0.1:7381 on your
+  machine.
 - For apps on the tailnet or the LAN: Settings → Apps (a host firewall other than firewalld must allow
   30000–30079; see "firewalld").
 

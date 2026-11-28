@@ -59,6 +59,7 @@ fn the_lists_never_reach_what_stays() {
                 "/var/log/journal",
                 "/run/melissa-kube",
                 "/var/lib/melissa-container/backup",
+                "/var/lib/melissa-container/home-network-",
             ]
             .iter()
             .any(|p| t.starts_with(p)),

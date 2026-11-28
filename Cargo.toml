@@ -59,6 +59,17 @@ ring = "0.17"
 # CommonMark + GFM parser for agent replies (MIT). No default features: no binary, no HTML
 # writer; `components::markdown` renders the events itself so every text goes through maud.
 pulldown-cmark = { version = "0.13", default-features = false }
+# Home network HTTPS (DECISIONS 2026-11-28): root's name-constrained local CA and its leaf
+# certificates (MIT OR Apache-2.0, the rustls project). In-process, so root's helper builds the
+# X.509 extensions from typed values instead of an openssl config file; ring and pem are already
+# in the build (new: yasna, a small DER writer).
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+# The QR code that opens the certificate page on a phone (MIT OR Apache-2.0). Only the encoder
+# (no image or SVG writer, no dependencies): the page draws the modules with maud.
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
+# TLS for the home network listener: already in the build through kube-rs and hyper-rustls.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 # Safe statvfs for disk usage in `device_info` (no unsafe libc calls in our code). Apache-2.0 WITH
 # LLVM-exception OR Apache-2.0 OR MIT; only the fs module.
 rustix = { version = "1", default-features = false, features = ["std", "fs"] }

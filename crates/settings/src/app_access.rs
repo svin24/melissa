@@ -72,13 +72,13 @@ pub const LAST_PORT: u16 = 30079;
 const INSIDE: [&str; 2] = ["lo", "cni0"];
 const TAILNET_V4: &str = "100.64.0.0/10";
 const TAILNET_V6: &str = "fd7a:115c:a1e0::/48";
-const HOME_V4: [&str; 4] = [
+pub(crate) const HOME_V4: [&str; 4] = [
     "10.0.0.0/8",
     "172.16.0.0/12",
     "192.168.0.0/16",
     "169.254.0.0/16",
 ];
-const HOME_V6: [&str; 2] = ["fc00::/7", "fe80::/10"];
+pub(crate) const HOME_V6: [&str; 2] = ["fc00::/7", "fe80::/10"];
 /// The comment on the final drop rule (verification looks for it).
 const DROP: &str = "melissa:drop";
 /// Melissa's own Tailscale's interface (`crate::tailscale`). Its traffic reaches the app ports
@@ -528,7 +528,7 @@ impl Default for NftCommand {
 }
 
 impl NftCommand {
-    fn run(&self, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
+    pub(crate) fn run(&self, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
         use std::{io::Write, process::Stdio};
         let mut child = std::process::Command::new(&self.path)
             .args(args)
@@ -665,8 +665,13 @@ pub fn apply_with(
 
 /// Write the status for the server (root; the directory is the unit's runtime directory).
 pub fn write_status(path: &Path, status: &Status) -> std::io::Result<()> {
+    write_json(path, status)
+}
+
+/// Write `value` as JSON to `path` atomically, mode 0644 (root's status files).
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    let data = serde_json::to_vec_pretty(status).map_err(std::io::Error::other)?;
+    let data = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

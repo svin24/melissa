@@ -1,0 +1,13 @@
+// Melissa, container image only: the server (user `melissa`) may start
+// melissa-home-network.service, which re-reads Settings → Remote access ("Open Melissa on your
+// home network"), issues the certificate and opens or shuts the LAN ports. Nothing else: no other
+// unit or verb. The unit takes no arguments from the server; it never hands out the CA's key.
+polkit.addRule(function (action, subject) {
+    if (action.id !== "org.freedesktop.systemd1.manage-units" || subject.user !== "melissa") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (action.lookup("verb") === "start" && action.lookup("unit") === "melissa-home-network.service") {
+        return polkit.Result.YES;
+    }
+    return polkit.Result.NOT_HANDLED;
+});

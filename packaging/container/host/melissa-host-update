@@ -24,7 +24,7 @@
 #
 # The server (inside the container, unprivileged) asks by creating an empty file in
 # /var/lib/melissa-container/request (bind-mounted at /run/melissa-update-request), named check,
-# apply, rollback, auto-on, auto-off, schedule-<daily|mon|...|sun>-<00..23>, drives-scan,
+# apply, rollback, auto-on, auto-off, schedule-<daily|mon|...|sun>-<00..23>, drives-scan, lan-scan,
 # backup-drive-use-<filesystem UUID> or backup-drive-forget. Only those names are acted on (a UUID
 # only when lsblk lists exactly one filesystem with it); file contents are never read and nothing
 # else travels from the web.
@@ -40,6 +40,8 @@
 #   action.json  while something runs: {"action", "step", "version", "bytes_done", "bytes_total",
 #                 "started", "updated"}
 #   drives.json  the drives for backups and the disk check (format 1, see "Drives" below)
+#   lan.json     {"format":1,"ipv4","updated"}: the host's private LAN address or null (home
+#                network HTTPS: root's certificate names it as the IP fallback)
 # While an update or rollback switches images, $STATE/in-progress says which (mode, old and new
 # image id, their versions): starts in between don't move the rollback tag, and a cut-off one is
 # finished or undone by `resume`.
@@ -1369,6 +1371,33 @@ drives_scan_later() {
         "$(readlink -f "$0")" drives >/dev/null 2>&1 || true
 }
 
+# --- The LAN address (home network HTTPS) ----------------------------------------------------------
+
+# lan: write lan.json, {"format":1,"ipv4":"<the host's LAN address or null>","updated":<secs>}.
+# The address is the source of the default route (towards a documentation address; nothing is
+# sent), only when it is private (RFC 1918): what root's certificate names as the IP fallback for
+# https://<name>.local. Written at every start, with the daily check and when the server asks
+# (lan-scan, every few minutes while home network HTTPS is on); unchanged content is not rewritten.
+lan_address() {
+    local a
+    a=$(ip -4 route get 203.0.113.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)
+    case "$a" in
+    10.*|192.168.*) echo "$a" ;;
+    172.1[6-9].*|172.2[0-9].*|172.3[01].*) echo "$a" ;;
+    esac
+}
+
+lan() {
+    local a json
+    a=$(lan_address)
+    if [ -n "$a" ]; then a="\"$a\""; else a=null; fi
+    json="{\"format\":1,\"ipv4\":$a"
+    if [ -r "$STATUS/lan.json" ] && [ "$(sed 's/,"updated":[0-9]*}$//' "$STATUS/lan.json")" = "$json" ]; then
+        return 0
+    fi
+    printf '%s,"updated":%s}\n' "$json" "$(now)" | write lan.json
+}
+
 # --- Requests from the server ---------------------------------------------------------------------
 
 # Delete the datastore snapshots (a factory reset: they hold the old data and its Secrets key).
@@ -1408,6 +1437,8 @@ requests() {
     done
     # forget-snapshots: a factory reset inside removed the datastore these copies are of.
     if has forget-snapshots; then todo+=(forget_snapshots); fi
+    # lan-scan: the server looks for a new LAN address (quick; before anything slow).
+    if has lan-scan; then lan || true; fi
     for verb in check apply rollback; do
         if has "$verb"; then todo+=("$verb"); fi
     done
@@ -1439,14 +1470,16 @@ status)
     status
     # After every start: drives_shared says whether this container sees the backup drives. In the
     # background, so a hanging drive never holds up Melissa's start.
-    if [ "$(id -u)" = 0 ]; then drives_scan_later; resume_later; fi ;;
+    if [ "$(id -u)" = 0 ]; then drives_scan_later; resume_later; fi
+    # The LAN address (quick: one route lookup).
+    lan || true ;;
 check|requests)
     [ "$(id -u)" = 0 ] || { echo "melissa-host-update: run as root" >&2; exit 1; }
     # A cut-off update first (it needs the lock the action would take).
     cut_off && resume
     "$1"; rc=$?
     # The daily check refreshes the drive list too (free space, drives plugged in meanwhile).
-    if [ "$1" = check ]; then drives_scan || true; fi
+    if [ "$1" = check ]; then drives_scan || true; lan || true; fi
     exit "$rc" ;;
 apply|auto|rollback|timers|resume|resume-later)
     [ "$(id -u)" = 0 ] || { echo "melissa-host-update: run as root" >&2; exit 1; }

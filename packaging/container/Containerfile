@@ -192,6 +192,8 @@ RUN set -eu; \
     systemctl enable melissa-server.service k3s.service melissa-kubeconfig.service \
         melissa-secrets-encrypt.service melissa-ui-forward.socket melissa-app-access.service melissa-tailscaled.service \
         melissa-netns-sysctl.service melissa-factory-reset.path melissa-factory-reset.service; \
+    # Home network HTTPS (root): the certificate and the LAN ports, shut until the owner turns it on.
+    systemctl enable melissa-home-network.service; \
     # Backups (root, crates/backup): requests from the server, and the hourly schedule check.
     systemctl enable melissa-backup.path melissa-backup.timer; \
     # podman gives the container its network and DNS; nothing inside may take them over.
@@ -292,7 +294,7 @@ RUN set -eu; \
     systemctl is-enabled -q melissa-server.service k3s.service melissa-secrets-encrypt.service melissa-ui-forward.socket \
         melissa-app-access.service melissa-tailscaled.service melissa-factory-reset.path \
         melissa-factory-reset.service melissa-netns-sysctl.service melissa-backup.path \
-        melissa-backup.timer; \
+        melissa-backup.timer melissa-home-network.service; \
     # The container netns's sysctls (fallback for an old Quadlet): net.* keys only, never host-wide ones.
     test -x /usr/libexec/melissa-container/netns-sysctl || { echo "lint: netns-sysctl missing"; exit 1; }; \
     ! grep -v -e '^#' -e '^$' -e '^net\.' /usr/lib/melissa/netns-sysctl.conf \
@@ -309,6 +311,7 @@ RUN set -eu; \
         /usr/lib/systemd/system/k3s.service /usr/lib/systemd/system/melissa-ui-forward.socket \
         /usr/lib/systemd/system/melissa-secrets-encrypt.service \
         /usr/lib/systemd/system/melissa-app-access.service \
+        /usr/lib/systemd/system/melissa-home-network.service \
         /usr/lib/systemd/system/melissa-tailscaled.service \
         /usr/lib/systemd/system/melissa-cluster.service \
         /usr/lib/systemd/system/melissa-cluster-label.service \

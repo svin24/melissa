@@ -448,9 +448,12 @@ status() {
     fi
     if [ -r "$release" ] && grep -qx 'MELISSA_RUNTIME=container' "$release"; then
         # Inside the Melissa container: the host publishes the UI (install.sh, UI_PORT).
-        echo "Melissa runs in a container. On the host, the web UI is at http://127.0.0.1:8080 (install.sh's"
+        # MELISSA_UI_PORT: the Quadlet's (podman exec gets the container's environment).
+        ui_port=${MELISSA_UI_PORT:-7381}
+        echo "Melissa runs in a container. On the host, the web UI is at http://127.0.0.1:$ui_port (install.sh's"
         echo "UI_PORT; no login yet, so it stays on the host's loopback)."
-        echo "From another computer: ssh -N -L 8080:127.0.0.1:8080 <you>@<the host>, then http://127.0.0.1:8080"
+        echo "From another computer: ssh -N -L $ui_port:127.0.0.1:$ui_port <you>@<the host>, then http://127.0.0.1:$ui_port"
+        echo "At home over HTTPS: Settings → Remote access → Open Melissa on your home network."
         echo "Commands from the host: sudo podman exec -it melissa melissa-setup ... | melissa-server chat"
         echo "Guide: packaging/container/README.md and docs/QUICKSTART.md in the Melissa repository."
         return

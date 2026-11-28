@@ -301,6 +301,12 @@ eq "node name from the host name" melissa-box "$(tailscale_name box.example.com)
 eq "node name is a DNS label" melissa-my-box "$(tailscale_name My_Box)"
 eq "TAILSCALE_NAME overrides it" home-server "$(TAILSCALE_NAME=Home-Server tailscale_name box)"
 eq "an empty host name still gives a name" melissa "$(tailscale_name '')"
+eq "LAN name from the short host name" box "$(lan_name Box.example.com)"
+eq "LAN_NAME overrides it" home-server "$(LAN_NAME=Home-Server lan_name box)"
+eq "LAN_NAME may say .local" home "$(LAN_NAME=home.local lan_name box)"
+eq "not a DNS label: none" "" "$(lan_name My_Box)"
+eq "localhost: none" "" "$(lan_name localhost)"
+eq "LAN_NAME=none turns it off" "" "$(LAN_NAME=none lan_name box)"
 
 # --- factory reset: the server's request reaches one root unit (no container is reset here) -----
 reset_marker=/var/lib/melissa-container/reset/factory-reset.json
@@ -319,6 +325,16 @@ eq "the server may write requests" yes \
     "$(yes_no grep -qx 'ReadWritePaths=-/var/lib/melissa-container/reset' "$units/melissa-server.service.d/10-container.conf")"
 eq "the marker directory belongs to root and the server's group" yes \
     "$(yes_no grep -qx 'd /var/lib/melissa-container/reset 0770 root melissa -' "$here/rootfs/usr/lib/tmpfiles.d/melissa-container.conf")"
+eq "the image enables home network HTTPS's root unit (ports shut by default)" yes \
+    "$(yes_no grep -q 'systemctl enable melissa-home-network.service; ' "$here/Containerfile")"
+eq "the CA's directory is root's alone" yes \
+    "$(yes_no grep -qx 'd /var/lib/melissa-container/home-network-ca 0700 root root -' "$here/rootfs/usr/lib/tmpfiles.d/melissa-container.conf")"
+eq "the server reads the certificate through the group" yes \
+    "$(yes_no grep -qx 'd /var/lib/melissa-container/home-network-tls 2750 root melissa -' "$here/rootfs/usr/lib/tmpfiles.d/melissa-container.conf")"
+eq "the server may start only the home network unit (polkit)" yes \
+    "$(yes_no grep -q '"start" && action.lookup("unit") === "melissa-home-network.service"' "$here/rootfs/usr/share/polkit-1/rules.d/55-melissa-home-network.rules")"
+eq "the unit gets the host's name" yes \
+    "$(yes_no grep -qx 'PassEnvironment=MELISSA_LAN_NAME' "$units/melissa-home-network.service")"
 eq "the image enables the reset units" yes \
     "$(yes_no grep -q 'melissa-factory-reset.path melissa-factory-reset.service; ' "$here/Containerfile")"
 eq "the image enables the backup units" yes \
@@ -793,8 +809,26 @@ eq "an environment variable wins" "auto 7000 127.0.0.2 0.0.0.0 <unset> no" "$(ke
 printf 'APP_ADDRESSES="10.0.0.5"\n' > "$tr_dir/install.env"
 eq "APP_ADDRESSES is kept" "<10.0.0.5>" "$(keptv | awk '{print $5}')"
 eq "APP_ADDRESSES= clears it" "<>" "$(keptv APP_ADDRESSES= | awk '{print $5}')"
-eq "no install.env: defaults" "auto 8080 127.0.0.1 0.0.0.0 <unset> auto|" "$(rm -f "$tr_dir/install.env"; keptv)"
-eq "install.sh writes every choice" yes "$(yes_if 'for k in UI_PORT UI_BIND BIND APP_PORT_BASE APP_ADDRESSES ALLOW_ADDRESS_MISMATCH SET_SYSCTLS HOST_TAILSCALE TAILSCALE_NAME DOCKER_FORWARD NET_CHECK NET_CHECK_HOST VERIFY; do grep -q "^$k=" "$here/install.sh" || exit 1; done')"
+eq "no install.env: defaults (the new UI port)" "auto 7381 127.0.0.1 0.0.0.0 <unset> auto|" "$(rm -f "$tr_dir/install.env"; keptv)"
+# The port move: an install.env without UI_PORT is an install that ran on 8080; it stays there.
+printf 'IMAGE=x\n' > "$tr_dir/install.env"
+got=$(keptv)
+eq "an older install.env without UI_PORT keeps 8080" 8080 "$(echo "$got" | awk '{print $2}')"
+eq "and says so" yes "$(yes_if '[[ $got == *"|"*UI_PORT=8080* ]]')"
+eq "UI_PORT moves it" 7381 "$(keptv UI_PORT=7381 | awk '{print $2}')"
+printf 'UI_PORT=8080\n' > "$tr_dir/install.env"
+eq "a reinstall keeps UI_PORT=8080" 8080 "$(keptv | awk '{print $2}')"
+lanv() { # the LAN ports and name install.sh ends up with (from install.env)
+    (unset LAN_NAME LAN_HTTP_PORT LAN_HTTPS_PORT LAN_BIND UI_PORT; export INSTALL_ENV="$tr_dir/install.env"
+     . "$here/install.sh"; echo "$LAN_HTTP_PORT $LAN_HTTPS_PORT $LAN_BIND <${LAN_NAME:-}>")
+}
+eq "LAN defaults" "7380 7383 0.0.0.0 <>" "$(rm -f "$tr_dir/install.env"; lanv)"
+printf 'LAN_HTTPS_PORT=8443\nLAN_NAME="home"\n' > "$tr_dir/install.env"
+eq "LAN choices are kept" "7380 8443 0.0.0.0 <home>" "$(lanv)"
+rm -f "$tr_dir/install.env"
+eq "install.sh writes every choice" yes "$(yes_if 'for k in UI_PORT UI_BIND BIND APP_PORT_BASE APP_ADDRESSES ALLOW_ADDRESS_MISMATCH SET_SYSCTLS HOST_TAILSCALE TAILSCALE_NAME DOCKER_FORWARD NET_CHECK NET_CHECK_HOST VERIFY LAN_NAME LAN_HTTP_PORT LAN_HTTPS_PORT LAN_BIND; do grep -q "^$k=" "$here/install.sh" || exit 1; done')"
+eq "the Quadlet publishes the LAN ports" yes "$(yes_if 'grep -q "^PublishPort=@LAN_BIND@:@LAN_HTTP_PORT@:7380$" "$here/melissa.container" && grep -q "^PublishPort=@LAN_BIND@:@LAN_HTTPS_PORT@:7383$" "$here/melissa.container"')"
+eq "install.sh fills every LAN placeholder" yes "$(yes_if 'for k in LAN_BIND LAN_HTTP_PORT LAN_HTTPS_PORT LAN_NAME; do grep -q "s#@$k@#" "$here/install.sh" || exit 1; done')"
 eq "the resolved HOST_TAILSCALE is what is stored" yes "$(yes_no grep -qx 'HOST_TAILSCALE=\$host_ts' "$here/install.sh")"
 rm -f "$tr_dir/install.env"
 
@@ -880,6 +914,20 @@ eq "SCHEDULE: a reinstall keeps the owner's" "sun-05" "$(unset SCHEDULE; INSTALL
     }
     skopeo() { echo "$SKOPEO_OUT"; }
     IMAGE=ghcr.io/svin24/melissa:edge AUTO_UPDATE=registry SCHEDULE=daily-03
+
+    # The LAN address for home network HTTPS (lan.json): private addresses only, null otherwise.
+    lan_out() { (ROUTE_SRC=$1; ip() { echo "203.0.113.1 via 192.0.2.254 dev eth0 src $ROUTE_SRC uid 0"; }; lan; cat "$STATUS/lan.json") | sed 's/,"updated":[0-9]*}$/}/'; }
+    eq "lan.json: a private address" '{"format":1,"ipv4":"192.168.1.20"}' "$(lan_out 192.168.1.20)"
+    eq "lan.json: 172.16/12" '{"format":1,"ipv4":"172.20.0.5"}' "$(lan_out 172.20.0.5)"
+    eq "lan.json: a public address is not named" '{"format":1,"ipv4":null}' "$(lan_out 203.0.113.7)"
+    eq "lan.json: 172.32 is not private" '{"format":1,"ipv4":null}' "$(lan_out 172.32.0.1)"
+    lan_out 10.0.0.9 >/dev/null; before=$(cat "$STATUS/lan.json")
+    sleep 1; lan_out 10.0.0.9 >/dev/null
+    eq "lan.json: unchanged content is not rewritten" "$before" "$(cat "$STATUS/lan.json")"
+    touch "$REQUESTS/lan-scan"
+    (ip() { echo "203.0.113.1 dev eth0 src 10.1.1.1 uid 0"; }; requests >/dev/null)
+    eq "lan-scan: the server's request writes it" '"ipv4":"10.1.1.1"' "$(grep -o '"ipv4":"[0-9.]*"' "$STATUS/lan.json")"
+    eq "lan-scan: the request is gone" no "$(yes_no test -e "$REQUESTS/lan-scan")"
 
     eq "OnCalendar: every day" '*-*-* 03:00:00' "$(on_calendar daily-03)"
     eq "OnCalendar: one weekday" 'Sun *-*-* 23:00:00' "$(on_calendar sun-23)"
