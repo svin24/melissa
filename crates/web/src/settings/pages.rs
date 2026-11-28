@@ -283,13 +283,23 @@ pub(crate) fn frame_head(
     head: SettingsHead<'_>,
     content: Markup,
 ) -> Markup {
-    // Members don't see the owner's sections (the gate refuses them anyway).
-    let owner = crate::auth::signed_in().is_none_or(|p| p.is_owner());
+    // Each person sees the sections they may open (the gate refuses the others anyway):
+    // members their Account and About, admins all but Reset.
+    let person = crate::auth::signed_in();
+    let may_open = |href: &str| match crate::auth::need(href) {
+        crate::auth::Need::Owner => person.as_ref().is_none_or(|p| p.is_owner()),
+        crate::auth::Need::Manager => person.as_ref().is_none_or(|p| p.manages()),
+        _ => true,
+    };
+    let managed_by = person
+        .as_ref()
+        .filter(|p| !p.manages())
+        .and_then(|_| f.owner_name.clone());
     // `GET /settings`: the list level, with each row's value.
     let list = super::list::current();
     let sections: Vec<SettingsSection<'_>> = SECTIONS
         .iter()
-        .filter(|s| owner || crate::auth::need(s.href) != crate::auth::Need::Owner)
+        .filter(|s| may_open(s.href))
         .map(|s| SettingsSection {
             href: s.href,
             label: s.label,
@@ -310,7 +320,15 @@ pub(crate) fn frame_head(
         f,
         &title,
         rail_for(Nav::Settings, f, None),
-        settings_frame_at(&sections, current, page, list.is_some(), head, content),
+        settings_frame_at(
+            &sections,
+            current,
+            page,
+            list.is_some(),
+            head,
+            content,
+            managed_by.as_deref(),
+        ),
     )
 }
 

@@ -32,7 +32,13 @@ The same command installs, upgrades and reinstalls; no checkout is needed. get.s
 
 1. checks for root, Linux, systemd, podman 5+, curl and bash;
 2. pulls `ghcr.io/svin24/melissa:$CHANNEL` (`edge` by default; `IMAGE=ghcr.io/svin24/melissa:<tag>` or
-   `@sha256:<digest>` for one image; on a reinstall without either, the image in install.env) with
+   `@sha256:<digest>` for one image; on a reinstall without either, the image in install.env). `beta` and
+   `stable` are GitHub Releases (DECISIONS "Release versions: YY.MM.N"): get.sh asks the public releases API
+   (`api.github.com/repos/svin24/melissa/releases`, no login) and pulls that version's tag, then names it
+   `:beta` or `:stable` locally. Stable is the newest release that is not a pre-release; beta is the newer of
+   the newest pre-release and the newest release (beta follows stable). A tag without a GitHub Release is
+   ignored. If GitHub answers with its anonymous rate limit (60 an hour per address) or an error, get.sh
+   stops and says so (retry later, or `IMAGE=...:<version>`, or edge). The pull uses
    `podman pull --signature-policy`: a temporary policy that rejects everything except that repository
    signed with Melissa's key, plus a temporary registries.d entry so podman reads the cosign signatures.
    The public key is pinned in get.sh itself (`MELISSA_KEY`, the same key as `melissa-signing.pub`;
@@ -67,9 +73,10 @@ sudo packaging/container/install.sh          # or: just install
 just container-smoke                         # sudo: k3s, Traefik, policies, RBAC, NodePort, pod-can't-reach-UI, UI
 ```
 It pulls `ghcr.io/svin24/melissa:edge` (`CHANNEL=edge`, the default): every master commit that passed the
-release gate. `CHANNEL=beta` follows beta tags (`vYY.MM.N-beta.K`) and `CHANNEL=stable` releases
-(`vYY.MM.N`) once there are any; until then install.sh stops with "there are no releases on the ... channel
-yet". `CHANNEL` given on a reinstall switches the channel (edge is ahead of beta, beta of stable, so a
+release gate. `CHANNEL=beta` follows the image `:beta` (moved by beta tags `vYY.MM.N-beta.K`, and by stable
+tags: beta follows stable) and `CHANNEL=stable` the image `:stable`, once there are any; until then install.sh
+stops with "there are no releases on the ... channel yet". (get.sh decides the version from GitHub Releases,
+see above.) `CHANNEL` given on a reinstall switches the channel (edge is ahead of beta, beta of stable, so a
 switch can go back to an older Melissa; install.sh says so). Before the first pull,
 install.sh makes podman require Melissa's signature on that repository (see "Updates"). `VERIFY=no` skips
 that; then only TLS to the registry protects the download.
@@ -599,8 +606,25 @@ tag from it, so a failing run revokes an earlier pass. CI runs this gate before 
 |---|---|
 | push to `master` | the edge version with `_` for `+`, e.g. `26.12.1-edge.1532_g9e2b5f1` (never moved), then `edge`; none for a push that only changes `docs/`, `README.md` or `AGENTS.md` (`edge` stays on the last image) |
 | tag `vYY.MM.N-beta.K` | `YY.MM.N-beta.K` (never moved), then `beta` |
-| tag `vYY.MM.N` | `YY.MM.N` (never moved), then `YY.MM` and `stable` |
+| tag `vYY.MM.N` | `YY.MM.N` (never moved), then `YY.MM`, `stable` and `beta` (beta follows stable) |
 | manual run | none: build and gate only |
+
+For a release tag, a last job (`release`, after `publish` and `verify`) creates the GitHub Release for it
+with generated notes: a normal release for `vYY.MM.N`, a **pre-release** for `vYY.MM.N-beta.K`. It is the
+only job with `contents: write`, and only a tag push runs it (nothing runs on ordinary master pushes beyond
+the edge publish). A tag whose image failed any gate has no Release.
+
+### Cutting a release
+1. Check the tag: `just release-check vYY.MM.N` (or `vYY.MM.N-beta.K`): the form, newer than every release
+   tag, the commit on master.
+2. Tag that commit and push the tag (`git tag vYY.MM.N && git push origin vYY.MM.N`). This is the owner's
+   step and the only one besides the next.
+3. Approve the `stable` environment when the `publish` job waits for it. CI then builds, runs both gates,
+   publishes and signs the image, verifies it as a device would and creates the GitHub Release (stable: a
+   release; beta: a pre-release), and moves `:beta` and `:stable` (a stable tag moves both).
+
+Nothing to upload by hand. A re-run of a failed tag build keeps an existing Release. To withdraw a release,
+delete the Release (devices then see the previous one); the image tags stay in the registry.
 
 - The version: a tag is its own (`scripts/version.sh --tag`, also `just release-check vYY.MM.N`: the
   form, newer than every release tag, the commit on master); a master build gets `YY.MM.N-edge.C+g<sha>`

@@ -695,9 +695,10 @@ async fn apps(ui: &Ui, member: Option<&str>) -> Topic {
                 .iter()
                 .filter(|a| {
                     member.is_none()
-                        || cx
-                            .looker
-                            .may_see(crate::app_list::person_of(a, &cx.owners).as_deref())
+                        || cx.looker.may_see(
+                            crate::app_list::person_of(a, &cx.owners).as_deref(),
+                            &a.name,
+                        )
                 })
                 .collect();
             // The apps that aren't running by name; the running ones as a count.

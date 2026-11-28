@@ -4,8 +4,14 @@
 #   push to master            build, gate, publish ghcr.io/svin24/melissa:<edge version>, then :edge
 #                             (not for docs-only pushes: see paths-ignore)
 #   push tag vYY.MM.N-beta.K  build, gate, publish :YY.MM.N-beta.K, then :beta
-#   push tag vYY.MM.N         build, gate, publish :YY.MM.N, then :YY.MM and :stable
+#   push tag vYY.MM.N         build, gate, publish :YY.MM.N, then :YY.MM, :stable and :beta (beta follows stable)
 #   workflow_dispatch         build and gate only; never publishes
+#
+# GitHub Releases (DECISIONS "Release versions: YY.MM.N"): once a tag's image is published and verified, the
+# `release` job creates the GitHub Release for the tag: a normal release for vYY.MM.N, a pre-release for
+# vYY.MM.N-beta.K, with generated notes. That is what get.sh reads for CHANNEL=beta and CHANNEL=stable, so a
+# tag whose image failed the gate, the signature or the verify has no release. The owner only pushes the tag
+# and approves the `stable` environment.
 #
 # Versions (DECISIONS "Release versions: YY.MM.N"): a tag is its own version (scripts/version.sh --tag
 # checks its form, that it is newer than every release tag and that it is on master); a master build is
@@ -329,7 +335,8 @@ jobs:
             case "$v" in
             *-beta.*) immutable=$v; moving=beta; moving_tag=beta ;;
             *-*) echo "::error::no channel for $v"; exit 1 ;;
-            *) immutable=$v; moving="${v%.*} stable"; moving_tag=stable ;;
+            # Beta follows stable (the tag is newer than every earlier one, so this is the newest release).
+            *) immutable=$v; moving="${v%.*} stable beta"; moving_tag=stable ;;
             esac ;;
           refs/heads/master)
             [ -n "$rev" ] || { echo "::error::image has no revision label"; exit 1; }
@@ -502,3 +509,31 @@ jobs:
       - name: Log out
         if: always()
         run: rm -rf "$RUNNER_TEMP/docker"
+
+  # Only for a release tag, only after the image is published, signed and verified. The one job with
+  # write access to the repository (contents: write, to create the Release); it checks nothing out and
+  # runs no repository code. Re-running it after a partial failure is fine: an existing Release is kept.
+  release:
+    needs: [publish, verify]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Create the GitHub Release
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG exists already; leaving it as it is"
+            exit 0
+          fi
+          case "$TAG" in
+          v*-beta.*) kind=(--prerelease --latest=false) ;;
+          v*-*) echo "::error::no release kind for $TAG"; exit 1 ;;
+          *) kind=(--latest) ;;
+          esac
+          gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes "${kind[@]}"

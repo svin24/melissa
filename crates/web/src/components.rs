@@ -1390,6 +1390,8 @@ pub fn file_panel_inner(p: &FilePanel<'_>) -> Markup {
                 }
                 noscript { button.(Btn::secondary()) type="submit" { "Upload" } }
             }
+            // How long files are kept is the owner's and admins' (2026-11-28).
+            @if crate::auth::signed_in().is_none_or(|p| p.manages()) {
             form.file-keep method="post" action=(p.keep_action) hx-post=(p.keep_action)
                 hx-target=(target) hx-swap="outerHTML" title=(p.keep) {
                 (crate::components::csrf_field())
@@ -1402,6 +1404,7 @@ pub fn file_panel_inner(p: &FilePanel<'_>) -> Markup {
                     }
                 }
                 noscript { button.(Btn::secondary()) type="submit" { "Save" } }
+            }
             }
         }
         // No empty-state prose (owner, 2026-11-20): the count in the heading says it.
@@ -2315,12 +2318,12 @@ fn inline_confirm(look: Btn, label: &str, question: &str, form: Markup) -> Marku
 // header, and each section's content. Built for more sections than Providers and Updates.
 
 pub use panel::{
-    glyph, inline_form, inline_number, inline_select, inline_select_with, inline_text_form,
-    overlay_dialog, panel, section_bar, setting_card, setting_card_with, setting_row,
-    setting_row_details, setting_row_full, setting_row_with, settings_frame_at, settings_tools_oob,
-    update_tab, update_tab_state, usage_table, Glyph, SettingsHead, SettingsSection, UpdateHint,
-    UsageRow, OVERLAY_BODY_ID, OVERLAY_ID, SETTINGS_MAIN_ID, SETTINGS_TOOLS_ID, UPDATE_HINT_URL,
-    UPDATE_STATE_ID, UPDATE_TAB_ID,
+    glyph, inline_form, inline_number, inline_select, inline_select_for, inline_select_with,
+    inline_text_form, overlay_dialog, panel, section_bar, setting_card, setting_card_with,
+    setting_row, setting_row_details, setting_row_full, setting_row_with, settings_frame_at,
+    settings_tools_oob, update_tab, update_tab_state, usage_table, Glyph, SettingsHead,
+    SettingsSection, UpdateHint, UsageRow, OVERLAY_BODY_ID, OVERLAY_ID, SETTINGS_MAIN_ID,
+    SETTINGS_TOOLS_ID, UPDATE_HINT_URL, UPDATE_STATE_ID, UPDATE_TAB_ID,
 };
 
 /// When a section last looked, and the button that looks again, e.g. "Checked just now ·
@@ -2430,8 +2433,9 @@ pub use agent::{
 mod apps;
 pub use apps::{
     app_details_panel, app_details_region, app_head_icon_oob, app_icon, app_icon_card, app_list,
-    app_logs_region, app_status, AppAsk, AppDetailsView, AppFact, AppGroup, AppList, AppLogsView,
-    AppRow, AppsEmpty, ShowChoice, APPS_LIST_ID, APP_DETAILS_ID,
+    app_logs_region, app_status, who_opens_card, AppAsk, AppDetailsView, AppFact, AppGroup,
+    AppList, AppLogsView, AppRow, AppsEmpty, ShowChoice, WhoOpensCard, WhoPerson, APPS_LIST_ID,
+    APP_DETAILS_ID, APP_WHO_ID,
 };
 mod help;
 pub use help::{
@@ -3140,8 +3144,96 @@ mod tests {
             always: Some("Always let Ada update Minecraft?"),
             quote: None,
             network: &[],
+            ask: None,
+            input: None,
+            agent_words: false,
         })
         .into_string()
+    }
+
+    /// A member's card never offers Allow or Always allow: it asks the owner and admins.
+    #[test]
+    fn a_members_card_asks_then_waits() {
+        let card = |state, asked| {
+            permission_card(&PermissionCard {
+                id: 3,
+                target: "c-3",
+                title: "Set up Minecraft?",
+                consequence: "Runs it.",
+                reason: "only the owner and admins can allow changes",
+                kind: "Runs software",
+                detail: None,
+                destructive: false,
+                permanent: false,
+                yes: "Set up",
+                no: "Decline",
+                state,
+                always: Some("Always let sam set up apps?"),
+                quote: None,
+                network: &[],
+                ask: Some(("alex or robin", asked)),
+                input: None,
+                agent_words: false,
+            })
+            .into_string()
+        };
+        let ask = card(ApprovalState::Pending, None);
+        assert!(ask.contains("Only alex or robin can allow this."), "{ask}");
+        assert!(ask.contains("/ui/confirmations/3/ask") && ask.contains("Not now"));
+        assert!(
+            !ask.contains("/approve") && !ask.contains("Always allow"),
+            "{ask}"
+        );
+        let waiting = card(ApprovalState::Pending, Some("10:42"));
+        assert!(waiting.contains("Waiting") && waiting.contains("Asked alex or robin at 10:42."));
+        assert!(
+            waiting.contains("/ui/confirmations/3/withdraw"),
+            "{waiting}"
+        );
+        assert!(!waiting.contains("/approve"));
+        let done = card(ApprovalState::Approved, Some("10:42"));
+        assert!(
+            done.contains("Allowed.") && !done.contains("You allowed"),
+            "{done}"
+        );
+    }
+
+    /// A member's request to run a command shows the command itself, under the assistant's
+    /// description of it (labelled as such).
+    #[test]
+    fn a_members_command_request_shows_the_real_command() {
+        let card = |input| {
+            permission_card(&PermissionCard {
+                id: 4,
+                target: "c-4",
+                title: "Run a command?",
+                consequence: "Tidy up old images",
+                reason: "destructive action",
+                kind: "Command",
+                detail: None,
+                destructive: true,
+                permanent: false,
+                yes: "Run it",
+                no: "Decline",
+                state: ApprovalState::Pending,
+                always: None,
+                quote: None,
+                network: &[],
+                ask: Some(("alex", None)),
+                input,
+                agent_words: true,
+            })
+            .into_string()
+        };
+        let html = card(Some(Some("rm -rf /var/lib/data")));
+        assert!(
+            html.contains("The assistant&#39;s description: ")
+                || html.contains("The assistant's description: "),
+            "{html}"
+        );
+        assert!(html.contains("<code>rm -rf /var/lib/data</code>"), "{html}");
+        let none = card(Some(None));
+        assert!(none.contains("didn"), "{none}");
     }
 
     #[test]
@@ -3163,6 +3255,9 @@ mod tests {
                 always: None,
                 quote,
                 network: &[],
+                ask: None,
+                input: None,
+                agent_words: false,
             })
             .into_string()
         };

@@ -463,6 +463,10 @@ pub(crate) async fn start(
     Query(q): Query<StartQuery>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
+    // The owner's alone, checked first (the gate checks too).
+    if let Some(r) = crate::settings::setup::owner_only() {
+        return r;
+    }
     let Some(env) = ui.settings.parts().backups.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };

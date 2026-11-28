@@ -34,6 +34,14 @@ pub struct Confirmation {
     /// shortened line ([`super::owner::quote_words`]). Shown to whoever decides ("You asked:
     /// …"); it never decides.
     pub owner_quote: Option<String>,
+    /// A member's request (their account id): asked in a turn a member started
+    /// ([`crate::people`]). Only an owner's or admin's own yes approves it (never a rule, No
+    /// permission prompts or Full access); the member asks for it, withdraws the ask or
+    /// declines it.
+    pub member: Option<String>,
+    /// When the member sent it to the owner and admins ("Ask for approval"); None: not
+    /// (or no longer) asked. Only asked requests show in Needs attention.
+    pub asked: Option<SystemTime>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +69,8 @@ pub enum ConfirmationEvent {
         id: ConfirmationId,
         verdict: Option<Verdict>,
     },
+    /// Still pending, changed: a member asked for it or withdrew the ask.
+    Changed(Confirmation),
 }
 
 struct Pending {
@@ -123,7 +133,7 @@ impl ConfirmationStore {
         reason: &str,
         rule: Option<RuleOffer>,
     ) -> (Confirmation, oneshot::Receiver<Verdict>) {
-        self.insert(task, tool, args, reason, rule, false, None)
+        self.insert(task, tool, args, reason, rule, false, None, None)
     }
 
     /// [`ConfirmationStore::request`] that only the user's own yes answers
@@ -135,7 +145,7 @@ impl ConfirmationStore {
         args: &Value,
         reason: &str,
     ) -> (Confirmation, oneshot::Receiver<Verdict>) {
-        self.insert(task, tool, args, reason, None, true, None)
+        self.insert(task, tool, args, reason, None, true, None, None)
     }
 
     /// [`ConfirmationStore::request_with`] (or, `user_only`, [`ConfirmationStore::request_user_only`])
@@ -152,7 +162,44 @@ impl ConfirmationStore {
         user_only: bool,
         quote: Option<String>,
     ) -> (Confirmation, oneshot::Receiver<Verdict>) {
-        self.insert(task, tool, args, reason, rule, user_only, quote)
+        self.insert(task, tool, args, reason, rule, user_only, quote, None)
+    }
+
+    /// A member's request ([`Confirmation::member`]): no rule, user-only, not asked yet.
+    pub fn request_member(
+        &self,
+        task: TaskId,
+        tool: &str,
+        args: &Value,
+        reason: &str,
+        member: &str,
+    ) -> (Confirmation, oneshot::Receiver<Verdict>) {
+        self.insert(
+            task,
+            tool,
+            args,
+            reason,
+            None,
+            true,
+            None,
+            Some(member.to_string()),
+        )
+    }
+
+    /// Member `member` sends their request `id` to the owner and admins (`asked`), or takes
+    /// the ask back. None: no such pending request of theirs.
+    pub fn set_asked(&self, id: ConfirmationId, member: &str, asked: bool) -> Option<Confirmation> {
+        let info = {
+            let mut inner = lock(&self.inner);
+            let p = inner.pending.get_mut(&id)?;
+            if p.info.member.as_deref() != Some(member) {
+                return None;
+            }
+            p.info.asked = asked.then(SystemTime::now);
+            p.info.clone()
+        };
+        let _ = self.events.send(ConfirmationEvent::Changed(info.clone()));
+        Some(info)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -165,6 +212,7 @@ impl ConfirmationStore {
         rule: Option<RuleOffer>,
         user_only: bool,
         owner_quote: Option<String>,
+        member: Option<String>,
     ) -> (Confirmation, oneshot::Receiver<Verdict>) {
         let (tx, rx) = oneshot::channel();
         let mut inner = lock(&self.inner);
@@ -180,6 +228,8 @@ impl ConfirmationStore {
             rule: rule.map(Box::new),
             user_only,
             owner_quote,
+            member,
+            asked: None,
         };
         inner.pending.insert(
             info.id,

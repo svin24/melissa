@@ -66,6 +66,7 @@ pub(crate) fn settings_routes() -> Router<Ui> {
         .route("/ui/people/invites/{id}/revoke", post(revoke_invite))
         .route("/ui/people/{id}/reset", post(reset_password))
         .route("/ui/people/{id}/remove", post(remove_member))
+        .route("/ui/people/{id}/role", post(set_role))
 }
 
 /// What a person reads for an error.
@@ -90,7 +91,9 @@ pub(crate) fn say(e: &AuthError) -> String {
         AuthError::UsernameTaken => "That username is taken.".into(),
         AuthError::UsernameInvalid(m) | AuthError::PasswordInvalid(m) => (*m).into(),
         AuthError::NotFound => "That person is gone.".into(),
-        AuthError::OwnerProtected => "The owner can't be removed.".into(),
+        AuthError::OwnerProtected => "The owner can't be removed or changed.".into(),
+        AuthError::NotAllowed => "Only the owner and admins can do this.".into(),
+        AuthError::RoleInvalid => "Choose Member or Admin.".into(),
         AuthError::Io(e) => {
             tracing::error!("login store: {e}");
             "Couldn't save that. Try again.".into()
@@ -532,6 +535,7 @@ fn now() -> u64 {
 fn role_word(role: Role) -> &'static str {
     match role {
         Role::Owner => "Owner",
+        Role::Admin => "Admin",
         Role::Member => "Member",
     }
 }
@@ -569,7 +573,7 @@ fn account_markup(
         password_open,
         notifications: match ui.settings.push() {
             Some(_) => PushStart::Ready {
-                owner: viewer.person.is_owner(),
+                owner: viewer.person.manages(),
             },
             None => PushStart::Unavailable,
         },
@@ -587,7 +591,12 @@ async fn account_page(
     Extension(viewer): Extension<Viewer>,
     Query(q): Query<AccountQuery>,
 ) -> Response {
-    let region = account_markup(&ui, &viewer, None, q.password.is_some());
+    account_for(&ui, &viewer, q.password.is_some()).await
+}
+
+/// Settings → Account for `viewer` (also a member's Settings list level).
+pub(crate) async fn account_for(ui: &Ui, viewer: &Viewer, password_open: bool) -> Response {
+    let region = account_markup(ui, viewer, None, password_open);
     ui.framed(|f| crate::settings::pages::frame_at(f, "Account", None, region))
         .await
         .into_response()
@@ -731,17 +740,26 @@ fn people_markup(
     let rows: Vec<PersonRow<'_>> = people
         .iter()
         .map(|p| {
-            let member = p.role == Role::Member;
+            // The owner's row has no select and no menu: the owner can't be changed.
+            let other = p.role != Role::Owner;
+            // Nobody changes their own role or removes themselves here.
+            let changeable = other && p.id != viewer.person.id;
             PersonRow {
                 username: &p.username,
-                role: if p.id == viewer.person.id {
-                    "Owner (you)"
-                } else {
-                    role_word(p.role)
+                role: match (p.role, p.id == viewer.person.id) {
+                    (Role::Owner, true) => "Owner (you)",
+                    (Role::Admin, true) => "Admin (you)",
+                    (role, _) => role_word(role),
                 },
                 since: format!("joined {}", ago(now, p.created)),
-                reset: member.then(|| format!("/ui/people/{}/reset", p.id)),
-                remove: member.then(|| format!("/ui/people/{}/remove", p.id)),
+                reset: changeable.then(|| format!("/ui/people/{}/reset", p.id)),
+                remove: changeable.then(|| format!("/ui/people/{}/remove", p.id)),
+                role_select: changeable.then(|| {
+                    (
+                        format!("/ui/people/{}/role", p.id),
+                        p.role.as_str().to_string(),
+                    )
+                }),
             }
         })
         .collect();
@@ -768,7 +786,10 @@ fn people_markup(
 async fn people_page(State(ui): State<Ui>, Extension(viewer): Extension<Viewer>) -> Response {
     let region = people_markup(&ui.auth, &viewer, None, None);
     let head = crate::components::SettingsHead {
-        lead: Some("Who can sign in to this Melissa. Members join with an invite link."),
+        lead: Some(
+            "Members chat with Melissa and open the apps you give them. Only the owner and \
+             admins install apps, change settings or approve risky actions.",
+        ),
         tools: None,
     };
     ui.framed(|f| crate::settings::pages::frame_head(f, "People", None, head, region))
@@ -798,13 +819,38 @@ async fn people_answer(
     .await
 }
 
+/// The `role` field of a form post (`member` or `admin`); None: not given.
+fn role_field(body: &[u8]) -> Option<String> {
+    std::str::from_utf8(body)
+        .ok()?
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("role="))
+        .map(str::to_string)
+}
+
 async fn create_invite(
     State(ui): State<Ui>,
     Extension(viewer): Extension<Viewer>,
     source: Source,
     headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
-    match ui.auth.create_invite(&viewer.person.id, &src(&source)) {
+    // "As a member" unless the form says "As an admin".
+    let role = match role_field(&body).as_deref() {
+        None | Some("member") => Role::Member,
+        Some(r) => match Role::parse_given(r) {
+            Some(r) => r,
+            None => {
+                let msg = say(&AuthError::RoleInvalid);
+                return people_answer(&ui, &viewer, &headers, None, Some((&msg, Tone::Caution)))
+                    .await;
+            }
+        },
+    };
+    match ui
+        .auth
+        .create_invite(&viewer.person.id, role, &src(&source))
+    {
         Ok(inv) => {
             let link = format!("{}/invite/{}", link_base(&headers), inv.token);
             people_answer(
@@ -878,6 +924,53 @@ async fn reset_password(
     }
 }
 
+/// How long a removed person's files are kept (the removal confirm says so).
+const REMOVED_FILES_SECS: u64 = 5 * 24 * 3600;
+
+#[derive(serde::Deserialize)]
+struct RoleIn {
+    role: String,
+}
+
+/// `POST /ui/people/{id}/role`: Member or Admin (the owner or an admin, with the password
+/// fresh: every `/ui/people` change is sensitive). The owner's role never changes.
+async fn set_role(
+    State(ui): State<Ui>,
+    Extension(viewer): Extension<Viewer>,
+    Path(id): Path<String>,
+    source: Source,
+    headers: HeaderMap,
+    Form(form): Form<RoleIn>,
+) -> Response {
+    let result = match Role::parse_given(&form.role) {
+        Some(role) => ui
+            .auth
+            .set_role(&id, role, &viewer.person.id, &src(&source)),
+        None => Err(AuthError::RoleInvalid),
+    };
+    match result {
+        Ok(p) => {
+            let what = match p.role {
+                Role::Admin => "an admin",
+                Role::Member => "a member",
+                Role::Owner => "the owner",
+            };
+            let msg = format!("{} is {what} now.", p.username);
+            people_answer(&ui, &viewer, &headers, None, Some((&msg, Tone::Ok))).await
+        }
+        Err(e) => {
+            people_answer(
+                &ui,
+                &viewer,
+                &headers,
+                None,
+                Some((&say(&e), Tone::Caution)),
+            )
+            .await
+        }
+    }
+}
+
 async fn remove_member(
     State(ui): State<Ui>,
     Extension(viewer): Extension<Viewer>,
@@ -892,6 +985,20 @@ async fn remove_member(
                 if let Err(e) = push.forget_user(&id) {
                     tracing::error!("forgetting a removed person's push subscriptions: {e}");
                 }
+            }
+            // Their own chat goes, their files are kept 5 days, their helpers and the apps
+            // only they could open move to the owner (2026-11-28).
+            let owner = ui.auth.owner().map(|o| o.id).unwrap_or_default();
+            if let Err(e) = ui
+                .lead
+                .agents()
+                .remove_person(&id, &owner, REMOVED_FILES_SECS)
+                .await
+            {
+                tracing::error!("removing {}'s chat: {e}", p.username);
+            }
+            if let Err(e) = ui.settings.app_people().forget(&id, &owner) {
+                tracing::error!("who can open apps, without {}: {e}", p.username);
             }
             let msg = format!("Removed {}.", p.username);
             people_answer(&ui, &viewer, &headers, None, Some((&msg, Tone::Ok))).await

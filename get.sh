@@ -27,13 +27,17 @@
 #
 # Which image:
 #   CHANNEL=edge      every master commit that passed the release gate (the default)
-#   CHANNEL=beta      vYY.MM.N-beta.K tags; CHANNEL=stable: vYY.MM.N tags. No release on that channel
-#                     yet: it stops and says so.
+#   CHANNEL=beta      the newest GitHub pre-release or release (beta follows stable);
+#   CHANNEL=stable    the newest GitHub release (not a pre-release). Both ask GitHub's public
+#                     releases API (no login) and install that version's image; a tag without a
+#                     GitHub Release does not count. No release on that channel yet, or GitHub not
+#                     answering (rate limit): it stops and says so.
 #   IMAGE=ghcr.io/svin24/melissa:<tag> or @sha256:<digest>: that image (it must be Melissa's).
 #   Neither, on a reinstall: the image the earlier install recorded (install.env).
 set -eu
 
 SIGNED_REPO=ghcr.io/svin24/melissa
+RELEASES_API='https://api.github.com/repos/svin24/melissa/releases?per_page=100'
 SYSTEMD_RUN=/run/systemd/system
 STATE=/var/lib/melissa-container
 LIBEXEC=/usr/local/libexec/melissa
@@ -116,6 +120,57 @@ pick_image() {
     err "this host runs $prev (install.env), not Melissa's published image. Reinstall it from"
     err "its checkout (packaging/container/install.sh), or set CHANNEL to move to the published image."
     return 1
+}
+
+# release_version CHANNEL: reads GitHub's releases JSON on stdin and prints the newest version
+# (no leading v) the channel offers: stable, the newest release that is not a pre-release; beta,
+# the newer of the newest pre-release and the newest release. Only tags of the right form count
+# for each kind (a release vYY.MM.N, a pre-release vYY.MM.N-beta.K), ordered as scripts/version.sh
+# does (a beta before its stable). Prints nothing when there is none.
+release_version() {
+    # One key per line, so no JSON parser is needed: tag_name comes before prerelease in each release.
+    tr '{},' '\n' | awk -v ch="$1" '
+        /^ *"tag_name" *:/ { s = $0; sub(/^[^:]*: *"/, "", s); sub(/".*/, "", s); tag = s; next }
+        /^ *"prerelease" *:/ {
+            if (tag == "") next
+            pre = ($0 ~ /true/); isbeta = (tag ~ /-beta\./)
+            ok = (tag ~ /^v[1-9][0-9]\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)(-beta\.[1-9][0-9]*)?$/)
+            if (ok && pre == isbeta && !(ch == "stable" && pre)) {
+                v = substr(tag, 2); k = 0; stable = 1
+                if (isbeta) { split(v, a, "-beta."); v = a[1]; k = a[2]; stable = 0 }
+                split(v, p, ".")
+                key = sprintf("%02d%02d%09d%d%09d", p[1], p[2], p[3], stable, k)
+                if (best == "" || key > best) { best = key; bestv = substr(tag, 2) }
+            }
+            tag = ""
+        }
+        END { if (bestv != "") print bestv }'
+}
+
+# latest_release CHANNEL FILE: the version beta or stable stands for now (stdout), from GitHub's
+# releases API (FILE holds the answer). Unauthenticated, so the limit is 60 requests an hour per
+# address: that, like any other failure, stops with a message and no guess.
+latest_release() {
+    code=$(curl -sS --max-time 30 -H 'Accept: application/vnd.github+json' \
+        -o "$2" -w '%{http_code}' "$RELEASES_API") || code=000
+    case "$code" in
+    200) ;;
+    403 | 429)
+        err "GitHub's limit for anonymous requests is used up (it resets within the hour). Try again"
+        err "later, or install an image you name: IMAGE=$SIGNED_REPO:<version> (or CHANNEL=edge)."
+        return 1 ;;
+    *)
+        err "could not read Melissa's releases from GitHub (HTTP $code). Try again later, or install"
+        err "an image you name: IMAGE=$SIGNED_REPO:<version> (or CHANNEL=edge)."
+        return 1 ;;
+    esac
+    ver=$(release_version "$1" < "$2")
+    if [ -z "$ver" ]; then
+        err "there are no releases on the $1 channel yet. Use the edge channel for now"
+        err "(the default: leave CHANNEL out)."
+        return 1
+    fi
+    echo "$ver"
 }
 
 # trust_files DIR: the pinned key, a signature policy that accepts nothing but Melissa's signed
@@ -226,9 +281,23 @@ main() {
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
     trust_files "$tmp" || exit 1
+    # beta and stable are GitHub's releases: the image to pull is that release's own version tag,
+    # then the channel's name is put on it (as a pull of the name would), so everything after is as
+    # for any other image.
+    pull=$image
+    case "$image" in
+    "$SIGNED_REPO":beta | "$SIGNED_REPO":stable)
+        say "asking GitHub for the newest ${image##*:} release"
+        ver=$(latest_release "${image##*:}" "$tmp/releases.json") || exit 1
+        say "${image##*:} is $ver"
+        pull=$SIGNED_REPO:$ver ;;
+    esac
     old=$(podman image inspect --format '{{.Id}}' "$image" 2>/dev/null || true)
-    say "pulling $image (signature required)"
-    id=$(verified_pull "$image" "$tmp") || exit 1
+    say "pulling $pull (signature required)"
+    id=$(verified_pull "$pull" "$tmp") || exit 1
+    if [ "$pull" != "$image" ]; then
+        podman tag "$id" "$image" || { err "could not name the image $image"; exit 1; }
+    fi
     say "signature ok: image $(printf '%.12s' "$id")"
     extract "$id" "$tmp" || exit 1
     upgrade_first "$image" "$old" "$id" "${1:-}" || exit 1

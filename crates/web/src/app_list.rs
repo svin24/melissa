@@ -22,12 +22,37 @@ use melissa_settings::prefs::Prefs;
 
 use crate::state::{App, Keeper};
 
-/// Who is looking: their account id and whether they are the owner.
+/// Who is looking: their account id and whether they are the owner (or an admin).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Looker {
     pub id: String,
     pub owner: bool,
+    /// Each app's "Who can open it" (set by [`crate::ui::Ui::apps_cx_for`]).
+    pub opens: Opens,
 }
+
+/// "Who can open it" for a [`Looker`]; None: not known here (then a member sees only the
+/// apps that are theirs).
+#[derive(Clone, Default)]
+pub(crate) struct Opens(pub Option<melissa_settings::app_people::AppPeople>);
+
+impl std::fmt::Debug for Opens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Opens(..)"
+        } else {
+            "Opens(None)"
+        })
+    }
+}
+
+/// Lookers compare by who they are.
+impl PartialEq for Opens {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for Opens {}
 
 impl Looker {
     /// The person signed in for this request. Routers without the sign-in gate (tests, the
@@ -36,19 +61,32 @@ impl Looker {
     pub(crate) fn current() -> Self {
         match crate::auth::signed_in() {
             Some(p) => Self {
-                owner: p.is_owner(),
+                // The owner and admins see every app.
+                owner: p.manages(),
                 id: p.id,
+                opens: Opens::default(),
             },
             None => Self {
                 id: String::new(),
                 owner: true,
+                opens: Opens::default(),
             },
         }
     }
 
-    /// May they see an app that is `person`'s (None: unknown)?
-    pub(crate) fn may_see(&self, person: Option<&str>) -> bool {
-        self.owner || (!self.id.is_empty() && person == Some(self.id.as_str()))
+    /// May they see app `app`, which is `person`'s (None: unknown)? A member: the apps "Who
+    /// can open it" gives them (2026-11-28; apps without a setting are everyone's).
+    pub(crate) fn may_see(&self, person: Option<&str>, app: &str) -> bool {
+        if self.owner {
+            return true;
+        }
+        if self.id.is_empty() {
+            return false;
+        }
+        match &self.opens.0 {
+            Some(opens) => opens.lets(&self.id, app),
+            None => person == Some(self.id.as_str()),
+        }
     }
 }
 
@@ -100,10 +138,10 @@ pub(crate) enum Show {
 
 impl Show {
     /// From `?by=`: `everyone` (or nothing), `me`, `unknown` or a person's id. Members always
-    /// see their own apps, whatever they ask for.
+    /// see every app they may open ([`Looker::may_see`]), whatever they ask for.
     pub(crate) fn parse(by: Option<&str>, looker: &Looker) -> Self {
         if !looker.owner {
-            return Self::Person(looker.id.clone());
+            return Self::Everyone;
         }
         match by.map(str::trim) {
             None | Some("" | "everyone") => Self::Everyone,
@@ -166,7 +204,7 @@ pub(crate) fn visible<'a>(
             icon: icon_of(&app.name, prefs),
             app,
         })
-        .filter(|l| looker.may_see(l.person.as_deref()))
+        .filter(|l| looker.may_see(l.person.as_deref(), &l.app.name))
         .collect()
 }
 
@@ -267,6 +305,7 @@ mod tests {
         Looker {
             id: "p-owner".into(),
             owner: true,
+            opens: Opens::default(),
         }
     }
 
@@ -274,6 +313,7 @@ mod tests {
         Looker {
             id: id.into(),
             owner: false,
+            opens: Opens::default(),
         }
     }
 
@@ -344,7 +384,41 @@ mod tests {
         // Unknown apps stay with the owner; a member without apps sees none.
         assert!(visible(&a, &member("p-cy"), &owners(), &p).is_empty());
         // An empty id never matches an unknown app.
-        assert!(!member("").may_see(None));
+        assert!(!member("").may_see(None, "forgejo"));
+    }
+
+    /// With "Who can open it" known (2026-11-28): apps without a setting are everyone's, a
+    /// setting decides for the rest, whoever the app was installed for.
+    #[test]
+    fn a_member_sees_the_apps_who_can_open_it_gives_them() {
+        use melissa_settings::app_people::{AppPeople, WhoOpens};
+        let opens = AppPeople::in_memory();
+        opens
+            .set(
+                "minecraft",
+                WhoOpens::Only {
+                    person: "p-ada".into(),
+                },
+            )
+            .unwrap();
+        opens
+            .set("jellyfin", WhoOpens::Chosen { people: vec![] })
+            .unwrap();
+        let ben = Looker {
+            opens: Opens(Some(opens.clone())),
+            ..member("p-ben")
+        };
+        let a = apps();
+        let p = Prefs::default();
+        assert_eq!(
+            names(&visible(&a, &ben, &owners(), &p)),
+            ["luanti", "syncthing", "nextcloud", "forgejo"]
+        );
+        let ada = Looker {
+            opens: Opens(Some(opens)),
+            ..member("p-ada")
+        };
+        assert!(ada.may_see(Some("p-ben"), "minecraft") && !ada.may_see(None, "jellyfin"));
     }
 
     #[test]
@@ -356,12 +430,9 @@ mod tests {
         assert_eq!(Show::parse(Some("unknown"), &o), Show::Unknown);
         assert_eq!(Show::parse(Some("<b>"), &o), Show::Everyone);
         let m = member("p-ada");
-        // A member asking for someone else's apps still gets their own.
-        assert_eq!(Show::parse(Some("p-ben"), &m), Show::Person("p-ada".into()));
-        assert_eq!(
-            Show::parse(Some("everyone"), &m),
-            Show::Person("p-ada".into())
-        );
+        // A member asking for someone's apps still gets every app they may open.
+        assert_eq!(Show::parse(Some("p-ben"), &m), Show::Everyone);
+        assert_eq!(Show::parse(Some("me"), &m), Show::Everyone);
         assert_eq!(Show::Person("p-owner".into()).key(&o), "me");
         assert_eq!(Show::Person("p-ben".into()).key(&o), "p-ben");
     }

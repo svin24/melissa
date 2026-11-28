@@ -266,7 +266,7 @@ fn sessions_expire_and_can_be_revoked() {
 fn invites_are_single_use_and_expire() {
     let f = Fixture::new();
     let owner = f.claimed().view.person;
-    let inv = f.auth.create_invite(&owner.id, "a").unwrap();
+    let inv = f.auth.create_invite(&owner.id, Role::Member, "a").unwrap();
     assert_eq!(f.auth.invites().len(), 1);
     assert!(f.auth.invite(&inv.token).is_some());
     assert!(f.auth.invite("forged").is_none());
@@ -296,7 +296,7 @@ fn invites_are_single_use_and_expire() {
     assert!(f.auth.invites().is_empty());
 
     // Expiry.
-    let late = f.auth.create_invite(&owner.id, "a").unwrap();
+    let late = f.auth.create_invite(&owner.id, Role::Member, "a").unwrap();
     f.advance(INVITE_SECS);
     assert!(f.auth.invite(&late.token).is_none());
     assert_eq!(
@@ -306,7 +306,7 @@ fn invites_are_single_use_and_expire() {
         AuthError::InviteInvalid
     );
     // Revoked.
-    let gone = f.auth.create_invite(&owner.id, "a").unwrap();
+    let gone = f.auth.create_invite(&owner.id, Role::Member, "a").unwrap();
     assert!(f.auth.revoke_invite(&gone.info.id, &owner.id, "a"));
     assert!(f.auth.invite(&gone.token).is_none());
 }
@@ -315,7 +315,7 @@ fn invites_are_single_use_and_expire() {
 fn reset_links_set_a_new_password_and_sign_out() {
     let f = Fixture::new();
     let owner = f.claimed().view.person;
-    let inv = f.auth.create_invite(&owner.id, "a").unwrap();
+    let inv = f.auth.create_invite(&owner.id, Role::Member, "a").unwrap();
     let bob = f
         .auth
         .accept_invite(&inv.token, "bob", "kid-password", "b", "")
@@ -353,7 +353,7 @@ fn reset_links_set_a_new_password_and_sign_out() {
 fn members_can_be_removed_but_never_the_owner() {
     let f = Fixture::new();
     let owner = f.claimed().view.person;
-    let inv = f.auth.create_invite(&owner.id, "a").unwrap();
+    let inv = f.auth.create_invite(&owner.id, Role::Member, "a").unwrap();
     let bob = f
         .auth
         .accept_invite(&inv.token, "bob", "kid-password", "b", "")
@@ -409,7 +409,10 @@ fn the_file_is_private_and_keeps_only_hashes() {
     let _ = std::fs::remove_dir_all(&dir);
     let f = Fixture::with(Auth::open(&dir).unwrap());
     let s = f.claimed();
-    let inv = f.auth.create_invite(&s.view.person.id, "a").unwrap();
+    let inv = f
+        .auth
+        .create_invite(&s.view.person.id, Role::Member, "a")
+        .unwrap();
     let file = dir.join(FILE_NAME);
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(!text.contains(&s.token) && !text.contains(&inv.token));
@@ -479,9 +482,8 @@ fn a_newer_melissas_login_store_is_read_and_never_written() {
     let s = f.claimed();
     let file = dir.join(FILE_NAME);
     let text = std::fs::read_to_string(&file).unwrap();
-    // Written in the current format, which the older images read too (an extra key).
     let mut doc: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(doc["format"], 1, "{text}");
+    assert_eq!(doc["format"], AUTH_FORMAT.current, "{text}");
     doc["format"] = 7.into();
     doc["passkeys"] = serde_json::json!([]);
     let newer = serde_json::to_string_pretty(&doc).unwrap();
@@ -534,7 +536,7 @@ fn sign_outs_last_while_a_newer_login_store_is_read_only() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
 
     // The store is writable again (here: back in this version's format): folded in.
-    doc["format"] = 1.into();
+    doc["format"] = AUTH_FORMAT.current.into();
     std::fs::write(&file, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
     let updated = Fixture::with(Auth::open(&dir).unwrap());
     assert!(updated.auth.session(&gone.token).is_none());
@@ -585,5 +587,175 @@ fn a_stale_setup_code_file_is_removed_once_claimed() {
     let again = Auth::open(&dir).unwrap();
     assert!(!dir.join(SETUP_FILE_NAME).exists());
     assert_eq!(again.setup_code().unwrap(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn join(f: &Fixture, by: &str, role: Role, name: &str) -> NewSession {
+    let inv = f.auth.create_invite(by, role, "a").unwrap();
+    assert_eq!(inv.info.role, role);
+    f.auth
+        .accept_invite(&inv.token, name, "member-password", "b", "")
+        .unwrap()
+}
+
+/// Owner, admins and members (2026-11-28): who may give which role, and the owner stays.
+#[test]
+fn roles_are_given_by_the_owner_and_admins_and_never_the_owners() {
+    let f = Fixture::new();
+    let owner = f.claimed().view.person;
+    let robin = join(&f, &owner.id, Role::Admin, "robin");
+    assert_eq!(robin.view.person.role, Role::Admin);
+    let sam = join(&f, &robin.view.person.id, Role::Member, "sam");
+    assert_eq!(sam.view.person.role, Role::Member);
+    let (r, s) = (&robin.view.person.id, &sam.view.person.id);
+
+    // An invite never makes an owner; a member gives nothing.
+    assert_eq!(
+        f.auth
+            .create_invite(&owner.id, Role::Owner, "a")
+            .unwrap_err(),
+        AuthError::RoleInvalid
+    );
+    assert_eq!(
+        f.auth.create_invite(s, Role::Member, "a").unwrap_err(),
+        AuthError::NotAllowed
+    );
+    assert_eq!(
+        f.auth.set_role(r, Role::Member, s, "a").unwrap_err(),
+        AuthError::NotAllowed
+    );
+    assert_eq!(
+        f.auth.reset_link(s, r, "a").unwrap_err(),
+        AuthError::NotAllowed
+    );
+    assert_eq!(
+        f.auth.remove_member(r, s, "a").unwrap_err(),
+        AuthError::NotAllowed
+    );
+
+    // The owner's role and password are the owner's alone.
+    assert_eq!(
+        f.auth
+            .set_role(&owner.id, Role::Member, r, "a")
+            .unwrap_err(),
+        AuthError::OwnerProtected
+    );
+    assert_eq!(
+        f.auth.set_role(s, Role::Owner, &owner.id, "a").unwrap_err(),
+        AuthError::RoleInvalid
+    );
+    assert_eq!(
+        f.auth.reset_link(r, &owner.id, "a").unwrap_err(),
+        AuthError::OwnerProtected
+    );
+    assert_eq!(
+        f.auth.remove_member(&owner.id, r, "a").unwrap_err(),
+        AuthError::OwnerProtected
+    );
+    assert!(f.auth.reset_link(&owner.id, &owner.id, "a").is_ok());
+
+    // An admin makes a member an admin; the session sees it at once.
+    f.auth.set_role(s, Role::Admin, r, "a").unwrap();
+    assert_eq!(f.auth.session(&sam.token).unwrap().person.role, Role::Admin);
+    assert!(f.actions().contains(&"auth.role_changed"));
+
+    // An admin made a member loses the links they made.
+    let pending = f.auth.create_invite(r, Role::Admin, "a").unwrap();
+    f.auth.set_role(r, Role::Member, &owner.id, "a").unwrap();
+    assert!(f.auth.invite(&pending.token).is_none());
+    assert_eq!(f.auth.role_of(r), Some(Role::Member));
+    assert_eq!(
+        f.auth.session(&robin.token).unwrap().person.role,
+        Role::Member
+    );
+}
+
+/// What an image that reads up to format 1 sees of a format-2 store.
+#[derive(Deserialize)]
+struct OldData {
+    accounts: Vec<OldAccount>,
+}
+
+#[derive(Deserialize)]
+struct OldAccount {
+    id: String,
+    role: OldRole,
+}
+
+#[derive(Deserialize, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+enum OldRole {
+    Owner,
+    Member,
+}
+
+const OLD_FORMAT: melissa_statefile::JsonFormat = melissa_statefile::Format {
+    name: "login store",
+    current: 1,
+    migrations: &[],
+    v1_marker: true,
+};
+
+/// Format 2: today's members stay members, the owner stays the owner; an older image reads
+/// the store read-only and finds only the owner, so it never lets an admin or a member in with
+/// the wider rights format 1 gave members.
+#[test]
+fn format_1_stores_migrate_and_older_images_see_only_the_owner() {
+    let dir = std::env::temp_dir().join(format!("melissa-auth-roles-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(FILE_NAME);
+    let hash = password::hash("member-password", Cost::Test).unwrap();
+    let v1 = serde_json::json!({
+        "format": 1,
+        "accounts": [
+            {"id": "p-ana", "username": "ana", "role": "owner", "hash": hash, "created": 1},
+            {"id": "p-bob", "username": "bob", "role": "member", "hash": hash, "created": 2},
+        ],
+        "invites": [],
+        "sessions": [],
+    });
+    std::fs::write(&file, serde_json::to_string(&v1).unwrap()).unwrap();
+
+    let f = Fixture::with(Auth::open(&dir).unwrap());
+    assert_eq!(f.auth.role_of("p-ana"), Some(Role::Owner));
+    assert_eq!(f.auth.role_of("p-bob"), Some(Role::Member));
+    let bob = f.auth.login("bob", "member-password", "b", "").unwrap();
+    let robin = join(&f, "p-ana", Role::Admin, "robin");
+    let pending = f.auth.create_invite("p-ana", Role::Admin, "a").unwrap();
+
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(doc["format"], 2);
+    assert_eq!(doc["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["people"].as_array().unwrap().len(), 2);
+
+    // The older image: read-only, the owner only.
+    let old = melissa_statefile::parse_json::<OldData>(
+        &file,
+        &OLD_FORMAT,
+        &std::fs::read(&file).unwrap(),
+    )
+    .unwrap();
+    assert!(old.read_only);
+    let ids: Vec<(&str, &OldRole)> = old
+        .value
+        .accounts
+        .iter()
+        .map(|a| (a.id.as_str(), &a.role))
+        .collect();
+    assert_eq!(ids, [("p-ana", &OldRole::Owner)]);
+
+    // Back on this version: everything is still there.
+    let again = Fixture::with(Auth::open(&dir).unwrap());
+    assert_eq!(
+        again.auth.session(&bob.token).unwrap().person.role,
+        Role::Member
+    );
+    assert_eq!(
+        again.auth.session(&robin.token).unwrap().person.role,
+        Role::Admin
+    );
+    assert_eq!(again.auth.invite(&pending.token).unwrap().role, Role::Admin);
     let _ = std::fs::remove_dir_all(&dir);
 }

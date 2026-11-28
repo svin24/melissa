@@ -429,8 +429,48 @@ impl FileBoxes {
         &self.inner.root
     }
 
-    fn now(&self) -> u64 {
+    /// "Now" on this store's clock (Unix seconds).
+    pub fn now(&self) -> u64 {
         (self.inner.clock)()
+    }
+
+    fn removals_path(&self) -> PathBuf {
+        self.inner.root.join("removals.json")
+    }
+
+    /// Boxes to remove as a whole, by key, when (Unix seconds).
+    fn removals(&self) -> BTreeMap<String, u64> {
+        match melissa_statefile::read_json(&self.removals_path(), &crate::formats::REMOVALS) {
+            Ok(l) => l.map(|l| l.value).unwrap_or_default(),
+            Err(e) => {
+                // Kept rather than guessed: the boxes stay until the list can be read.
+                tracing::error!("{e}; no box is removed meanwhile");
+                BTreeMap::new()
+            }
+        }
+    }
+
+    /// Remove `owner`'s whole box at `due` (Unix seconds; a removed person's files are kept
+    /// a few days first). The next [`FileBoxes::prune`] after `due` removes it. Audited
+    /// `files.box_removal`.
+    pub fn remove_box_at(&self, owner: &Principal, due: u64, actor: &str) -> io::Result<()> {
+        let key = Self::key(owner)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "not a file box"))?;
+        let mut list = self.removals();
+        list.insert(key.clone(), due);
+        melissa_statefile::save_json(
+            &self.removals_path(),
+            &crate::formats::REMOVALS,
+            &list,
+            true,
+        )
+        .map_err(io::Error::other)?;
+        self.audit(
+            "files.box_removal",
+            actor,
+            &format!("{key}'s box: removed at {due}"),
+        );
+        Ok(())
     }
 
     fn changed(&self, owner: &Principal) {
@@ -944,6 +984,37 @@ impl FileBoxes {
     pub fn prune(&self) -> Vec<(Principal, BoxFile)> {
         let now = self.now();
         let mut removed = Vec::new();
+        // Whole boxes whose time has come (a removed person's).
+        let mut list = self.removals();
+        let due: Vec<String> = list
+            .iter()
+            .filter(|(_, t)| **t <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in &due {
+            let Some(owner) = owner_of_key(key) else {
+                list.remove(key);
+                continue;
+            };
+            let files = self.list(&owner);
+            match self.remove_box(&owner, "files") {
+                Ok(_) => {
+                    list.remove(key);
+                    removed.extend(files.into_iter().map(|f| (owner.clone(), f)));
+                }
+                Err(e) => tracing::warn!("removing {key}'s box: {e}"),
+            }
+        }
+        if !due.is_empty() {
+            if let Err(e) = melissa_statefile::save_json(
+                &self.removals_path(),
+                &crate::formats::REMOVALS,
+                &list,
+                true,
+            ) {
+                tracing::warn!("saving the box removals: {e}");
+            }
+        }
         for owner in self.owners() {
             let keep = self.keep_for(&owner);
             if keep == Keep::Forever {
