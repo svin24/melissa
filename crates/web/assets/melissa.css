@@ -4199,6 +4199,8 @@ a.app-row-address:hover {
 /* "Who can open it" (2026-11-28): a radio list, the chosen people's checkboxes under
    "Chosen people", the plain line about the app's own address. */
 .who-card fieldset {
+  display: flex;
+  flex-direction: column;
   margin: 0;
   padding: 0;
   border: 0;
@@ -4831,6 +4833,15 @@ form.stack {
 form.inline {
   display: inline-block;
   margin-top: var(--space-3);
+}
+
+/* Invite someone: the link's role, then Create link (2026-11-28). */
+form.inline.invite-form {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: 0;
 }
 
 .field {

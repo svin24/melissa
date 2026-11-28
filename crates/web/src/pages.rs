@@ -843,6 +843,16 @@ pub fn queue(feed: &Feed, who: Who<'_>) -> Markup {
 
 /// The line under the composer on phones while device changes need the user's OK.
 const PERMISSION_CAPTION: &str = "Device changes require your permission.";
+/// The same line in a member's chat: their changes are requests (2026-11-28).
+const REQUEST_CAPTION: &str = "Device changes go to the owner or an admin as a request.";
+
+fn permission_caption() -> &'static str {
+    if crate::auth::signed_in().is_some_and(|p| !p.manages()) {
+        REQUEST_CAPTION
+    } else {
+        PERMISSION_CAPTION
+    }
+}
 
 /// What the slot above the composer says: that no provider is ready (`no_provider`; the
 /// owner gets a link to connect one), or nothing.
@@ -918,7 +928,7 @@ pub fn look_update(old: &ChatLook, new: &ChatLook, view: View) -> Markup {
             }
             @if old.caption != new.caption {
                 (oob_inner(COMPOSER_CAPTION_ID, html! {
-                    @if new.caption { (composer_caption(PERMISSION_CAPTION)) }
+                    @if new.caption { (composer_caption(permission_caption())) }
                 }))
             }
             @if old.no_provider != new.no_provider || old.owner != new.owner {
@@ -964,7 +974,7 @@ pub fn composer_box(v: &ChatView<'_>) -> Markup {
             enter_steers: v.enter_steers,
             placeholder: &placeholder,
             voice: v.voice,
-            caption: v.caption.then_some(PERMISSION_CAPTION),
+            caption: v.caption.then_some(permission_caption()),
         },
         v.draft,
         v.error,

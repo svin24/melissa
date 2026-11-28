@@ -447,7 +447,7 @@ pub fn people_region(v: &PeopleView<'_>) -> Markup {
                     Some("One link, one person, 24 hours. They choose their own password."),
                     // The role the link gives (2026-11-28), then Create link.
                     html! {
-                        form.inline method="post" action="/ui/people/invites" hx-post="/ui/people/invites"
+                        form.inline.invite-form method="post" action="/ui/people/invites" hx-post="/ui/people/invites"
                             hx-target={ "#" (PEOPLE_ID) } hx-swap="outerHTML" {
                             (csrf_field())
                             (super::inline_select_for(

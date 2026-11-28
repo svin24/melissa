@@ -329,9 +329,13 @@ impl Ui {
             })
             .map(|c| {
                 let a = approval_words(c.id, &c.tool, &c.reason, Some(&c.args), self);
-                let sub = match &a.detail {
-                    Some(d) => format!("{d} · waiting for you"),
-                    None => "Waiting for you".into(),
+                // A member's request waits for the owner or an admin, not for them.
+                let member = crate::auth::signed_in().is_some_and(|p| !p.manages());
+                let sub = match (&a.detail, member) {
+                    (Some(d), false) => format!("{d} · waiting for you"),
+                    (None, false) => "Waiting for you".into(),
+                    (Some(d), true) => format!("{d} · a request"),
+                    (None, true) => "A request".into(),
                 };
                 DetailWaiting {
                     kind: a.kind.to_string(),
