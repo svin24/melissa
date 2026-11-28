@@ -130,6 +130,8 @@ rm -f "$QUADLET" "$UNITDIR/melissa-update.path" "$UNITDIR/melissa-update.service
     "$UNITDIR/melissa-check.timer" "$UNITDIR/melissa-check.service" \
     "$LIBEXEC/melissa-host-update" "$SHARE/README.md" "$MODULES_FILE" \
     "$LIBEXEC/uninstall.sh" "$LIBEXEC/trust.sh" "$LIBEXEC/apparmor.sh"
+# The install files install.sh keeps for reinstalls (and their leftovers from a cut-off swap).
+rm -rf "$LIBEXEC/install" "$LIBEXEC"/install.new.* "$LIBEXEC"/install.old.*
 rmdir "$LIBEXEC" "$SHARE" 2>/dev/null || true
 if [ "$TIMER_OURS" = yes ]; then
     systemctl disable -q --now podman-auto-update.timer || true

@@ -2258,14 +2258,14 @@ everywhere modern hardware is"); nothing else. Why: "modern Linux devices with m
   kept in `<config>/app-people.json` (format 1; a missing entry is Everyone, so apps from before stay
   open; a new app starts as only the person who asked for it; a broken or newer file fails closed:
   members see no app). It covers menus, the Apps list, app links and agent tools, not the app's own
-  network address yet (after the MVP, PLAN 118 (a)); the card says so. **Removing a person** deletes
+  network address yet (after the MVP, PLAN 120 (a)); the card says so. **Removing a person** deletes
   their chats, moves their helpers to the owner and keeps their file box 5 days (`files/removals.json`),
   as the confirm says. **State:** `auth.json` format 2 (people with roles), `agents/registry.json`
   format 2 (each member's own chat in `personal`), so an older image that knows formats reads both
   read-only and never gives a member the wider rights members had before. Why fixed roles: a household
   needs "can change the device" or not; per-permission lists can come back as presets later.
   Alternatives: the presets of section 6c (more UI and more to get wrong for the MVP), hiding in the UI
-  only (rejected: any request bypasses it). Open items: PLAN question 118.
+  only (rejected: any request bypasses it). Open items: PLAN question 120.
 - **2026-11-28 — A whole-device restore brings the apps back after one confirmation (Option A).** Root reads
   each missing app's `app.json` from the run, checks it as a restore does (strict parse, names and paths) plus
   the spec, and writes the checked list to its status directory (`reinstall.json`). The server shows the owner
@@ -2298,3 +2298,14 @@ everywhere modern hardware is"); nothing else. Why: "modern Linux devices with m
   denylist, so state added later starts fresh until someone decides it is safe. Alternatives: a denylist (the
   previous fix: sign-ins and providers only), refuse unencrypted whole restores (loses the chats and files).
   Supersedes the "leaves out `auth/` and `providers.toml`" part of the entry above. PLAN question 113 (e).
+- **2026-11-28 — get.sh installs from the signed image, not from a source tarball (MVP "Install without
+  cloning").** The one-liner stays `curl -fsSL https://raw.githubusercontent.com/svin24/melissa/master/get.sh
+  | sudo sh`. get.sh pins Melissa's cosign public key, pulls the channel's image with a temporary podman
+  policy that accepts only that key, copies install.sh and its files out of the verified image
+  (`/usr/share/melissa/install`) and runs them. Why: the old get.sh ran an unsigned source tarball as root;
+  now only get.sh itself is unsigned, and it is short enough to read. Raw GitHub at master rather than a
+  release asset: it works before the first release, needs no release workflow, and a fix reaches new installs
+  at once; the trust is the same (GitHub over HTTPS). Alternatives: cosign on the host (not installed on most
+  hosts), writing the policy to `/etc` before the pull (changes the host before anything is verified), a
+  release asset (later, PLAN question 118 (a)). Upgrades through get.sh switch images with the host helper
+  (snapshot, rollback) before install.sh runs.

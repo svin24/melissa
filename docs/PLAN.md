@@ -78,10 +78,15 @@ form one k3s cluster. Design and runbook: `docs/design/INTERCONNECT-2026-11-27.m
   `/etc/sysctl.d/90-melissa-kubelet.conf` with a notice (restored by `uninstall.sh`). Data: the `melissa-var`
   volume (`/var`, with `/etc/melissa` and k3s's node password symlinked onto it); the container is recreated
   from the image at every start. `uninstall.sh` keeps the volume unless `--purge`.
-  One-line install (owner, 2026-11-27): `get.sh` at the repo root (`curl ... | sudo sh`) checks the host,
-  downloads the source tarball from codeload.github.com (master; `CHANNEL=stable`: the latest `v*` release
-  tag; `CHANNEL=beta`: the newest beta tag) into a temporary directory and runs install.sh from it. install.sh keeps `uninstall.sh`, `trust.sh` and
-  `apparmor.sh` in `/usr/local/libexec/melissa/`, so uninstall works without a checkout.
+  One-line install (owner, 2026-11-27; from the signed image since 2026-11-28, MVP "Install without
+  cloning"): `get.sh` at the repo root (`curl ... | sudo sh`, from raw.githubusercontent.com at master)
+  checks the host, pulls `ghcr.io/svin24/melissa:<CHANNEL>` under a temporary signature policy with
+  Melissa's public key pinned in get.sh, copies the install files out of that verified image
+  (`/usr/share/melissa/install`) and runs install.sh from them; nothing unverified runs. An upgrade of a
+  running install switches images through `melissa-host-update apply` first (snapshot, rollback).
+  install.sh keeps `uninstall.sh`, `trust.sh` and `apparmor.sh` in `/usr/local/libexec/melissa/`, and
+  all install files in `/usr/local/libexec/melissa/install/` (refreshed by the helper from every
+  verified image it switches to), so reinstall and uninstall work without a checkout. Q118.
 - **Network:** podman's default bridge. UI: host `127.0.0.1:8080` → container `:8081` → lead agent on its own
   loopback, nftables-filtered so pods can't reach it. Apps: NodePorts 30000–30079 published on `BIND`
   (0.0.0.0 by default since 2026-11-21); **who may open apps is Melissa's setting** (Settings → Apps, "Apps open
@@ -825,7 +830,7 @@ Minecraft server and lets them make their own agents.
   app links and agent tools. **It doesn't block the app's own network address yet: network enforcement
   (per-person filtering at the app's port, ties to section 4 and Q81) comes after the MVP.** Removing a
   person deletes their chats, moves their helpers to the owner and keeps their files 5 days. Built
-  2026-11-28; open items: question 118.
+  2026-11-28; open items: question 120.
 
 Build order: (1) logins: accounts, owner claim, invites, sessions, re-auth; (2) agents owned by a person and
 a lead-agent conversation per person; (3) permissions with presets and requests to the owner; (4) shared
@@ -2029,9 +2034,8 @@ Roadmap (rough, phases may overlap):
     the channel from Settings (101c) needs a safe downgrade path first: edge to beta or stable usually goes
     back to an older image and k3s datastore (the update path only restores snapshots on a rollback). (c)
     The Nix package still names its version from `crates/server/Cargo.toml` (0.0.2); give it the flake's
-    date and revision, or `0.0.0-dev`? (d) `get.sh CHANNEL=stable` uses GitHub's releases/latest, so a
-    stable release needs a GitHub Release (not only the tag), and a beta must not be published as a full
-    GitHub Release (mark it pre-release, or make none). (e) Old `:sha-<rev>` tags stay in the registry;
+    date and revision, or `0.0.0-dev`? (d) Done (2026-11-28): get.sh follows the image's channel tags
+    (`:beta`, `:stable`), no longer GitHub's releases/latest. (e) Old `:sha-<rev>` tags stay in the registry;
     no retention yet (101h).
 117. Settings → Help, open items (2026-11-28; section 6 "Settings → Help"). (a) The design's LAN HTTPS
     lines (port 7383, "Install the certificate") wait for phase 2 of HTTPS access; today the remote topic
@@ -2049,8 +2053,20 @@ Roadmap (rough, phases may overlap):
     redactor stays as a second pass, and lines are cut at a word's end after it. A bare `code` field is
     never kept (sign-in and setup codes). Messages with something filled in show as `[message left out]`;
     moving the detail into allowed fields is a per-call-site follow-up. (g) The member's note uses the owner's username, so it can start in lower case.
-118. Members & permissions, open items (2026-11-28; section 6c; DECISIONS "Members, admins and who can
-    open an app"). (a) **Network enforcement after the MVP:** "Who can open it" hides an app in Melissa
+118. Install without cloning, open items (2026-11-28; get.sh now installs from the signed image, see
+    "One-line install" above). (a) get.sh itself is fetched from `raw.githubusercontent.com/.../master`
+    over HTTPS only: it is the one unsigned step (it holds the pinned key). Add a release asset once stable
+    releases exist? (b) A key rotation needs a get.sh with both keys for a while (old installs' policy
+    keeps the old `keyPath` until install.sh runs again). (c) `--preflight` pulls the whole image, because
+    the checks ship in it; a small separate "installer" image or a signed file would make that cheaper.
+    (d) A channel switch through get.sh (CHANNEL given on a reinstall) restarts on the other image
+    without the helper's datastore snapshot, as install.sh did before (116b). (e) The helper refreshes
+    only `/usr/local/libexec/melissa/install/`; the installed helper, units and Quadlet still change
+    only when install.sh runs. (f) get.sh relies on podman honouring a per-user registries.d under
+    `$XDG_CONFIG_HOME` (podman 6) or `$HOME/.config` (older) for root; if it ever doesn't, the pull fails
+    closed ("no signature"), never open.
+120. Members & permissions, open items (2026-11-28; section 6c; DECISIONS "Members, admins and who can
+    open an app"). (Question 119 is kept for LAN HTTPS.) (a) **Network enforcement after the MVP:** "Who can open it" hides an app in Melissa
     and keeps agents off it, but the app's own address still answers anyone on the network (its own
     sign-in protects it); filtering per person needs to know who is behind a LAN address (Tailscale
     identity, Q80 (f), or a Melissa-side proxy). (b) Sharing a helper with a member has no UI yet: a member
@@ -2066,3 +2082,7 @@ Roadmap (rough, phases may overlap):
     newer image runs again. (g) The member chat's "Agent settings" menu item opens their Account; the
     model picker and the files' "Keep files for" are hidden from members (the server refuses both).
     (h) Backups, restore, reinstall and Help's diagnostics stay the owner's alone (not admins').
+    (i) Review follow-ups (2026-11-28): a stream ends at its next wake (at most 25 s) after a sign-out
+    or role change, not at once; an agent that works for a member keeps member limits even when the
+    owner or an admin talks to it (their answers still decide its requests); only an agent's own tools
+    (`agent:*`) carry a "Runs:" line, Melissa's tools are described from their checked arguments.

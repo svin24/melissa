@@ -4,10 +4,11 @@
 //! It decides who sees an app in Melissa (the Apps list, menus, its address) and for whom
 //! Melissa's agents act on it. The owner and admins always see and manage every app (the web
 //! layer checks the role first). It does not block the app's own address on the network: the
-//! app's own sign-in protects it there (PLAN Q117).
+//! app's own sign-in protects it there (PLAN Q120 (a)).
 //!
 //! An app without a setting is open to everyone (the apps from before this setting). A new
-//! app starts as "Only" the person who asked for it ([`AppPeople::created`]).
+//! app starts as "Only" the person who asked for it ([`AppPeople::created`]); its setting goes
+//! when it is removed ([`AppPeople::removed`]).
 
 use std::{
     collections::BTreeMap,
