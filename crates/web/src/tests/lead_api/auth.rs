@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use melissa_auth::{Auth, Cost, NewSession};
+use melissa_auth::{Auth, Cost, NewSession, Role};
 
 use super::*;
 use crate::auth::{COOKIE_PLAIN, CSRF_HEADER};
@@ -29,7 +29,9 @@ pub(super) fn claimed(auth: &Auth) -> NewSession {
 }
 
 pub(super) fn member(auth: &Auth, owner: &NewSession) -> NewSession {
-    let inv = auth.create_invite(&owner.view.person.id, "test").unwrap();
+    let inv = auth
+        .create_invite(&owner.view.person.id, Role::Member, "test")
+        .unwrap();
     auth.accept_invite(&inv.token, "bob", "member-password", "test", "Test")
         .unwrap()
 }
@@ -884,8 +886,8 @@ async fn people_invites_resets_and_removal() {
     )
     .await;
     assert!(
-        region.contains("The owner can&#39;t be removed.")
-            || region.contains("The owner can't be removed.")
+        region.contains("The owner can&#39;t be removed or changed.")
+            || region.contains("The owner can't be removed or changed.")
     );
     let (_, _, region) = send(&app, post(&format!("/ui/people/{}/remove", bob.id))).await;
     assert!(region.contains("Removed bob."));
@@ -899,8 +901,12 @@ async fn an_invite_expires_on_the_clock() {
     let (app, _) = app_signed_out(auth.clone());
     let body = "username=bob&password=member-password&again=member-password";
     let join = |path: &str| form_post(path, body).body(Body::from(body)).unwrap();
-    let a = auth.create_invite(&owner.view.person.id, "test").unwrap();
-    let b = auth.create_invite(&owner.view.person.id, "test").unwrap();
+    let a = auth
+        .create_invite(&owner.view.person.id, Role::Member, "test")
+        .unwrap();
+    let b = auth
+        .create_invite(&owner.view.person.id, Role::Member, "test")
+        .unwrap();
     let (a, b) = (
         format!("/invite/{}", a.token),
         format!("/invite/{}", b.token),

@@ -838,7 +838,9 @@ mod tests {
                 let owner = auth
                     .claim(&code, "ana", "owner-password", "test", "Test")
                     .unwrap();
-                let inv = auth.create_invite(&owner.view.person.id, "test").unwrap();
+                let inv = auth
+                    .create_invite(&owner.view.person.id, melissa_auth::Role::Member, "test")
+                    .unwrap();
                 let member = auth
                     .accept_invite(&inv.token, "bob", "member-password", "test", "Test")
                     .unwrap();

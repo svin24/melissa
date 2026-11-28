@@ -90,7 +90,9 @@ pub(crate) fn say(e: &AuthError) -> String {
         AuthError::UsernameTaken => "That username is taken.".into(),
         AuthError::UsernameInvalid(m) | AuthError::PasswordInvalid(m) => (*m).into(),
         AuthError::NotFound => "That person is gone.".into(),
-        AuthError::OwnerProtected => "The owner can't be removed.".into(),
+        AuthError::OwnerProtected => "The owner can't be removed or changed.".into(),
+        AuthError::NotAllowed => "Only the owner and admins can do this.".into(),
+        AuthError::RoleInvalid => "Choose Member or Admin.".into(),
         AuthError::Io(e) => {
             tracing::error!("login store: {e}");
             "Couldn't save that. Try again.".into()
@@ -532,6 +534,7 @@ fn now() -> u64 {
 fn role_word(role: Role) -> &'static str {
     match role {
         Role::Owner => "Owner",
+        Role::Admin => "Admin",
         Role::Member => "Member",
     }
 }
@@ -804,7 +807,10 @@ async fn create_invite(
     source: Source,
     headers: HeaderMap,
 ) -> Response {
-    match ui.auth.create_invite(&viewer.person.id, &src(&source)) {
+    match ui
+        .auth
+        .create_invite(&viewer.person.id, Role::Member, &src(&source))
+    {
         Ok(inv) => {
             let link = format!("{}/invite/{}", link_base(&headers), inv.token);
             people_answer(

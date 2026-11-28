@@ -79,17 +79,27 @@ pub enum AuthError {
     PasswordInvalid(&'static str),
     #[error("no such person")]
     NotFound,
-    #[error("the owner can't be removed")]
+    #[error("the owner can't be removed or changed")]
     OwnerProtected,
+    #[error("only the owner and admins can do this")]
+    NotAllowed,
+    #[error("a person can be a member or an admin")]
+    RoleInvalid,
     #[error("storage: {0}")]
     Io(String),
 }
 
+/// What a person may do (DECISIONS 2026-11-28 "Members and admins").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
-    /// Exactly one; claimed the box; can't be removed or demoted.
+    /// Exactly one; claimed the box; can't be removed or demoted. Only the owner resets or
+    /// deletes the device.
     Owner,
+    /// Almost everything the owner can: installs apps, changes settings, approves risky
+    /// actions, manages people (never the owner).
+    Admin,
+    /// Their own chat, the helpers and apps given to them, their own account. Never approves.
     Member,
 }
 
@@ -97,8 +107,23 @@ impl Role {
     pub fn as_str(self) -> &'static str {
         match self {
             Role::Owner => "owner",
+            Role::Admin => "admin",
             Role::Member => "member",
         }
+    }
+
+    /// `member` or `admin` (what a role select or an invite may give; never `owner`).
+    pub fn parse_given(s: &str) -> Option<Role> {
+        match s {
+            "member" => Some(Role::Member),
+            "admin" => Some(Role::Admin),
+            _ => None,
+        }
+    }
+
+    /// The owner or an admin: runs the device (settings, installs, approvals, people).
+    pub fn manages(self) -> bool {
+        matches!(self, Role::Owner | Role::Admin)
     }
 }
 
@@ -115,6 +140,11 @@ pub struct Person {
 impl Person {
     pub fn is_owner(&self) -> bool {
         self.role == Role::Owner
+    }
+
+    /// The owner or an admin ([`Role::manages`]).
+    pub fn manages(&self) -> bool {
+        self.role.manages()
     }
 }
 
@@ -162,6 +192,8 @@ pub struct InviteInfo {
     pub kind: InviteKind,
     /// For a reset: whose password.
     pub username: Option<String>,
+    /// For a join link: the role it gives (member or admin).
+    pub role: Role,
     pub created: u64,
     pub expires: u64,
 }
@@ -215,6 +247,14 @@ struct Invite {
     expires: u64,
     /// Account id of who made it, or `host`.
     by: String,
+    /// The role a join link gives (format 2; older links: member). An older Melissa ignores
+    /// it, and cannot use any link while the store is newer (read-only).
+    #[serde(default = "member_role")]
+    role: Role,
+}
+
+fn member_role() -> Role {
+    Role::Member
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -231,14 +271,87 @@ struct Session {
     label: String,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+/// The store in memory: every account in one list.
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(from = "DiskData", into = "DiskData")]
 struct Data {
+    accounts: Vec<Account>,
+    invites: Vec<Invite>,
+    sessions: Vec<Session>,
+}
+
+/// `auth.json` on disk (format 2): the owner in `accounts`, everyone else in `people`.
+///
+/// Format 1 kept everyone in `accounts` with role `owner` or `member`, and an image of that
+/// format gave every member wide access. An image that reads up to format 1 sees a format-2
+/// store as newer: it reads it read-only and finds only the owner in `accounts`, so an admin
+/// or member of this version is never let in there with rights they don't have here (their
+/// sessions name an account it doesn't know). The owner's sessions and the host's CLI keep
+/// working, so the owner can update again (PLAN Q112 f).
+#[derive(Default, Serialize, Deserialize)]
+struct DiskData {
     #[serde(default)]
     accounts: Vec<Account>,
+    #[serde(default)]
+    people: Vec<Account>,
     #[serde(default)]
     invites: Vec<Invite>,
     #[serde(default)]
     sessions: Vec<Session>,
+}
+
+impl From<DiskData> for Data {
+    fn from(d: DiskData) -> Self {
+        let mut accounts = d.accounts;
+        accounts.extend(d.people);
+        Self {
+            accounts,
+            invites: d.invites,
+            sessions: d.sessions,
+        }
+    }
+}
+
+impl From<Data> for DiskData {
+    fn from(d: Data) -> Self {
+        let (accounts, people) = d.accounts.into_iter().partition(|a| a.role == Role::Owner);
+        Self {
+            accounts,
+            people,
+            invites: d.invites,
+            sessions: d.sessions,
+        }
+    }
+}
+
+/// Format 1 → 2: every account but the owner moves from `accounts` to `people` (today's
+/// members stay members; the owner stays the owner).
+fn people_apart(doc: &mut serde_json::Value) -> Result<(), String> {
+    let Some(obj) = doc.as_object_mut() else {
+        return Err("not a JSON object".into());
+    };
+    let accounts = match obj.remove("accounts") {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(a)) => a,
+        Some(_) => return Err("`accounts` is not a list".into()),
+    };
+    let (owner, others): (Vec<_>, Vec<_>) = accounts
+        .into_iter()
+        .partition(|a| a.get("role").and_then(|r| r.as_str()) == Some("owner"));
+    if others
+        .iter()
+        .any(|a| a.get("role").and_then(|r| r.as_str()) != Some("member"))
+    {
+        return Err("an account has a role format 1 does not have".into());
+    }
+    let mut people = match obj.remove("people") {
+        Some(serde_json::Value::Array(p)) => p,
+        _ => Vec::new(),
+    };
+    people.extend(others);
+    obj.insert("accounts".into(), owner.into());
+    obj.insert("people".into(), people.into());
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -312,13 +425,16 @@ fn io(e: impl std::fmt::Display) -> AuthError {
 /// that must be saved (a sign-in, a new password) fails with a message saying why.
 ///
 /// So a change that takes access away (an account switched off, a narrower role) must not
-/// rely on a new field an older Melissa would ignore: bump the format **and** make the file
-/// unreadable to the older version (e.g. change a required field's type), so it refuses to
-/// start instead of letting someone in.
+/// rely on a new field an older Melissa would ignore: bump the format **and** make sure the
+/// older version can't read the account with more rights than it has here (format 2 keeps
+/// admins and members where format 1 doesn't look: [`DiskData`]), or can't read the file at
+/// all, so it refuses to start instead of letting someone in.
+///
+/// Format 2 (2026-11-28): admins; everyone but the owner under `people`; a join link's role.
 pub const AUTH_FORMAT: melissa_statefile::JsonFormat = melissa_statefile::Format {
     name: "login store",
-    current: 1,
-    migrations: &[],
+    current: 2,
+    migrations: &[people_apart],
     v1_marker: true,
 };
 
@@ -1009,23 +1125,33 @@ impl Auth {
     fn add_invite(
         &self,
         kind: InviteKind,
+        role: Role,
         by: &str,
         secs: u64,
         source: &str,
     ) -> Result<NewInvite, AuthError> {
+        if role == Role::Owner {
+            return Err(AuthError::RoleInvalid);
+        }
         let now = self.now();
         let token = secret::token().map_err(io)?;
         let mut inner = self.lock();
+        check_manager(&inner, by)?;
         let username = match &kind {
             InviteKind::Join => None,
             InviteKind::Reset { account } => {
-                let name = inner
+                let target = inner
                     .data
                     .accounts
                     .iter()
                     .find(|a| &a.id == account)
-                    .map(|a| a.username.clone())
                     .ok_or(AuthError::NotFound)?;
+                // Only the owner (or the host) resets the owner's password: an admin never
+                // takes the owner's account over.
+                if target.role == Role::Owner && by != target.id && by != "host" {
+                    return Err(AuthError::OwnerProtected);
+                }
+                let name = target.username.clone();
                 // One reset link per person: a new one replaces the old.
                 inner.data.invites.retain(|i| i.kind != kind);
                 Some(name)
@@ -1038,20 +1164,20 @@ impl Auth {
             created: now,
             expires: now + secs,
             by: by.to_string(),
+            role,
         };
-        let info = InviteInfo {
-            id: invite.id.clone(),
-            kind,
-            username: username.clone(),
-            created: now,
-            expires: invite.expires,
-        };
+        let info = invite_info(&inner, &invite);
         inner.data.invites.push(invite);
         let who = username_of(&inner, by);
         self.save(&mut inner)?;
         drop(inner);
         match &username {
-            None => self.emit("auth.invite_created", &who, source, info.id.clone()),
+            None => self.emit(
+                "auth.invite_created",
+                &who,
+                source,
+                format!("{} (as {})", info.id, role.as_str()),
+            ),
             Some(name) => self.emit(
                 "auth.reset_created",
                 &who,
@@ -1062,12 +1188,18 @@ impl Auth {
         Ok(NewInvite { token, info })
     }
 
-    /// An invite link for a new member (`by`: the owner's account id).
-    pub fn create_invite(&self, by: &str, source: &str) -> Result<NewInvite, AuthError> {
-        self.add_invite(InviteKind::Join, by, INVITE_SECS, source)
+    /// An invite link for a new member or admin (`by`: the owner's or an admin's account id).
+    pub fn create_invite(
+        &self,
+        by: &str,
+        role: Role,
+        source: &str,
+    ) -> Result<NewInvite, AuthError> {
+        self.add_invite(InviteKind::Join, role, by, INVITE_SECS, source)
     }
 
-    /// A password reset link for `account` (by the owner).
+    /// A password reset link for `account` (by the owner or an admin; the owner's own only by
+    /// the owner).
     pub fn reset_link(
         &self,
         by: &str,
@@ -1078,6 +1210,7 @@ impl Auth {
             InviteKind::Reset {
                 account: account.to_string(),
             },
+            Role::Member,
             by,
             RESET_SECS,
             source,
@@ -1089,6 +1222,7 @@ impl Auth {
         let owner = self.owner().ok_or(AuthError::NotFound)?;
         self.add_invite(
             InviteKind::Reset { account: owner.id },
+            Role::Member,
             "host",
             OWNER_RESET_SECS,
             "host",
@@ -1182,7 +1316,12 @@ impl Auth {
                 let account = Account {
                     id: secret::short_id("p").map_err(io)?,
                     username: username.clone(),
-                    role: Role::Member,
+                    // Never the owner, whatever the store says.
+                    role: if info.role == Role::Admin {
+                        Role::Admin
+                    } else {
+                        Role::Member
+                    },
                     hash,
                     created: now,
                 };
@@ -1212,7 +1351,7 @@ impl Auth {
                 "auth.invite_used",
                 &username,
                 source,
-                format!("joined as a member ({})", info.id),
+                format!("joined as {} ({})", info.role.as_str(), info.id),
             ),
             InviteKind::Reset { .. } => self.emit(
                 "auth.password_reset",
@@ -1241,6 +1380,16 @@ impl Auth {
         list
     }
 
+    /// The role of account `id` (None: no such person).
+    pub fn role_of(&self, id: &str) -> Option<Role> {
+        self.lock()
+            .data
+            .accounts
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.role)
+    }
+
     /// A person by account id.
     pub fn person(&self, id: &str) -> Option<Person> {
         self.lock()
@@ -1251,9 +1400,61 @@ impl Auth {
             .map(Account::person)
     }
 
-    /// Remove a member: their account, sessions and links. The owner can't be removed.
+    /// Make a member an admin or an admin a member (`by`: the owner or an admin). The owner's
+    /// role never changes. An admin made a member loses the links they made (an admin's invite
+    /// must not outlive their being one). Sessions take the new role at their next request.
+    pub fn set_role(
+        &self,
+        id: &str,
+        role: Role,
+        by: &str,
+        source: &str,
+    ) -> Result<Person, AuthError> {
+        if role == Role::Owner {
+            return Err(AuthError::RoleInvalid);
+        }
+        let mut inner = self.lock();
+        check_manager(&inner, by)?;
+        let account = inner
+            .data
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or(AuthError::NotFound)?;
+        if account.role == Role::Owner {
+            return Err(AuthError::OwnerProtected);
+        }
+        let before = account.role;
+        account.role = role;
+        let person = account.person();
+        if before == role {
+            return Ok(person);
+        }
+        if role == Role::Member {
+            inner.data.invites.retain(|i| i.by != id);
+        }
+        let who = username_of(&inner, by);
+        self.save(&mut inner)?;
+        drop(inner);
+        self.emit(
+            "auth.role_changed",
+            &who,
+            source,
+            format!(
+                "{} is now {} (was {})",
+                person.username,
+                role.as_str(),
+                before.as_str()
+            ),
+        );
+        Ok(person)
+    }
+
+    /// Remove a member or an admin (`by`: the owner or an admin): their account, sessions
+    /// and links, and the links they made. The owner can't be removed.
     pub fn remove_member(&self, id: &str, by: &str, source: &str) -> Result<Person, AuthError> {
         let mut inner = self.lock();
+        check_manager(&inner, by)?;
         let pos = inner
             .data
             .accounts
@@ -1269,6 +1470,7 @@ impl Auth {
             .data
             .invites
             .retain(|i| !matches!(&i.kind, InviteKind::Reset { account } if account == id));
+        inner.data.invites.retain(|i| i.by != id);
         let who = username_of(&inner, by);
         self.save(&mut inner)?;
         drop(inner);
@@ -1285,6 +1487,21 @@ impl Auth {
 fn session_alive(s: &Session, now: u64) -> bool {
     now.saturating_sub(s.last_seen) < SESSION_IDLE_SECS
         && now.saturating_sub(s.created) < SESSION_MAX_SECS
+}
+
+/// `by` is the owner, an admin or the host's CLI.
+fn check_manager(inner: &Inner, by: &str) -> Result<(), AuthError> {
+    if by == "host"
+        || inner
+            .data
+            .accounts
+            .iter()
+            .any(|a| a.id == by && a.role.manages())
+    {
+        Ok(())
+    } else {
+        Err(AuthError::NotAllowed)
+    }
 }
 
 fn username_of(inner: &Inner, account: &str) -> String {
@@ -1305,6 +1522,7 @@ fn invite_info(inner: &Inner, i: &Invite) -> InviteInfo {
             InviteKind::Join => None,
             InviteKind::Reset { account } => Some(username_of(inner, account)),
         },
+        role: i.role,
         created: i.created,
         expires: i.expires,
     }
