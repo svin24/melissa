@@ -12,7 +12,9 @@
 # starts running tailscaled later does not change Melissa's Tailscale on a reinstall (HOST_TAILSCALE=auto
 # decides again). The install prints one line with the values it kept.
 #   CHANNEL=edge                    which published image to follow: edge (every master commit that
-#                                   passed the release gate) or stable (tagged releases)
+#                                   passed the release gate), beta (vYY.MM.N-beta.K tags) or stable
+#                                   (vYY.MM.N tags). Set on a reinstall, it replaces the recorded image.
+#                                   A channel without releases yet stops the install and says so.
 #   IMAGE=ghcr.io/svin24/melissa:$CHANNEL
 #                                   image to run. Default: the one in install.env (a reinstall keeps
 #                                   it), else the published one. A registry image is pulled; a
@@ -72,8 +74,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/apparmor.sh"
 STATE=/var/lib/melissa-container
 INSTALL_ENV=${INSTALL_ENV:-$STATE/install.env}
+# CHANNEL given (not the default): the owner picks a channel, also on a reinstall.
+CHANNEL_SET=${CHANNEL:+yes}
 CHANNEL=${CHANNEL:-edge}
-case "$CHANNEL" in edge | stable) ;; *) echo "melissa-install: CHANNEL must be edge or stable" >&2; exit 2 ;; esac
+case "$CHANNEL" in edge | beta | stable) ;; *) echo "melissa-install: CHANNEL must be edge, beta or stable" >&2; exit 2 ;; esac
 # A reinstall keeps every choice of the earlier install (install.env, written by install_files),
 # unless the environment says otherwise: an explicit variable always wins. KEPT lists what was taken
 # from the file (printed once before the preflight).
@@ -92,8 +96,12 @@ keep() {
         KEPT="$KEPT $k=$v"
     done
 }
-# The image and its update mode go together: a new IMAGE gets that image's default mode.
-if [ -z "${IMAGE:-}" ]; then keep IMAGE AUTO_UPDATE; fi
+# The image and its update mode go together: a new IMAGE (or CHANNEL) gets that image's default mode.
+if [ -z "${IMAGE:-}" ] && [ -z "$CHANNEL_SET" ]; then keep IMAGE AUTO_UPDATE
+elif [ -z "${IMAGE:-}" ]; then
+    # Another channel of the published image: the owner's automatic-update choice stays.
+    case "$(prev_get IMAGE)" in "$SIGNED_REPO":*) keep AUTO_UPDATE ;; esac
+fi
 # SCHEDULE is also changed by Settings → Updates (it writes install.env).
 keep SCHEDULE VERIFY UI_PORT UI_BIND APP_PORT_BASE BIND APP_ADDRESSES ALLOW_ADDRESS_MISMATCH \
     SET_SYSCTLS HOST_TAILSCALE TAILSCALE_NAME DOCKER_FORWARD NET_CHECK NET_CHECK_HOST DRIVE_AUTOMOUNT
@@ -509,10 +517,31 @@ image() {
         case "$IMAGE" in
         localhost/*) die "no $IMAGE in root's image storage. Build it (just container-build) and load it:
   podman save -o melissa.tar localhost/melissa:dev && sudo IMAGE_ARCHIVE=melissa.tar $0" ;;
-        *) say "pulling $IMAGE"; podman pull "$IMAGE" ;;
+        *) say "pulling $IMAGE"; pull_image "$IMAGE" ;;
         esac
     fi
 }
+
+# pull_image <ref>: podman pull, and a channel tag that isn't published yet in words.
+pull_image() {
+    local log rc=0 out
+    log=$(mktemp)
+    # Progress shows as it comes; the text is kept for the error check.
+    podman pull "$1" 2>&1 | tee "$log" || rc=$?
+    out=$(tail -n 20 "$log"); rm -f "$log"
+    [ "$rc" = 0 ] && return 0
+    if no_such_tag "$out"; then
+        case "$1" in
+        "$SIGNED_REPO":beta | "$SIGNED_REPO":stable)
+            die "there are no releases on the ${1##*:} channel yet. Use CHANNEL=edge (the default) for now." ;;
+        esac
+        die "$1 is not in the registry"
+    fi
+    die "could not download $1 (see above)"
+}
+
+# no_such_tag <registry error text>: the registry answered that the tag doesn't exist (not a network error).
+no_such_tag() { grep -qiE 'manifest unknown|HTTP/[0-9.]+ 404' <<<"$1"; }
 
 sysctls() {
     [ "$SET_SYSCTLS" = yes ] || {
@@ -961,10 +990,14 @@ wait_for() { # seconds, description, command...
 case "${1:-}" in
 --preflight) preflight; exit $? ;;
 "") ;;
-*) sed -n '2,65p' "$0"; exit 2 ;;
+*) sed -n '2,67p' "$0"; exit 2 ;;
 esac
 
 [ -z "$KEPT" ] || say "kept from the previous install (install.env; an environment variable overrides):$KEPT"
+if [ -n "$CHANNEL_SET" ] && prev=$(prev_get IMAGE) && [ -n "$prev" ] && [ "$prev" != "$IMAGE" ]; then
+    say "CHANNEL=$CHANNEL: switching from $prev to $IMAGE (a channel behind the earlier one means an"
+    say "  older Melissa: edge is ahead of beta, beta of stable)"
+fi
 preflight || die "preflight failed (see above)"
 mkdir -p "$STATE"
 apparmor_setup

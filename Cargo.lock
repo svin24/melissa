@@ -1286,6 +1286,7 @@ dependencies = [
  "jiff",
  "libc",
  "melissa-statefile",
+ "melissa-version",
  "rustix",
  "serde",
  "serde_json",
@@ -1422,6 +1423,7 @@ dependencies = [
  "melissa-agent",
  "melissa-auth",
  "melissa-statefile",
+ "melissa-version",
  "rustix",
  "serde",
  "serde_json",
@@ -1441,6 +1443,13 @@ dependencies = [
  "thiserror",
  "toml",
  "tracing",
+]
+
+[[package]]
+name = "melissa-version"
+version = "0.0.2"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]
@@ -1477,6 +1486,7 @@ dependencies = [
  "melissa-push",
  "melissa-settings",
  "melissa-statefile",
+ "melissa-version",
  "melissa-voice",
  "pulldown-cmark",
  "ring",

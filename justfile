@@ -108,8 +108,8 @@ tokens mode="json":
 
 # --- container image (packaging/container) ---------------------------------------------
 # Build localhost/melissa:dev (rootless). --network=host: rootless pasta may be denied by SELinux.
-# Default version: melissa-server's (crates/server/Cargo.toml).
-melissa_version := `sed -n 's/^version = "\(.*\)"/\1/p' crates/server/Cargo.toml | head -1`
+# Default version: HEAD as an edge build (scripts/version.sh), or 0.0.0-dev outside a full git clone.
+melissa_version := `scripts/version.sh 2>/dev/null || echo 0.0.0-dev`
 container-build version=melissa_version:
     # SOURCE_DATE_EPOCH: the Nix dev shell exports 315532800 (1980), which podman uses as the image's
     # creation time (Settings shows it as "built"); use the last commit's time instead.
@@ -128,19 +128,25 @@ container-install:
         IMAGE=localhost/melissa:latest IMAGE_ARCHIVE=target/melissa-image.tar packaging/container/install.sh
     rm -f target/melissa-image.tar
 
-# Install the published, signed image (ghcr.io/svin24/melissa:edge; `CHANNEL=stable just install` for
-# releases) rootful with the Quadlet (sudo). No local build. Settings as env, as for container-install.
+# Install the published, signed image (ghcr.io/svin24/melissa:edge; `CHANNEL=beta` or `CHANNEL=stable` for
+# releases, once there are any) rootful with the Quadlet (sudo). No local build. Settings as env, as for container-install.
 install:
     sudo --preserve-env=CHANNEL,VERIFY,UI_PORT,UI_BIND,APP_PORT_BASE,BIND,APP_ADDRESSES,AUTO_UPDATE,SET_SYSCTLS \
         packaging/container/install.sh
 
-# Release check: all crate versions equal, and equal to the tag if given (`just release-check v0.0.3`).
+# Release check before tagging (`just release-check v26.12.0-beta.1`): the tag's form, newer than every
+# release tag, HEAD on origin/master. Prints the version. Without a tag: HEAD's edge version.
 release-check tag="":
-    scripts/release-check.sh {{quote(tag)}}
+    #!/usr/bin/env sh
+    set -eu
+    if [ -n {{quote(tag)}} ]; then exec scripts/version.sh --tag {{quote(tag)}}; fi
+    exec scripts/version.sh
 
 # install.sh's address checks, server.toml edits and Docker rules; melissa-setup's network check
-# (no root, no podman, no network); get.sh with stubbed curl and podman.
+# (no root, no podman, no network); get.sh with stubbed curl and podman; scripts/version.sh in a
+# throwaway git repository.
 container-test:
+    bash scripts/test-version.sh
     bash packaging/container/test-install.sh
     bash packaging/container/test-melissa-setup.sh
     sh packaging/container/test-get.sh

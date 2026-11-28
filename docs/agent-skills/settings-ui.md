@@ -220,7 +220,9 @@ update status/actions, or adding a Settings section. Load the `melissa-ui` skill
   `git pull && just demo`.
 - Automatic updates card (registry images only): the switch (`POST /ui/settings/updates/auto`, warning while
   off), When (`POST /ui/settings/updates/when`, day + whole hour, times in the owner's time format via
-  `crate::time_format::Hours`) and Channel (Edge only for now).
+  `crate::time_format::Hours`) and Channel (only the followed channel can be picked; the others give the
+  reason from status.json's `channels`: "not available yet", "no releases yet", "switching comes later").
+  A followed channel without a release (`no_release` from the helper) shows "No releases yet", not an error.
 - Time format (Settings → About → This device, with the device name): Follow browser (Accept-Language), 24-hour
   or 12-hour, `time_format` in `ui.toml`. Use `Hours::pick(prefs.time_format, &headers)` wherever a page shows
   a time of day.

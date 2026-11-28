@@ -332,7 +332,7 @@ async fn handshake(
 ) -> Result<Ready, agent_client_protocol::Error> {
     let init = InitializeRequest::new(ProtocolVersion::V1)
         .client_capabilities(ClientCapabilities::new())
-        .client_info(Implementation::new("melissa", env!("CARGO_PKG_VERSION")));
+        .client_info(Implementation::new("melissa", melissa_version::BUILD));
     let init = cx.send_request(init).block_task().await?;
     if init.protocol_version != ProtocolVersion::V1 {
         return Err(

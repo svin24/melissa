@@ -17,14 +17,17 @@
 # Which source it downloads:
 #   MELISSA_REF set   that branch, tag or commit
 #   CHANNEL=edge      master (the default; the edge image is built from master)
-#   CHANNEL=stable    the latest release tag (v*), read from the redirect of
+#   CHANNEL=beta      the newest beta tag (vYY.MM.N-beta.K) in https://github.com/svin24/melissa/tags.atom
+#                     (no API token). No beta yet: it stops and says to use edge.
+#   CHANNEL=stable    the latest release tag (vYY.MM.N), read from the redirect of
 #                     https://github.com/svin24/melissa/releases/latest (no API token). No release
-#                     yet: it stops and says to use edge.
+#                     yet (or the latest is a beta): it stops and says to use edge.
 # Nothing else is downloaded here; install.sh then pulls the container image.
 set -eu
 
 REPO=svin24/melissa
 RELEASES_LATEST=https://github.com/$REPO/releases/latest
+TAGS_FEED=https://github.com/$REPO/tags.atom
 TARBALL_BASE=https://codeload.github.com/$REPO/tar.gz
 SYSTEMD_RUN=/run/systemd/system
 
@@ -75,10 +78,22 @@ valid_ref() {
 latest_tag() {
     loc=$(get_curl -I "$RELEASES_LATEST" 2>/dev/null | tr -d '\r' | sed -n 's/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]: *//p' | tail -n 1)
     case "$loc" in
+    */releases/tag/v*-*) return 1 ;; # a beta (or another pre-release) is not a stable release
     */releases/tag/v*) tag=${loc##*/releases/tag/} ;;
     *) return 1 ;;
     esac
     valid_ref "$tag" || return 1
+    echo "$tag"
+}
+
+# latest_beta_tag: the newest vYY.MM.N-beta.K tag in GitHub's tags feed (stdout), or status 1.
+latest_beta_tag() {
+    tag=$(get_curl "$TAGS_FEED" 2>/dev/null \
+        | grep -o '/releases/tag/v[1-9][0-9]\.[01][0-9]\.[0-9][0-9]*-beta\.[1-9][0-9]*"' \
+        | sed 's|^/releases/tag/||; s|"$||' \
+        | awk -F'[v.-]' '{ printf "%02d%02d%09d%09d %s\n", $2, $3, $4, $6, $0 }' \
+        | sort | tail -n 1 | cut -d' ' -f2)
+    [ -n "$tag" ] && valid_ref "$tag" || return 1
     echo "$tag"
 }
 
@@ -91,12 +106,17 @@ pick_ref() {
     fi
     case "${CHANNEL:-edge}" in
     edge) echo master ;;
+    beta)
+        latest_beta_tag && return 0
+        echo "melissa-get: there is no beta release yet ($TAGS_FEED has no vYY.MM.N-beta.K tag)." >&2
+        echo "melissa-get: use the edge channel (the default: leave CHANNEL out), or set MELISSA_REF." >&2
+        return 1 ;;
     stable)
         latest_tag && return 0
         echo "melissa-get: there is no stable release yet ($RELEASES_LATEST has no v* tag)." >&2
         echo "melissa-get: use the edge channel (the default: leave CHANNEL out), or set MELISSA_REF." >&2
         return 1 ;;
-    *) echo "melissa-get: CHANNEL must be edge or stable" >&2; return 1 ;;
+    *) echo "melissa-get: CHANNEL must be edge, beta or stable" >&2; return 1 ;;
     esac
 }
 

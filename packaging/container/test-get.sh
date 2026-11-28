@@ -38,6 +38,7 @@ EOF
 cat > "$bin/curl" <<'EOF'
 #!/bin/sh
 echo "$*" >> "$FAKE_LOG"
+case "$*" in *tags.atom) [ -n "${FAKE_FEED:-}" ] || exit 22; cat "$FAKE_FEED"; exit 0 ;; esac
 out=
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -78,7 +79,25 @@ eq "ref: a branch with a slash" feature/x "$(MELISSA_REF=feature/x; pick_ref)"
 for bad in '-x' 'a..b' 'a b' 'a;b' '$(x)'; do
     eq "ref: refuses MELISSA_REF '$bad'" no "$(MELISSA_REF=$bad; pick_ref >/dev/null 2>&1 && echo yes || echo no)"
 done
-eq "ref: unknown channel" "melissa-get: CHANNEL must be edge or stable" "$(CHANNEL=nightly; unset MELISSA_REF; pick_ref 2>&1)"
+eq "ref: unknown channel" "melissa-get: CHANNEL must be edge, beta or stable" "$(CHANNEL=nightly; unset MELISSA_REF; pick_ref 2>&1)"
+# Beta: the newest beta tag in the tags feed (by version, not by the feed's order).
+cat > "$t/feed" <<'EOF'
+<feed><entry><title>v26.12.0</title><link rel="alternate" type="text/html" href="https://github.com/svin24/melissa/releases/tag/v26.12.0"/></entry>
+<entry><title>v26.12.0-beta.10</title><link rel="alternate" type="text/html" href="https://github.com/svin24/melissa/releases/tag/v26.12.0-beta.10"/></entry>
+<entry><title>v26.12.0-beta.9</title><link rel="alternate" type="text/html" href="https://github.com/svin24/melissa/releases/tag/v26.12.0-beta.9"/></entry>
+<entry><title>v26.11.3-beta.20</title><link rel="alternate" type="text/html" href="https://github.com/svin24/melissa/releases/tag/v26.11.3-beta.20"/></entry>
+<entry><title>bad</title><link rel="alternate" type="text/html" href="https://github.com/svin24/melissa/releases/tag/v26.12.0-beta.11;x"/></entry></feed>
+EOF
+: > "$FAKE_LOG"
+eq "ref: beta is the newest beta tag" v26.12.0-beta.10 "$(CHANNEL=beta FAKE_FEED=$t/feed; export FAKE_FEED; unset MELISSA_REF; pick_ref)"
+eq "ref: beta asks GitHub's tags feed" "--proto =https --tlsv1.2 -fsS https://github.com/svin24/melissa/tags.atom" "$(cat "$FAKE_LOG")"
+printf '<feed><entry><title>v26.12.0</title><link href="https://github.com/svin24/melissa/releases/tag/v26.12.0"/></entry></feed>\n' > "$t/feed0"
+out=$(CHANNEL=beta FAKE_FEED=$t/feed0; export FAKE_FEED; unset MELISSA_REF; pick_ref 2>&1)
+has "ref: no beta yet: says so" "there is no beta release yet" "$out"
+has "ref: no beta yet: points to edge" "use the edge channel" "$out"
+eq "ref: no feed: refused" no "$(CHANNEL=beta; unset FAKE_FEED MELISSA_REF; pick_ref >/dev/null 2>&1 && echo yes || echo no)"
+eq "ref: stable never takes a beta" no \
+    "$(CHANNEL=stable FAKE_LOCATION=https://github.com/svin24/melissa/releases/tag/v26.12.0-beta.1; export FAKE_LOCATION; unset MELISSA_REF; pick_ref >/dev/null 2>&1 && echo yes || echo no)"
 : > "$FAKE_LOG"
 eq "ref: stable is the latest release" v1.2.3 \
     "$(CHANNEL=stable FAKE_LOCATION=https://github.com/svin24/melissa/releases/tag/v1.2.3; export FAKE_LOCATION; unset MELISSA_REF; pick_ref)"

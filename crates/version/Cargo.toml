@@ -1,0 +1,13 @@
+[package]
+name = "melissa-version"
+version = "0.0.2"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Melissa's release version (YY.MM.N, -beta.K, -edge.N+g<sha>): parse, print, order, channel"
+
+[dependencies]
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

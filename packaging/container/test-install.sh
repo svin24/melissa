@@ -733,15 +733,43 @@ rm -rf "$fw"
 # --- which image: published by default, a reinstall keeps the recorded one ------------------
 tr_dir=$(mktemp -d)
 img() { # [VAR=value ...]: IMAGE and AUTO_UPDATE as install.sh picks them
-    (unset IMAGE AUTO_UPDATE; export INSTALL_ENV="$tr_dir/install.env"
+    (unset IMAGE AUTO_UPDATE CHANNEL; export INSTALL_ENV="$tr_dir/install.env"
      for kv in "$@"; do export "${kv?}"; done
      . "$here/install.sh"; echo "$IMAGE $AUTO_UPDATE")
 }
 eq "fresh install: published edge, registry updates" "ghcr.io/svin24/melissa:edge registry" "$(img)"
 eq "CHANNEL=stable" "ghcr.io/svin24/melissa:stable registry" "$(img CHANNEL=stable)"
-eq "CHANNEL must be edge or stable" no "$(yes_if '(export INSTALL_ENV=/nonexistent CHANNEL=nightly; . "$here/install.sh")')"
+eq "CHANNEL=beta" "ghcr.io/svin24/melissa:beta registry" "$(img CHANNEL=beta)"
+eq "CHANNEL must be edge, beta or stable" no "$(yes_if '(export INSTALL_ENV=/nonexistent CHANNEL=nightly; . "$here/install.sh")')"
 printf 'IMAGE=localhost/melissa:latest\nAUTO_UPDATE=off\n' > "$tr_dir/install.env"
 eq "reinstall keeps a local build and its update mode" "localhost/melissa:latest off" "$(img)"
+eq "CHANNEL on a reinstall moves a local build to the channel" "ghcr.io/svin24/melissa:beta registry" "$(img CHANNEL=beta)"
+printf 'IMAGE=ghcr.io/svin24/melissa:edge\nAUTO_UPDATE=off\n' > "$tr_dir/install.env"
+eq "reinstall without CHANNEL keeps the channel" "ghcr.io/svin24/melissa:edge off" "$(img)"
+eq "CHANNEL on a reinstall switches it, automatic updates stay off" "ghcr.io/svin24/melissa:stable off" \
+    "$(img CHANNEL=stable)"
+eq "IMAGE wins over CHANNEL" "ghcr.io/svin24/melissa:26.12.0 registry" \
+    "$(img CHANNEL=beta IMAGE=ghcr.io/svin24/melissa:26.12.0)"
+printf 'IMAGE=ghcr.io/svin24/melissa:stable\nAUTO_UPDATE=registry\nUI_PORT=9090\n' > "$tr_dir/install.env"
+eq "CHANNEL=edge (the default, but given) switches a stable install back" "ghcr.io/svin24/melissa:edge registry" \
+    "$(img CHANNEL=edge)"
+eq "a channel switch keeps the other choices and doesn't list IMAGE as kept" " AUTO_UPDATE=registry UI_PORT=9090" \
+    "$(unset IMAGE AUTO_UPDATE UI_PORT; export INSTALL_ENV="$tr_dir/install.env" CHANNEL=beta; . "$here/install.sh"; echo "$KEPT" | grep -o ' AUTO_UPDATE=[a-z]*\| UI_PORT=[0-9]*\| IMAGE=[^ ]*' | paste -sd '')"
+# A channel with nothing published: the pull says so in words, a network error doesn't.
+pull_out() { # <podman pull output> <status> <ref>: what pull_image says, and whether it stopped
+    (PULL_SAYS=$1 PULL_RC=$2
+     podman() { echo "$PULL_SAYS"; return "$PULL_RC"; }
+     die() { echo "die: $*"; exit 1; }
+     pull_image "$3" 2>&1; echo "rc=$?") 2>&1 | tail -n 2 | paste -sd ' '
+}
+missing='Error: initializing source docker://ghcr.io/svin24/melissa:beta: reading manifest beta in ghcr.io/svin24/melissa: manifest unknown'
+eq "no beta release yet: said in words" \
+    "$missing die: there are no releases on the beta channel yet. Use CHANNEL=edge (the default) for now." \
+    "$(pull_out "$missing" 125 ghcr.io/svin24/melissa:beta)"
+eq "a network error is not 'no releases'" \
+    "Error: pinging container registry ghcr.io: connection refused die: could not download ghcr.io/svin24/melissa:stable (see above)" \
+    "$(pull_out "Error: pinging container registry ghcr.io: connection refused" 125 ghcr.io/svin24/melissa:stable)"
+eq "a pull that works" "Writing manifest rc=0" "$(pull_out "Writing manifest" 0 ghcr.io/svin24/melissa:edge)"
 eq "IMAGE moves a local build to the published one" "ghcr.io/svin24/melissa:edge registry" \
     "$(img IMAGE=ghcr.io/svin24/melissa:edge)"
 eq "published image is recognised" yes "$(yes_no is_published ghcr.io/svin24/melissa:edge)"
@@ -915,6 +943,49 @@ eq "SCHEDULE: a reinstall keeps the owner's" "sun-05" "$(unset SCHEDULE; INSTALL
     check > /dev/null
     eq "check: unreachable registry is a failed check" "false check" \
         "$(sed -n 's/.*"ok":\([a-z]*\),.*"kind":"\([^"]*\)".*/\1 \2/p' "$STATUS/last.json")"
+    eq "check: unreachable registry, channels unknown" yes \
+        "$(yes_no grep -q '"channels":{"edge":null,"beta":null,"stable":null}' "$STATUS/status.json")"
+
+    # Channels: edge is published, beta and stable have no releases yet.
+    skopeo() {
+        case "${*: -1}" in
+        *:edge) echo "$SKOPEO_OUT" ;;
+        *:beta | *:stable) echo "Error: reading manifest ${*: -1} in ghcr.io/svin24/melissa: manifest unknown" >&2; return 1 ;;
+        *) echo "unexpected $*" >&2; return 1 ;;
+        esac
+    }
+    SKOPEO_OUT="sha256:aaa1|26.12.1-edge.5+g7c41d0e|7c41d0e|100 "
+    AUTO_UPDATE=registry
+    rm -f "$STATE/held.json"
+    check > /dev/null
+    eq "check: which channels have releases" yes \
+        "$(yes_no grep -q '"channels":{"edge":true,"beta":false,"stable":false}' "$STATUS/status.json")"
+    eq "check on edge: up to date" up_to_date "$(sed -n 's/.*"kind":"\([^"]*\)".*/\1/p' "$STATUS/last.json")"
+    IMAGE=ghcr.io/svin24/melissa:beta
+    check > /dev/null
+    eq "check on beta without releases: ok, no_release" "true no_release" \
+        "$(sed -n 's/.*"ok":\([a-z]*\),.*"kind":"\([^"]*\)".*/\1 \2/p' "$STATUS/last.json")"
+    eq "no_release says which channel" yes "$(yes_no grep -q 'no releases on the beta channel yet' "$STATUS/last.json")"
+    eq "no_release: nothing available" yes "$(yes_no grep -q '"available":null' "$STATUS/status.json")"
+    eq "no_release: channels still listed" yes \
+        "$(yes_no grep -q '"channels":{"edge":true,"beta":false,"stable":false}' "$STATUS/status.json")"
+    eq "status.json with channels is valid JSON" yes "$(yes_no python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$STATUS/status.json")"
+    : > "$calls"
+    update apply > /dev/null
+    eq "apply on beta without releases: no download, no_release" "true no_release" \
+        "$(sed -n 's/.*"ok":\([a-z]*\),.*"kind":"\([^"]*\)".*/\1 \2/p' "$STATUS/last.json")"
+    eq "apply on beta without releases: nothing pulled" no "$(yes_no grep -q 'pull' "$calls")"
+    update auto > /dev/null
+    eq "auto on beta without releases: ok" "true no_release" \
+        "$(sed -n 's/.*"ok":\([a-z]*\),.*"kind":"\([^"]*\)".*/\1 \2/p' "$STATUS/last.json")"
+    IMAGE=ghcr.io/svin24/melissa:26.12.0
+    status
+    eq "a pinned version follows no channel: no channels" yes "$(yes_no grep -q '"channels":null' "$STATUS/status.json")"
+    eq "channel_of: tags" "edge beta stable" \
+        "$(for r in x/m:edge x/m:beta x/m:stable x/m:26.12.0 localhost:5000/m x/m; do channel_of "$r"; done | paste -sd ' ')"
+    eq "no_such_tag: skopeo" yes "$(yes_no no_such_tag 'reading manifest beta in ghcr.io/x: manifest unknown')"
+    eq "no_such_tag: HEAD 404" yes "$(yes_no no_such_tag 'HTTP/2 404')"
+    eq "no_such_tag: not a network error" no "$(yes_no no_such_tag 'pinging container registry ghcr.io: dial tcp: lookup ghcr.io: no such host')"
     exit "$fails"
 ) || fails=$((fails + $?))
 # Apply: download with progress, restart, health check; a new image that doesn't start is rolled

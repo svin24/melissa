@@ -28,9 +28,10 @@ curl -fsSL https://raw.githubusercontent.com/svin24/melissa/master/get.sh | sudo
 curl -fsSL https://raw.githubusercontent.com/svin24/melissa/master/get.sh | sudo sh -s -- --preflight    # only check the host
 ```
 get.sh checks for root, Linux, systemd, podman 5+, curl and tar, downloads the source tarball from
-codeload.github.com (`master`, or with `CHANNEL=stable` the tag that github.com/svin24/melissa/releases/latest
-redirects to; `MELISSA_REF` overrides both) into a `mktemp -d` directory, extracts `packaging/container/`
-and runs install.sh from there with the same environment. It stops when there is no stable release yet.
+codeload.github.com (`master`; with `CHANNEL=stable` the tag that github.com/svin24/melissa/releases/latest
+redirects to; with `CHANNEL=beta` the newest `vYY.MM.N-beta.K` tag in github.com/svin24/melissa/tags.atom;
+`MELISSA_REF` overrides them) into a `mktemp -d` directory, extracts `packaging/container/` and runs
+install.sh from there with the same environment. It stops when the channel has no release yet.
 
 From a source checkout, the published image (no local build):
 ```
@@ -38,7 +39,10 @@ sudo packaging/container/install.sh          # or: just install
 just container-smoke                         # sudo: k3s, Traefik, policies, RBAC, NodePort, pod-can't-reach-UI, UI
 ```
 It pulls `ghcr.io/svin24/melissa:edge` (`CHANNEL=edge`, the default): every master commit that passed the
-release gate. `CHANNEL=stable` follows tagged releases (`vX.Y.Z`) once there are any. Before the first pull,
+release gate. `CHANNEL=beta` follows beta tags (`vYY.MM.N-beta.K`) and `CHANNEL=stable` releases
+(`vYY.MM.N`) once there are any; until then install.sh stops with "there are no releases on the ... channel
+yet". `CHANNEL` given on a reinstall switches the channel (edge is ahead of beta, beta of stable, so a
+switch can go back to an older Melissa; install.sh says so). Before the first pull,
 install.sh makes podman require Melissa's signature on that repository (see "Updates"). `VERIFY=no` skips
 that; then only TLS to the registry protects the download.
 
@@ -489,7 +493,11 @@ The container never touches the host's devices; `melissa-host-update` (root on t
   Other images are not affected. Local builds (`localhost/`) are not signed and not checked.
 - Version: `/usr/lib/melissa/release` in the image (`MELISSA_VERSION`, `MELISSA_REVISION`) and the
   image labels; Settings shows them with the image digest from the helper (or the image name and ID from
-  `/run/.containerenv` without it).
+  `/run/.containerenv` without it). Versions are dated (docs/DECISIONS.md, "Release versions: YY.MM.N"):
+  `26.12.0` stable, `26.12.0-beta.1` beta, `26.12.1-edge.1532+g9e2b5f1` edge (`scripts/version.sh`).
+- Channels: the daily check also asks whether the repository's `edge`, `beta` and `stable` tags exist
+  (`channels` in status.json); Settings → Updates says "no releases yet" for a channel without one. An
+  install that follows such a channel gets "No releases yet" on the page, not an error.
 
 ## Release gate (sandbox escape suite)
 An image is releasable only after the sandbox escape suite (docs/agent-skills/sandbox-escape-tests.md) passed
@@ -520,11 +528,16 @@ tag from it, so a failing run revokes an earlier pass. CI runs this gate before 
 
 | Trigger | Tags |
 |---|---|
-| push to `master` | `sha-<rev>` (never moved), then `edge`; none for a push that only changes `docs/`, `README.md` or `AGENTS.md` (`edge` stays on the last image) |
-| tag `vX.Y.Z` | `X.Y.Z` (never moved), then `X.Y` and `stable` |
+| push to `master` | the edge version with `_` for `+`, e.g. `26.12.1-edge.1532_g9e2b5f1` (never moved), then `edge`; none for a push that only changes `docs/`, `README.md` or `AGENTS.md` (`edge` stays on the last image) |
+| tag `vYY.MM.N-beta.K` | `YY.MM.N-beta.K` (never moved), then `beta` |
+| tag `vYY.MM.N` | `YY.MM.N` (never moved), then `YY.MM` and `stable` |
 | manual run | none: build and gate only |
 
-- A tag `vX.Y.Z` must equal the version of every crate (`scripts/release-check.sh`, `just release-check`).
+- The version: a tag is its own (`scripts/version.sh --tag`, also `just release-check vYY.MM.N`: the
+  form, newer than every release tag, the commit on master); a master build gets `YY.MM.N-edge.C+g<sha>`
+  (`scripts/version.sh`, from the full history). It is compiled into the binaries (`MELISSA_VERSION`), written
+  to `/usr/lib/melissa/release` and set as the label `org.opencontainers.image.version`. Crate versions in
+  `Cargo.toml` are not release versions. Beta and stable tags publish from the `stable` environment.
 - The image is pushed once, to the immutable tag. It is signed by digest with Melissa's cosign key (legacy
   signature format, which podman reads; recorded in the Rekor transparency log) and gets a GitHub build
   provenance attestation. The moving tags are added afterwards, registry-side, to the same digest.

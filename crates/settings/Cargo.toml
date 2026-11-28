@@ -9,6 +9,7 @@ description = "Melissa settings: provider overrides (providers.toml), agent CLI 
 [dependencies]
 melissa-agent = { workspace = true }
 melissa-statefile = { workspace = true }
+melissa-version = { workspace = true }
 rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
