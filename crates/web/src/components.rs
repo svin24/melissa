@@ -296,13 +296,32 @@ fn head(title: &str) -> Markup {
         meta name="htmx-config" content=r#"{"includeIndicatorStyles":false,"allowEval":false}"#;
         // melissa.js sends it with every htmx and fetch request (X-CSRF-Token).
         @if let Some(t) = crate::auth::csrf_token() { meta name="csrf-token" content=(t); }
+        // The build this page is from: melissa.js sends it with every htmx request, and a page
+        // from an older build reloads (`crate::build`).
+        meta name="melissa-build" content=(*crate::build::ID);
         title { (title) " · Melissa" }
-        link rel="preload" href="/assets/fonts/AtkinsonHyperlegibleNext-Variable.woff2" as="font" type="font/woff2" crossorigin;
-        link rel="stylesheet" href="/assets/melissa.css";
-        link rel="icon" href="/assets/mark.svg" type="image/svg+xml";
-        script src="/assets/htmx.min.js" defer {}
-        script src="/assets/htmx-ext-sse.min.js" defer {}
-        script src="/assets/melissa.js" defer {}
+        // At this build's URLs (`/assets/<id>/...`): a new build never gets an old file.
+        link rel="preload" href=(asset("fonts/AtkinsonHyperlegibleNext-Variable.woff2")) as="font" type="font/woff2" crossorigin;
+        link rel="stylesheet" href=(asset("melissa.css"));
+        link rel="icon" href=(asset("mark.svg")) type="image/svg+xml";
+        script src=(asset("htmx.min.js")) defer {}
+        script src=(asset("htmx-ext-sse.min.js")) defer {}
+        script src=(asset("melissa.js")) defer {}
+    }
+}
+
+fn asset(path: &str) -> String {
+    crate::build::asset_url(path)
+}
+
+/// The notice an open page shows when Melissa was updated while text in it was not sent yet
+/// (melissa.js moves the notice out of this hidden holder to next to that text; otherwise the
+/// page just reloads). An existing component ([`notice_link`]); no markup is built in script.
+fn update_notice() -> Markup {
+    html! {
+        div #update-notice hidden {
+            (notice_link("Melissa was updated.", Some(("", "Reload to finish")), Tone::Info))
+        }
     }
 }
 
@@ -325,6 +344,7 @@ pub fn app_page(title: &str, rail: Markup, main: Markup) -> Markup {
             body {
                 a.skip href="#main" { "Skip to content" }
                 (banner())
+                (update_notice())
                 div.shell {
                     (rail)
                     main id=(MAIN_ID) tabindex="-1" { (main) }
@@ -354,6 +374,7 @@ pub fn page(title: &str, content: Markup) -> Markup {
             head { (head(title)) }
             body {
                 (banner())
+                (update_notice())
                 header.topbar {
                     a.brand href="/" { (mark("mark")) span { "Melissa" } }
                 }
@@ -504,8 +525,9 @@ pub fn feed(
                 div.chat-queue id=(QUEUE_ID) aria-live="polite" { (q) }
             }
             // The server asks for a reload when the page is older than the event log
-            // (e.g. after a restart); melissa.js does it.
-            div.reload-hook sse-swap="reload" hx-swap="none" {}
+            // (e.g. after a restart); melissa.js does it. `build`: the server's build id, sent
+            // when the stream connects (melissa.js reloads a page from another build).
+            div.reload-hook sse-swap="reload,build" hx-swap="none" {}
         }
     }
 }

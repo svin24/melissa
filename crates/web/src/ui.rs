@@ -1194,7 +1194,16 @@ fn stream(
             return Some((Ok(st.event(html)), st));
         }
     });
-    Sse::new(events).keep_alive(KeepAlive::default())
+    // First the build: a page from another one (an update while it was open, then this
+    // reconnect) reloads (melissa.js; see `crate::build`).
+    let build = futures::stream::once(async {
+        Ok::<_, Infallible>(
+            Event::default()
+                .event("build")
+                .data(crate::build::ID.as_str()),
+        )
+    });
+    Sse::new(futures::StreamExt::chain(build, events)).keep_alive(KeepAlive::default())
 }
 
 /// Largest message request body: the files' limit plus room for the text and the form's

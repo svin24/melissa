@@ -234,7 +234,10 @@ new task): `card`, `table`, `badge`, `notice`, `code`, `link`, `truncated`, `liv
   `use_tool` → `melissa__<tool>` (shown as "Using a tool", then the tool's words). Claude titles are
   `mcp__melissa__<tool>`. Check `feed.rs` tests when a backend changes its titles.
 - rust-embed reads assets from disk in debug builds (no rebuild needed for CSS/JS changes); release builds
-  embed them. CSS/JS are `Cache-Control: no-cache` so a new binary's styles show at once; fonts are immutable.
+  embed them. Pages link assets at `/assets/<build id>/...` (`crates/web/src/build.rs`), `immutable` in
+  release builds and `no-cache` in debug builds (so edits show on reload); the plain `/assets/...` is
+  `no-cache`, fonts immutable. An open page from an older build reloads on its next htmx request or stream
+  reconnect (DECISIONS 2026-11-28, "Versioned assets and stale tabs").
 - Screenshots without the T3 preview: `firefox --headless --profile <fresh dir> --no-remote
   --window-size=390,844 --screenshot out.png http://127.0.0.1:<port>/` (a fresh profile avoids cached CSS;
   `user_pref("ui.systemUsesDarkTheme", 1)` in its `user.js` for dark mode).

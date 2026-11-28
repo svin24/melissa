@@ -10,6 +10,7 @@ mod app_list;
 mod apps;
 pub mod attention;
 pub mod auth;
+mod build;
 pub mod components;
 mod details;
 pub mod diagnostics;
@@ -170,6 +171,8 @@ pub fn router_with_settings(
         .layer(middleware::from_fn_with_state(gate.clone(), auth::layer))
         // Outside auth, so pages the sign-in gate answers with get the looks too.
         .layer(middleware::from_fn(looks::layer))
+        // A page from another build reloads (sign-in answers included).
+        .layer(middleware::from_fn(build::layer))
         .layer(middleware::from_fn(security));
     // Outermost: `<app>.<name>.local` on the home network listener is an app, not Melissa
     // (a no-op on every other listener: only that one marks such requests).
@@ -329,17 +332,26 @@ async fn cancel_task(
     }
 }
 
+/// An embedded asset, at `/assets/<build id>/<path>` (what pages link, see [`build`]) or at
+/// the plain `/assets/<path>`.
 async fn asset(Path(path): Path<String>) -> Response {
-    match Assets::get(&path) {
+    const FOREVER: &str = "public, max-age=31536000, immutable";
+    let (path, this_build) = match build::split_versioned(&path) {
+        Some((id, rest)) => (rest, id == build::ID.as_str()),
+        None => (path.as_str(), false),
+    };
+    match Assets::get(path) {
         Some(file) => (
             [
-                (header::CONTENT_TYPE, mime_for(&path)),
-                // Fonts never change under the same name. CSS and scripts change with a new
-                // binary, so browsers revalidate them every time (small, served on the LAN).
+                (header::CONTENT_TYPE, mime_for(path)),
+                // This build's URL always has these bytes: cached for good (not in debug
+                // builds, which read the files from disk as they are edited). Fonts never change
+                // under the same name. Anything else (the plain URL, another build's) can change
+                // with a new binary, so browsers revalidate it every time (small, on the LAN).
                 (
                     header::CACHE_CONTROL,
-                    if path.starts_with("fonts/") {
-                        "public, max-age=31536000, immutable"
+                    if (this_build && !cfg!(debug_assertions)) || path.starts_with("fonts/") {
+                        FOREVER
                     } else {
                         "no-cache"
                     },
@@ -501,6 +513,69 @@ mod tests {
                 .starts_with(mime));
             assert!(!body.is_empty());
         }
+    }
+
+    /// Pages link this build's asset URLs, cached for good; the plain URLs (and another
+    /// build's) still serve the same bytes, revalidated every time.
+    #[tokio::test]
+    async fn asset_urls_carry_the_build() {
+        let (app, _) = app();
+        let (_, _, page) = send(&app, get_req("/tasks")).await;
+        for path in [
+            "melissa.css",
+            "melissa.js",
+            "htmx.min.js",
+            "htmx-ext-sse.min.js",
+            "mark.svg",
+            "fonts/AtkinsonHyperlegibleNext-Variable.woff2",
+        ] {
+            let url = build::asset_url(path);
+            assert!(url.starts_with(&format!("/assets/{}/", *build::ID)));
+            assert!(page.contains(&format!("\"{url}\"")), "{path} in {page}");
+            assert!(!page.contains(&format!("\"/assets/{path}\"")), "{path}");
+
+            let (status, headers, versioned) = send(&app, get_req(&url)).await;
+            assert_eq!(status, StatusCode::OK, "{url}");
+            // Debug builds read the files as they are edited: revalidated like the rest.
+            let forever = !cfg!(debug_assertions) || path.starts_with("fonts/");
+            assert_eq!(
+                headers[header::CACHE_CONTROL],
+                if forever {
+                    "public, max-age=31536000, immutable"
+                } else {
+                    "no-cache"
+                },
+                "{path}"
+            );
+            let (status, headers, plain) = send(&app, get_req(&format!("/assets/{path}"))).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(plain, versioned);
+            if !path.starts_with("fonts/") {
+                assert_eq!(headers[header::CACHE_CONTROL], "no-cache", "{path}");
+            }
+            // A page of another build still gets its styles (today's), not cached for good.
+            let (status, headers, other) =
+                send(&app, get_req(&format!("/assets/0123456789abcdef/{path}"))).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(other, versioned);
+            if !path.starts_with("fonts/") {
+                assert_eq!(headers[header::CACHE_CONTROL], "no-cache", "{path}");
+            }
+        }
+        assert!(page.contains(&format!(
+            "<meta name=\"melissa-build\" content=\"{}\">",
+            *build::ID
+        )));
+        // The stylesheet's fonts are relative, so they come from the same build as it.
+        let (_, _, css) = send(&app, get_req(&build::asset_url("melissa.css"))).await;
+        assert!(css.contains("url(\"fonts/AtkinsonHyperlegibleNext-Variable.woff2\")"));
+        assert!(!css.contains("url(\"/assets/"));
+        let (status, _, _) = send(&app, get_req(&format!("/assets/{}/nope.css", *build::ID))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    fn get_req(uri: &str) -> axum::http::Request<Body> {
+        axum::http::Request::get(uri).body(Body::empty()).unwrap()
     }
 
     #[tokio::test]
@@ -3663,9 +3738,11 @@ mod tests {
             assert_eq!(send(&app, req).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
 
+        /// An htmx post from a page of this build (as melissa.js sends it).
         fn htmx_post(uri: &str, body: &str) -> axum::http::Request<Body> {
             post(uri)
                 .header("hx-request", "true")
+                .header(build::HEADER, build::ID.as_str())
                 .header("sec-fetch-site", "same-origin")
                 .body(Body::from(body.to_string()))
                 .unwrap()
@@ -3683,8 +3760,80 @@ mod tests {
             send_json(app, json_post(uri, &body.to_string())).await
         }
 
-        /// The next SSE frame of a streaming response, as text.
+        /// The next SSE frame of a streaming response, as text, past the build id every
+        /// stream starts with (`a_stream_names_its_build_first` checks that one).
         async fn next_frame(body: &mut Body) -> String {
+            loop {
+                let frame = raw_frame(body).await;
+                if !frame.starts_with("event: build\n") {
+                    return frame;
+                }
+            }
+        }
+
+        /// An htmx request from a page of another build (or from before build ids) is answered
+        /// and told to reload; one from this build's page is not.
+        #[tokio::test]
+        async fn a_page_from_another_build_reloads() {
+            let (app, _lead) = app();
+            let htmx_get = |page: Option<&str>| {
+                let mut b =
+                    axum::http::Request::get("/tasks/fragment").header("hx-request", "true");
+                if let Some(id) = page {
+                    b = b.header(build::HEADER, id);
+                }
+                b.body(Body::empty()).unwrap()
+            };
+            for (page, reloads) in [
+                (Some(build::ID.as_str()), false),
+                (Some("0123456789abcdef"), true),
+                (None, true),
+            ] {
+                let (status, headers, body) = send(&app, htmx_get(page)).await;
+                assert_eq!(status, StatusCode::OK, "{page:?}");
+                assert!(!body.is_empty(), "the request still ran");
+                if reloads {
+                    assert_eq!(headers["hx-refresh"], "true", "{page:?}");
+                    assert_eq!(headers[build::HEADER], build::ID.as_str());
+                } else {
+                    assert!(!headers.contains_key("hx-refresh"), "{page:?}");
+                    assert!(!headers.contains_key(build::HEADER));
+                }
+            }
+            // Not htmx (a whole page, a history restore): nothing to reload.
+            let (_, headers, _) = send(&app, get("/tasks/fragment")).await;
+            assert!(!headers.contains_key("hx-refresh"));
+            let restore = axum::http::Request::get("/tasks/fragment")
+                .header("hx-request", "true")
+                .header("hx-history-restore-request", "true")
+                .body(Body::empty())
+                .unwrap();
+            let (_, headers, _) = send(&app, restore).await;
+            assert!(!headers.contains_key("hx-refresh"));
+            // A mutating request runs too (what it did stays done), then the page reloads.
+            let req = post("/ui/settings/developer/steps")
+                .header("hx-request", "true")
+                .header(build::HEADER, "0123456789abcdef")
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::from("enabled=on"))
+                .unwrap();
+            let (status, headers, _) = send(&app, req).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers["hx-refresh"], "true");
+        }
+
+        /// The chat's stream names the build first, so a page that reconnects after an update
+        /// finds out (melissa.js reloads it).
+        #[tokio::test]
+        async fn a_stream_names_its_build_first() {
+            let (app, lead) = app();
+            let mut stream = open_stream(&app, &lead).await;
+            let frame = raw_frame(&mut stream).await;
+            assert_eq!(frame, format!("event: build\ndata: {}\n\n", *build::ID));
+        }
+
+        /// The next SSE frame of a streaming response, as text.
+        async fn raw_frame(body: &mut Body) -> String {
             let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
                 .await
                 .expect("an SSE frame within 5 s")
@@ -3708,7 +3857,7 @@ mod tests {
                 "sse-connect=\"/ui/stream?since=0&amp;epoch={}\"",
                 lead.events().epoch()
             )));
-            assert!(body.contains("/assets/htmx-ext-sse.min.js"));
+            assert!(body.contains(&build::asset_url("htmx-ext-sse.min.js")));
             // The apps are the details panel's on-device services (no strip above the chat).
             assert!(body.contains("On-device services"));
             assert!(body.contains("<p class=\"service-name\">Nextcloud</p>"));
