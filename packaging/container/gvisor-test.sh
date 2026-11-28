@@ -95,7 +95,8 @@ fi
 
 # ---- set-up ---------------------------------------------------------------------------------
 echo "== gVisor set-up"
-in_ctr runsc --version | head -n1
+# sed reads all of it: `head` closing the pipe early made runsc die of SIGPIPE (exit 141 under pipefail).
+in_ctr runsc --version | sed -n 1p
 wait_for 120 "server startup summary" sh -c "sudo podman exec $NAME journalctl -u melissa-server --no-pager | grep -q 'gVisor:'"
 line=$(in_ctr journalctl -u melissa-server --no-pager | grep -o 'gVisor: .*' | tail -n1)
 case "$line" in *"on (runsc release-"*) pass "startup summary: $line" ;; *) bad "startup summary: $line" ;; esac
