@@ -3,6 +3,10 @@
 # podman, no network: `just container-test` or `bash packaging/container/test-install.sh`.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
+# Never the host's copy of the install files (install.sh and melissa-host-update default to it).
+INSTALL_COPY_T=$(mktemp -d)
+trap 'rm -rf "$INSTALL_COPY_T"' EXIT
+export INSTALL_COPY=$INSTALL_COPY_T/install
 # shellcheck source=packaging/container/install.sh
 . "$here/install.sh"
 set +e
@@ -335,6 +339,22 @@ eq "the backup unit has no start limit (a burst of requests can't fail its path 
     "$(yes_no grep -qx 'StartLimitIntervalSec=0' "$units/melissa-backup.service")"
 eq "uninstall.sh never runs a reset" no "$(yes_no grep -q factory-reset "$here/uninstall.sh")"
 eq "uninstall.sh removes its LIBEXEC copies" yes "$(yes_no grep -qF '"$LIBEXEC/uninstall.sh" "$LIBEXEC/trust.sh" "$LIBEXEC/apparmor.sh"' "$here/uninstall.sh")"
+eq "uninstall.sh removes the install files' copy" yes "$(yes_no grep -qF 'rm -rf "$LIBEXEC/install" ' "$here/uninstall.sh")"
+# --- the install files ship in the image (get.sh runs install.sh from there) -------------------
+cf=$here/Containerfile
+eq "Containerfile: install.sh's INSTALL_SET goes to /usr/share/melissa/install" yes "$(yes_if '
+    for f in $INSTALL_SET; do
+        case "$f" in host/*) grep -qx "COPY packaging/container/host/ /usr/share/melissa/install/host/" "$cf" ;;
+        *) grep -q "packaging/container/$f[ \\\\]" "$cf" ;; esac || exit 1
+    done')"
+lint_list=$(sed -n '/install files get.sh runs/,/done;/p' "$cf")
+missing=''
+for f in $INSTALL_SET; do case "$lint_list" in *" $f "* | *" $f;"*) ;; *) missing="$missing $f" ;; esac; done
+eq "Containerfile: the image lint checks the same set" "" "$missing"
+eq "get.sh reads the install files from the same place" yes \
+    "$(yes_no grep -qx 'IMAGE_INSTALL_DIR=/usr/share/melissa/install' "$here/../../get.sh")"
+eq "melissa-host-update refreshes from the same place" yes \
+    "$(yes_no grep -qx 'IMAGE_INSTALL_DIR=/usr/share/melissa/install' "$here/host/melissa-host-update")"
 # --- The claim line at the end of the install -------------------------------------------------
 case "$(claim_line "$(printf 'Setup code: ABCDE-FGHJK\nOpen Melissa...\n')")" in
     *"Setup code: ABCDE-FGHJK "*) eq "the setup code is printed" ok ok ;;
@@ -565,6 +585,7 @@ eq "AppArmor: nothing else unloaded" "apparmor_parser -r $APPARMOR_DIR/melissa-c
     fails=0
     STATE="$aa/state"; QUADLET="$aa/quadlet/melissa.container"; QUADLET_GENERATED="$aa/generated"
     UNITDIR="$aa/units"; LIBEXEC="$aa/libexec"; SHARE="$aa/share"; MODULES_FILE="$aa/modules"
+    INSTALL_COPY="$aa/libexec/install"
     AUTO_UPDATE=off HOST_TAILSCALE=no APPARMOR_PROFILE=yes
     APPARMOR_LINE="PodmanArgs=$(apparmor_podman_args)"
     systemctl() { :; }
@@ -589,6 +610,23 @@ eq "AppArmor: nothing else unloaded" "apparmor_parser -r $APPARMOR_DIR/melissa-c
     eq "installed uninstall.sh loads from LIBEXEC" yes \
         "$(yes_if 'bash -c ". \"\$1/uninstall.sh\"; declare -F remove_apparmor && declare -F trust_remove && declare -F apparmor_unload" _ "$LIBEXEC"')"
     eq "installed uninstall.sh: usage works" yes "$(yes_if 'grep -q "uninstall.sh --purge" <<<"$(bash "$LIBEXEC/uninstall.sh" --bad)"')"
+    # The install files stay on the host: a reinstall needs no checkout and no download.
+    eq "install_files: every install file in INSTALL_COPY, unchanged" yes \
+        "$(yes_if 'for f in $INSTALL_SET; do cmp -s "$here/$f" "$INSTALL_COPY/$f" || exit 1; done')"
+    eq "install_files: scripts executable, the rest not" yes \
+        "$(yes_if '[ -x "$INSTALL_COPY/install.sh" ] && [ -x "$INSTALL_COPY/trust.sh" ] && [ -x "$INSTALL_COPY/host/melissa-host-update" ] && [ ! -x "$INSTALL_COPY/melissa.container" ]')"
+    eq "install_files: nothing else copied (no tests, no Containerfile)" "$(wc -w <<<"$INSTALL_SET")" "$(find "$INSTALL_COPY" -type f | wc -l)"
+    # It sources trust.sh and apparmor.sh first (set -e): the usage shows they were there.
+    eq "the copy's install.sh runs from there: usage, nothing missing" "yes " \
+        "$(yes_if 'grep -q "only check the host" <<<"$(bash "$INSTALL_COPY/install.sh" --bad 2>/dev/null)"') $(bash "$INSTALL_COPY/install.sh" --bad 2>&1 >/dev/null)"
+    echo stale > "$INSTALL_COPY/stale"
+    install_files
+    eq "install_files again: the copy is replaced as a whole" no "$(yes_no test -e "$INSTALL_COPY/stale")"
+    eq "install_files again: no leftovers next to it" "install" "$(cd "$LIBEXEC" && ls -d install*)"
+    eq "copy_install_set onto itself (install.sh run from the copy) changes nothing" yes \
+        "$(yes_if 'copy_install_set "$INSTALL_COPY" "$INSTALL_COPY" && cmp -s "$here/install.sh" "$INSTALL_COPY/install.sh"')"
+    eq "copy_install_set: a missing file fails and leaves the copy" yes \
+        "$(yes_if 'mkdir -p "$aa/partial" && ! copy_install_set "$aa/partial" "$INSTALL_COPY" 2>/dev/null && cmp -s "$here/install.sh" "$INSTALL_COPY/install.sh"')"
     exit "$fails"
 ) || fails=$((fails + $?))
 
@@ -1080,6 +1118,51 @@ eq "SCHEDULE: a reinstall keeps the owner's" "sun-05" "$(unset SCHEDULE; INSTALL
         "$(sed -n 's/.*"ok":\([a-z]*\),.*"kind":"\([^"]*\)".*/\1 \2/p' "$STATUS/last.json")"
     eq "rollback fails: marker gone" no "$(yes_no test -e "$STATE/in-progress")"
     eq "clean: ASCII only, no quotes" 'x y' "$(clean $'\xc3\xa9x "y\\')"
+    exit "$fails"
+) || fails=$((fails + $?))
+# The host's copy of the install files follows the image Melissa runs (a reinstall without a checkout
+# then matches it): taken from the image, only Melissa's signed one, never half replaced.
+(
+    # shellcheck source=packaging/container/host/melissa-host-update
+    . "$hu"
+    set +e
+    fails=0
+    INSTALL_COPY="$hu_t/ri/libexec/install"
+    mkdir -p "$INSTALL_COPY" "$hu_t/ri/img-new/usr/share/melissa/install/host"
+    echo old > "$INSTALL_COPY/install.sh"
+    echo "new install.sh" > "$hu_t/ri/img-new/usr/share/melissa/install/install.sh"
+    echo helper > "$hu_t/ri/img-new/usr/share/melissa/install/host/melissa-host-update"
+    calls="$hu_t/ri/calls"; : > "$calls"
+    podman() {
+        echo "podman $*" >> "$calls"
+        case "$1" in
+        create) echo "ctr-${*: -1}" ;;
+        cp) local id=${2%%:*}; id=${id#ctr-}; [ -d "$hu_t/ri/img-$id${2#*:}" ] && cp -R "$hu_t/ri/img-$id${2#*:}" "$3" ;;
+        rm) ;;
+        *) return 1 ;;
+        esac
+    }
+    IMAGE=ghcr.io/svin24/melissa:edge VERIFY=yes
+    out=$(refresh_install new)
+    eq "refresh: the copy is the new image's" "new install.sh" "$(cat "$INSTALL_COPY/install.sh")"
+    eq "refresh: with its host files" helper "$(cat "$INSTALL_COPY/host/melissa-host-update")"
+    eq "refresh: from the image Melissa runs now, without pulling" yes \
+        "$(yes_if 'grep -qx "podman create --pull=never new" "$calls" && grep -qx "podman cp ctr-new:/usr/share/melissa/install $INSTALL_COPY.new.[A-Za-z0-9]*/install" "$calls"')"
+    eq "refresh: the container goes again" yes "$(yes_no grep -qx 'podman rm -f ctr-new' "$calls")"
+    eq "refresh: no leftovers" "install" "$(cd "$hu_t/ri/libexec" && ls -d install*)"
+    eq "refresh: says so" yes "$(yes_no grep -q 'now match new' <<<"$out")"
+    out=$(refresh_install old-image)
+    eq "refresh: an image without install files keeps the copy" "new install.sh" "$(cat "$INSTALL_COPY/install.sh")"
+    eq "refresh: ...and notes it" yes "$(yes_no grep -q 'kept the install files' <<<"$out")"
+    eq "refresh: ...no leftovers" "install" "$(cd "$hu_t/ri/libexec" && ls -d install*)"
+    : > "$calls"
+    VERIFY=no refresh_install new >/dev/null
+    eq "refresh: VERIFY=no (unsigned pulls): left alone" "" "$(cat "$calls")"
+    IMAGE=localhost/melissa:latest refresh_install new >/dev/null
+    eq "refresh: a local build: left alone" "" "$(cat "$calls")"
+    IMAGE=ghcr.io/svin24/melissa-fork:edge refresh_install new >/dev/null
+    eq "refresh: another repository: left alone" "" "$(cat "$calls")"
+    eq "update_done and rollback_done refresh it" 2 "$(grep -cE '^    refresh_install "\$[23]"$' "$hu")"
     exit "$fails"
 ) || fails=$((fails + $?))
 # k3s datastore snapshots (PLAN Q23): every update copies the stopped datastore first (newest 3 kept);

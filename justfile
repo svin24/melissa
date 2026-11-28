@@ -143,7 +143,7 @@ release-check tag="":
     exec scripts/version.sh
 
 # install.sh's address checks, server.toml edits and Docker rules; melissa-setup's network check
-# (no root, no podman, no network); get.sh with stubbed curl and podman; scripts/version.sh in a
+# (no root, no podman, no network); get.sh with a stubbed podman (registry and signature check); scripts/version.sh in a
 # throwaway git repository.
 container-test:
     bash scripts/test-version.sh

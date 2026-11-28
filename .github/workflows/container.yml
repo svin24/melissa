@@ -32,8 +32,8 @@ on:
     tags: ["v[0-9][0-9].[0-9][0-9].*"]
     # A push to master that changes only these builds nothing: the image would be the same, so :edge
     # stays on the last image built and that commit gets no sha-<rev>. Nothing listed here may end up in
-    # the image (ACKNOWLEDGMENTS.md and LICENSE do; the Containerfile COPYs no docs). Tag pushes ignore
-    # path filters and always build.
+    # the image (ACKNOWLEDGMENTS.md, LICENSE and packaging/container/README.md do; no other docs). Tag
+    # pushes ignore path filters and always build.
     paths-ignore:
       - "docs/**"
       - "README.md"
