@@ -2770,6 +2770,22 @@ svg.icon.stopped {
   font-size: var(--font-size-sm);
 }
 
+/* A member's request ("ask" state): who decides, or Waiting since when. */
+.approval-ask {
+  color: var(--color-text-default);
+  font-size: var(--font-size-sm);
+}
+
+/* A member's request: what the call really runs, under the assistant's description. */
+.approval-input {
+  color: var(--color-text-default);
+  font-size: var(--font-size-sm);
+}
+
+.approval-input code {
+  overflow-wrap: anywhere;
+}
+
 /* "NETWORK ACCESS · TCP 25565": the owner's design asks for the small capitals here. */
 .approval-tag {
   display: flex;
@@ -4190,6 +4206,27 @@ a.app-row-address:hover {
   font-size: var(--font-size-xs);
 }
 
+/* "Who can open it" (2026-11-28): a radio list, the chosen people's checkboxes under
+   "Chosen people", the plain line about the app's own address. */
+.who-card fieldset {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  gap: 0;
+}
+
+.who-people {
+  display: flex;
+  flex-direction: column;
+  padding-left: calc(var(--size-icon-sm) + var(--space-2));
+}
+
+.who-card > p.quiet {
+  font-size: var(--font-size-xs);
+}
+
 /* The network box in an approval card (components::network_box, N3). */
 .net-box {
   display: grid;
@@ -4806,6 +4843,15 @@ form.stack {
 form.inline {
   display: inline-block;
   margin-top: var(--space-3);
+}
+
+/* Invite someone: the link's role, then Create link (2026-11-28). */
+form.inline.invite-form {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: 0;
 }
 
 .field {

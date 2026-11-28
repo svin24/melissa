@@ -82,13 +82,12 @@ async fn a_member_sees_three_topics_and_no_diagnostics() {
         assert!(!page.contains(no), "{no}");
     }
     assert!(page.contains("ana hears about disk space, backups and updates."));
-    // Check again is the owner's: a member's post changes nothing.
+    // Check again is the owner's: the sign-in gate refuses a member's post (2026-11-28).
     let req = as_(&t.member, "POST", "/ui/settings/help/check")
         .body(Body::empty())
         .unwrap();
-    let (status, h, _) = send(&t.app, req).await;
-    assert_eq!(status, StatusCode::SEE_OTHER);
-    assert_eq!(h[header::LOCATION], "/settings/help");
+    let (status, _, _) = send(&t.app, req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

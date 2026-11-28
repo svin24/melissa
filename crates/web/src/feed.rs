@@ -139,6 +139,53 @@ pub struct Approval {
     /// What an app may reach, as (label, value) rows: Internet, Local network, Links (an
     /// install or change that grants network access). Empty: no such box.
     pub network: Vec<(String, String)>,
+    /// A member's request (the card's "ask" state, 2026-11-28): they can't allow it, the
+    /// owner and admins decide. None: an ordinary card.
+    pub ask: Option<Ask>,
+    /// What the call really runs, from its own input (the command, the URL), shortened: an
+    /// agent's own tool (`agent:*`). None: not such a call. Some(None): the agent gave no
+    /// input to show. On a member's request it shows under the assistant's description, so
+    /// whoever decides sees the call, not only the words (2026-11-28 review).
+    pub input: Option<Option<String>>,
+    /// The consequence line is the assistant's own words (its title for the call).
+    pub agent_words: bool,
+}
+
+/// An agent's own tool call's real input in one line: the command (`command`, a string or
+/// a list), the URL (`url`), the path (`path`), else the input as compact JSON; shortened.
+/// None: no input.
+fn call_input(args: Option<&Value>) -> Option<String> {
+    let input = args?.get("input")?;
+    let text = match input {
+        Value::Null => return None,
+        Value::String(s) => s.clone(),
+        Value::Object(o) => {
+            let field = ["command", "cmd", "url", "path"]
+                .iter()
+                .find_map(|k| o.get(*k).filter(|v| !v.is_null()));
+            match field {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Array(parts)) => parts
+                    .iter()
+                    .map(|p| p.as_str().map_or_else(|| p.to_string(), str::to_string))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                _ => input.to_string(),
+            }
+        }
+        other => other.to_string(),
+    };
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then(|| shorten(&text, 240))
+}
+
+/// A member's request on their card: who decides, and whether they asked yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    /// The owner's and admins' names ("alex or robin").
+    pub deciders: String,
+    /// When they asked ("10:42"); None: not yet.
+    pub asked: Option<String>,
 }
 
 /// A feed item with its stable key (used as the DOM id suffix).
@@ -622,6 +669,7 @@ impl Feed {
                 let mut approval = approval_words(*id, tool, reason, args.as_ref(), look);
                 if self.prefix.is_empty() {
                     approval.always = look.rule_offer(*id).map(|o| always_words(&o, look));
+                    approval.ask = look.confirmation_ask(*id);
                 }
                 // In Melissa's chat, say which helper asks (its own chat needs no label).
                 if let (false, Some(agent)) = (self.helper, agent) {
@@ -1414,6 +1462,10 @@ pub trait Lookup {
     fn confirmation_quote(&self, _id: u64) -> Option<String> {
         None
     }
+    /// A pending confirmation that is a member's request: who decides, whether they asked.
+    fn confirmation_ask(&self, _id: u64) -> Option<Ask> {
+        None
+    }
 }
 
 /// No extra knowledge.
@@ -1643,6 +1695,11 @@ pub fn approval_words(
         detail: None,
         quote: None,
         network: Vec::new(),
+        ask: None,
+        input: tool_name(tool)
+            .starts_with("agent:")
+            .then(|| call_input(args)),
+        agent_words: false,
     };
     match tool_name(tool) {
         "deploy_app" | "update_app" => {
@@ -1862,7 +1919,10 @@ pub fn approval_words(
         "agent:execute" => {
             a.title = "Run a command?".into();
             a.consequence = match arg("title") {
-                Some(t) => shorten(t, 160),
+                Some(t) => {
+                    a.agent_words = true;
+                    shorten(t, 160)
+                }
                 None => "The assistant wants to run a command on this device.".into(),
             };
             a.destructive = true;
@@ -3406,6 +3466,42 @@ mod tests {
                 "{tool}"
             );
         }
+    }
+
+    /// An agent's own tool call carries its real input (the command, the URL), apart from
+    /// the assistant's words for it; Melissa's own tools carry none.
+    #[test]
+    fn an_agents_call_keeps_its_real_input_apart_from_its_title() {
+        let cases = [
+            (
+                json!({"command": ["rm", "-rf", "/data"]}),
+                Some("rm -rf /data"),
+            ),
+            (
+                json!({"command": "podman  image\nprune"}),
+                Some("podman image prune"),
+            ),
+            (
+                json!("curl https://example.com/x"),
+                Some("curl https://example.com/x"),
+            ),
+            (
+                json!({"url": "https://example.com/a"}),
+                Some("https://example.com/a"),
+            ),
+            (json!({"other": 1}), Some("{\"other\":1}")),
+            (Value::Null, None),
+        ];
+        for (input, want) in cases {
+            let args = json!({"title": "Tidy up old images", "input": input});
+            let a = approval_words(1, "agent:execute", "r", Some(&args), &Known);
+            assert_eq!(a.input, Some(want.map(str::to_string)), "{input}");
+            assert!(a.agent_words);
+            assert_eq!(a.consequence, "Tidy up old images");
+        }
+        let a = approval_words(1, "start_app", "r", Some(&json!({"app": "x"})), &Known);
+        assert_eq!(a.input, None);
+        assert!(!a.agent_words);
     }
 
     #[test]

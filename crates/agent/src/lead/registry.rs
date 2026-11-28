@@ -75,6 +75,11 @@ pub struct AgentRecord {
     /// another agent that took it later (see [`AgentRegistry::lookup`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub former_names: Vec<String>,
+    /// A member's own chat with Melissa (2026-11-28): the account id whose chat it is. Such
+    /// an agent is no helper: it is kept apart ([`RegistryFile::personal`]), and the lead
+    /// agent's and helpers' tools never find it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal: Option<String>,
 }
 
 impl AgentRecord {
@@ -122,9 +127,22 @@ struct RegistryFile {
     /// reach a newer agent).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     deleted: Vec<DeletedAgent>,
+    /// Members' own chats ([`AgentRecord::personal`]; format 2). Not in `agents`, so no
+    /// name lookup or list of helpers finds them, and an image that reads up to format 1 (it
+    /// sees the registry read-only) doesn't show them as helpers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    personal: Vec<AgentRecord>,
 }
 
 impl RegistryFile {
+    /// A helper or a member's own chat, by id.
+    fn record_mut(&mut self, id: &str) -> Option<&mut AgentRecord> {
+        self.agents
+            .iter_mut()
+            .chain(self.personal.iter_mut())
+            .find(|b| b.id == id)
+    }
+
     fn lead_name(&self) -> &str {
         self.lead_name.as_deref().unwrap_or(LEAD_DEFAULT_NAME)
     }
@@ -281,21 +299,109 @@ impl AgentRegistry {
         lock(&self.inner.file).agents.clone()
     }
 
+    /// A helper or a member's own chat, by id.
     pub fn get(&self, id: &str) -> Option<AgentRecord> {
-        lock(&self.inner.file)
-            .agents
+        let file = lock(&self.inner.file);
+        file.agents
             .iter()
+            .chain(file.personal.iter())
             .find(|b| b.id == id)
             .cloned()
     }
 
-    /// A helper by id or by its exact current name (see [`Self::lookup`]); the lead agent is
-    /// [`ResolveError::Lead`].
+    /// A helper by id or by its exact current name (see [`Self::lookup`]), or a member's own
+    /// chat by its id (the web layer's paths; no tool resolves through this); the lead agent
+    /// is [`ResolveError::Lead`].
     pub fn resolve(&self, name_or_id: &str) -> Result<AgentRecord, ResolveError> {
-        match self.lookup(name_or_id)?.who {
-            Who::Agent(a) => Ok(*a),
-            Who::Lead => Err(ResolveError::Lead(self.lead_name())),
+        let personal = || {
+            let file = lock(&self.inner.file);
+            file.personal
+                .iter()
+                .find(|b| b.id == name_or_id.trim())
+                .cloned()
+        };
+        match self.lookup(name_or_id) {
+            Ok(Found {
+                who: Who::Agent(a), ..
+            }) => Ok(*a),
+            Ok(Found { who: Who::Lead, .. }) => Err(ResolveError::Lead(self.lead_name())),
+            Err(e) => personal().ok_or(e),
         }
+    }
+
+    /// `person`'s own chat with Melissa, if it was made.
+    pub fn personal_of(&self, person: &str) -> Option<AgentRecord> {
+        lock(&self.inner.file)
+            .personal
+            .iter()
+            .find(|b| b.personal.as_deref() == Some(person))
+            .cloned()
+    }
+
+    /// Every member's own chat.
+    pub fn personal(&self) -> Vec<AgentRecord> {
+        lock(&self.inner.file).personal.clone()
+    }
+
+    /// Make `person`'s own chat with Melissa (once: the existing one otherwise), on `backend`.
+    pub fn create_personal(
+        &self,
+        person: &str,
+        backend: &str,
+    ) -> Result<AgentRecord, RegistryError> {
+        let mut file = lock(&self.inner.file);
+        if let Some(a) = file
+            .personal
+            .iter()
+            .find(|b| b.personal.as_deref() == Some(person))
+        {
+            return Ok(a.clone());
+        }
+        let id = agent_id(&file.device, file.next);
+        let record = AgentRecord {
+            icon: Some(AgentIcon::default_for(&id)),
+            id,
+            name: LEAD_DEFAULT_NAME.into(),
+            backend: backend.into(),
+            model: None,
+            effort: None,
+            fast: false,
+            tools: None,
+            created_by: "the user".into(),
+            creator: Some(person.into()),
+            created_at: now(),
+            stopped: false,
+            pinned: false,
+            former_names: Vec::new(),
+            personal: Some(person.into()),
+        };
+        let mut next = file.clone();
+        next.next += 1;
+        next.personal.push(record.clone());
+        self.save(&next)?;
+        *file = next;
+        Ok(record)
+    }
+
+    /// The helpers made for `from` are made for `to` from now on (a person was removed: their
+    /// helpers move to the owner). Returns their ids.
+    pub fn move_creator(&self, from: &str, to: &str) -> Result<Vec<String>, RegistryError> {
+        let mut file = lock(&self.inner.file);
+        let mut next = file.clone();
+        let mut moved = Vec::new();
+        for a in next
+            .agents
+            .iter_mut()
+            .filter(|a| a.creator.as_deref() == Some(from))
+        {
+            a.creator = Some(to.into());
+            moved.push(a.id.clone());
+        }
+        if !moved.is_empty() {
+            self.save(&next)?;
+            *file = next;
+        }
+        Ok(moved)
     }
 
     /// Who `key` names, strictly (2026-11-21): `lead`, an agent id, or a name that is the
@@ -439,6 +545,7 @@ impl AgentRegistry {
             icon: Some(icon),
             pinned: false,
             former_names: Vec::new(),
+            personal: None,
         };
         file.next += 1;
         file.agents.push(record.clone());
@@ -505,9 +612,7 @@ impl AgentRegistry {
     ) -> Result<AgentRecord, RegistryError> {
         let mut file = lock(&self.inner.file);
         let agent = file
-            .agents
-            .iter_mut()
-            .find(|b| b.id == id)
+            .record_mut(id)
             .ok_or_else(|| RegistryError::NoSuchAgent(id.into()))?;
         agent.backend.clone_from(&choice.backend);
         agent.model.clone_from(&choice.model);
@@ -521,13 +626,14 @@ impl AgentRegistry {
     /// Forget an agent (its id is never reused). Returns its record.
     pub fn remove(&self, id: &str) -> Result<AgentRecord, RegistryError> {
         let mut file = lock(&self.inner.file);
-        let i = file
-            .agents
-            .iter()
-            .position(|b| b.id == id)
-            .ok_or_else(|| RegistryError::NoSuchAgent(id.into()))?;
         let mut next = file.clone();
-        let gone = next.agents.remove(i);
+        let gone = if let Some(i) = next.agents.iter().position(|b| b.id == id) {
+            next.agents.remove(i)
+        } else if let Some(i) = next.personal.iter().position(|b| b.id == id) {
+            next.personal.remove(i)
+        } else {
+            return Err(RegistryError::NoSuchAgent(id.into()));
+        };
         let mut names = gone.former_names.clone();
         names.push(gone.name.clone());
         next.deleted.push(DeletedAgent {
@@ -556,9 +662,7 @@ impl AgentRegistry {
     ) -> Result<AgentRecord, RegistryError> {
         let mut file = lock(&self.inner.file);
         let agent = file
-            .agents
-            .iter_mut()
-            .find(|b| b.id == id)
+            .record_mut(id)
             .ok_or_else(|| RegistryError::NoSuchAgent(id.into()))?;
         change(agent);
         let out = agent.clone();
@@ -570,9 +674,7 @@ impl AgentRegistry {
     pub fn set_stopped(&self, id: &str, stopped: bool) -> Result<(), RegistryError> {
         let mut file = lock(&self.inner.file);
         let agent = file
-            .agents
-            .iter_mut()
-            .find(|b| b.id == id)
+            .record_mut(id)
             .ok_or_else(|| RegistryError::NoSuchAgent(id.into()))?;
         if agent.stopped == stopped {
             return Ok(());

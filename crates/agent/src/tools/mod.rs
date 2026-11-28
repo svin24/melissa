@@ -13,6 +13,8 @@ mod builtin;
 mod confirm;
 pub mod owner;
 #[cfg(test)]
+mod people_tests;
+#[cfg(test)]
 mod permission_tests;
 pub mod permissions;
 pub mod policy;
@@ -184,6 +186,9 @@ pub struct ToolRegistry {
     /// Where cited owner messages are verified (set once the lead agent runs; shared by
     /// every clone). Without it, every citation is refused.
     owner_messages: Arc<OnceLock<Arc<dyn OwnerMessages>>>,
+    /// Who is a member and which apps they may open ([`crate::people`]; set once by the web
+    /// layer, shared by every clone). Without it nothing is limited.
+    people: Arc<OnceLock<Arc<dyn crate::people::PeoplePolicy>>>,
 }
 
 /// Why "Always allow" could not save a rule.
@@ -206,9 +211,14 @@ pub struct AlwaysAllowed {
     pub approved: Vec<Confirmation>,
 }
 
+/// The reason on a member's request when the policy itself would not have asked.
+pub const MEMBER_ASKS: &str = "only the owner and admins can allow changes";
+
 /// Which standing permissions may answer a confirmation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Answerable {
+    /// A member's request ([`Confirmation::member`]): only an owner's or admin's own yes.
+    Member(String),
     /// The asking agent's own call: rules, No permission prompts and its Full access.
     Own,
     /// Not the agent's own (owner-only steps, the lead agent's calls on its agents'
@@ -231,7 +241,18 @@ impl ToolRegistry {
             permissions: Permissions::default(),
             setup_notices: SetupNotices::new(),
             owner_messages: Arc::new(OnceLock::new()),
+            people: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Who is a member and which apps they may open (once; later calls are ignored).
+    pub fn set_people(&self, people: Arc<dyn crate::people::PeoplePolicy>) {
+        let _ = self.people.set(people);
+    }
+
+    /// The policy set with [`ToolRegistry::set_people`].
+    pub fn people(&self) -> Option<&Arc<dyn crate::people::PeoplePolicy>> {
+        self.people.get()
     }
 
     /// Where the owner's messages are verified (once; later calls are ignored).
@@ -369,14 +390,48 @@ impl ToolRegistry {
     ) -> Result<Value, ToolError> {
         // What the call does, it does for the person whose message started the turn: an app
         // it installs records them, a helper it hands a job to works for them too.
-        match ctx.person.clone() {
-            Some(person) => {
+        // A member's turn acts within what that member may do ([`crate::people`]).
+        // An agent that works for a member (their own chat, a helper made for them) acts
+        // within that member's reach whoever talks to it, and also outside any turn.
+        let member = self
+            .member_for(ctx.person.as_deref(), &ctx.scope)
+            .and_then(|person| {
+                Some(crate::people::Member {
+                    person,
+                    policy: self.people.get()?.clone(),
+                })
+            });
+        match (ctx.person.clone(), member) {
+            (Some(person), Some(member)) => {
+                let call = crate::people::MEMBER.scope(member, self.call_as(task, ctx, name, args));
+                crate::audit::PERSON_ID.scope(person, call).await
+            }
+            (Some(person), None) => {
                 crate::audit::PERSON_ID
                     .scope(person, self.call_as(task, ctx, name, args))
                     .await
             }
-            None => self.call_as(task, ctx, name, args).await,
+            (None, Some(member)) => {
+                crate::people::MEMBER
+                    .scope(member, self.call_as(task, ctx, name, args))
+                    .await
+            }
+            (None, None) => self.call_as(task, ctx, name, args).await,
         }
+    }
+
+    /// The member a call acts for, if any: the member the agent works for (`scope`), else
+    /// the person whose message started the turn when they are a member. None without a
+    /// policy ([`ToolRegistry::set_people`]).
+    pub fn member_for(&self, person: Option<&str>, scope: &Scope) -> Option<String> {
+        let policy = self.people.get()?;
+        if let Scope::Agent { id } = scope {
+            if let Some(m) = policy.member_of_agent(id) {
+                return Some(m);
+            }
+        }
+        let p = person?;
+        (!policy.manages(p)).then(|| p.to_string())
     }
 
     async fn call_as(
@@ -395,6 +450,11 @@ impl ToolRegistry {
             // Same answer as for a nonexistent tool: agents never learn these exist.
             return Err(ToolError::UnknownTool(name.to_string()));
         }
+        let member = crate::people::member();
+        if member.is_some() && crate::people::REFUSED_FOR_MEMBERS.contains(&name) {
+            // A member's turn has no such tool (the same answer as for a nonexistent one).
+            return Err(ToolError::UnknownTool(name.to_string()));
+        }
         if !args.is_object() && !args.is_null() {
             return Err(ToolError::BadArgs("arguments must be a JSON object".into()));
         }
@@ -403,6 +463,22 @@ impl ToolRegistry {
         if let Err(e) = tool.check_args(&args) {
             // Audited like any failed call, so a refused spec can be looked up later.
             self.audit(task, "tool.call", name, &hash, &format!("error: {e}"));
+            return Err(e);
+        }
+        // An app the member can't open doesn't exist for their turn.
+        let app = tool
+            .target()
+            .filter(|t| t.kind == ResourceKind::Workspace)
+            .and_then(|t| args.get(t.arg).and_then(Value::as_str).map(str::to_string));
+        if let Some(app) = app.as_deref().filter(|a| !crate::people::may_see_app(a)) {
+            let e = ToolError::Refused(format!("there is no app `{app}` you can use"));
+            self.audit(
+                task,
+                "tool.refused",
+                name,
+                &hash,
+                "an app this member can't open",
+            );
             return Err(e);
         }
         // A cited owner message must be one (checked first: a made-up proof is refused).
@@ -480,6 +556,10 @@ impl ToolRegistry {
                 return Err(e);
             }
         }
+        if member.is_some() && reasons.is_empty() && spec.labels.effect != Effect::None {
+            // A member changes nothing on their own: every change is a request.
+            reasons.push(MEMBER_ASKS.into());
+        }
         if !reasons.is_empty() || user_only {
             // Whoever answers sees whose workspace it is first, then what the call does.
             if let Some(d) = tool.describe_call(&args) {
@@ -497,7 +577,9 @@ impl ToolRegistry {
                     &format!("asked: {c}"),
                 );
             }
-            let answerable = if user_only {
+            let answerable = if let Some(m) = &member {
+                Answerable::Member(m.clone())
+            } else if user_only {
                 Answerable::UserOnly
             } else if owner_only || crossed.is_some() {
                 Answerable::Owner
@@ -543,10 +625,31 @@ impl ToolRegistry {
             );
         }
 
+        // Does this call make a new app (not install over one that exists)? Asked before the
+        // call: afterwards it exists either way.
+        let creates = tool
+            .target()
+            .is_some_and(|t| t.kind == ResourceKind::Workspace && t.access == Access::Create);
+        let new_app = match (&app, creates, self.people.get()) {
+            (Some(a), true, Some(_)) => {
+                matches!(self.owner_of(ResourceKind::Workspace, a).await, Ok(None))
+            }
+            _ => false,
+        };
         let audited = args.clone();
         let result = tool.call_in(task, ctx, args).await;
         if spec.labels.reads_untrusted && result.is_ok() {
             ctx.tainted = true;
+        }
+        if let (Ok(_), Some(app), Some(policy)) = (&result, &app, self.people.get()) {
+            if new_app {
+                // A new app starts as "Only" the person who asked for it (replacing whatever
+                // an earlier app of that name left behind).
+                policy.app_created(app, crate::audit::requester().as_deref());
+            } else if crate::people::REMOVES_APP.contains(&name) {
+                // Gone: who could open it goes with it.
+                policy.app_removed(app);
+            }
         }
         let mut outcome = match &result {
             Ok(_) => "ok".to_string(),
@@ -640,6 +743,41 @@ impl ToolRegistry {
             .await
     }
 
+    /// [`ToolRegistry::confirm_within`] for a turn `person` started: a member's
+    /// ([`crate::people`]) becomes their request, which no standing permission answers.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn confirm_for(
+        &self,
+        person: Option<&str>,
+        scope: &Scope,
+        task: TaskId,
+        rule: Option<RuleOffer>,
+        name: &str,
+        args: &Value,
+        reason: &str,
+        wait: Option<Duration>,
+    ) -> Result<(), ToolError> {
+        match self.member_for(person, scope) {
+            Some(m) => {
+                self.ask(
+                    task,
+                    None,
+                    name,
+                    args,
+                    reason,
+                    wait,
+                    Answerable::Member(m),
+                    None,
+                )
+                .await
+            }
+            None => {
+                self.confirm_within(task, rule, name, args, reason, wait)
+                    .await
+            }
+        }
+    }
+
     /// [`ToolRegistry::confirm`], waiting `wait` instead of the confirmation timeout when
     /// given (a scheduled run's confirmations: [`TaskContext::confirm_wait`]).
     pub async fn confirm_within(
@@ -669,11 +807,11 @@ impl ToolRegistry {
         answerable: Answerable,
         quote: Option<String>,
     ) -> Result<(), ToolError> {
-        let user_only = answerable == Answerable::UserOnly;
+        let user_only = matches!(answerable, Answerable::UserOnly | Answerable::Member(_));
         let hash = args_hash(args);
         let key = rule.as_ref().map(|r| r.key.clone());
         let grant = || match answerable {
-            Answerable::UserOnly => None,
+            Answerable::UserOnly | Answerable::Member(_) => None,
             Answerable::Owner => self.permissions.grant(key.as_ref()),
             Answerable::Own => self.permissions.grant_own(key.as_ref()),
         };
@@ -681,15 +819,20 @@ impl ToolRegistry {
             self.audit_grant(task, "tool.auto_approved", name, &hash, grant, reason);
             return Ok(());
         }
-        let (info, rx) = self.confirmations.request_quoted(
-            task,
-            name,
-            args,
-            reason,
-            if user_only { None } else { rule },
-            user_only,
-            quote,
-        );
+        let (info, rx) = match &answerable {
+            Answerable::Member(m) => self
+                .confirmations
+                .request_member(task, name, args, reason, m),
+            _ => self.confirmations.request_quoted(
+                task,
+                name,
+                args,
+                reason,
+                if user_only { None } else { rule },
+                user_only,
+                quote,
+            ),
+        };
         let _withdraw = Withdraw {
             store: &self.confirmations,
             id: info.id,

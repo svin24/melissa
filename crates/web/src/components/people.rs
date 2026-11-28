@@ -358,6 +358,9 @@ pub struct PersonRow<'a> {
     /// Member actions: reset password, remove.
     pub reset: Option<String>,
     pub remove: Option<String>,
+    /// The role select (2026-11-28): where it posts and the role now (`member`, `admin`).
+    /// None: the owner's row, or the viewer's own.
+    pub role_select: Option<(String, String)>,
 }
 
 pub struct InviteRow {
@@ -380,7 +383,11 @@ pub struct PeopleView<'a> {
 /// P2, 2026-11-23), so the row stays one line on a phone.
 fn person_row(i: usize, p: &PersonRow<'_>) -> Markup {
     let remove_label = format!("Remove {}", p.username);
-    let remove_ask = format!("Remove {}? They are signed out at once.", p.username);
+    let remove_ask = format!(
+        "Remove {}? They're signed out at once. Their chats are deleted; their helpers move \
+         to the owner. Their files are kept for 5 days, then removed.",
+        p.username
+    );
     let mut items: Vec<RowAction<'_>> = Vec::new();
     if let Some(reset) = &p.reset {
         items.push(RowAction {
@@ -404,6 +411,16 @@ fn person_row(i: usize, p: &PersonRow<'_>) -> Markup {
         html! { (p.username) },
         Some(html! { (p.role) " · " (p.since) }),
         html! {
+            @if let Some((action, role)) = &p.role_select {
+                // Saves on change; the password is asked again first when it isn't fresh.
+                (super::inline_form(action, PEOPLE_ID, super::inline_select_for(
+                    &format!("role-{i}"),
+                    "role",
+                    &format!("Role of {}", p.username),
+                    &[("member".into(), "Member".into()), ("admin".into(), "Admin".into())],
+                    role,
+                )))
+            }
             @if !items.is_empty() { (row_menu(&format!("person-menu-{i}"), p.username, &items)) }
         },
         None,
@@ -427,8 +444,22 @@ pub fn people_region(v: &PeopleView<'_>) -> Markup {
             (setting_card(Some("Invites"), html! {
                 (setting_row(
                     "Invite someone",
-                    Some("One link, one person, 24 hours."),
-                    plain_action("/ui/people/invites", PEOPLE_ID, "Create link", false),
+                    Some("One link, one person, 24 hours. They choose their own password."),
+                    // The role the link gives (2026-11-28), then Create link.
+                    html! {
+                        form.inline.invite-form method="post" action="/ui/people/invites" hx-post="/ui/people/invites"
+                            hx-target={ "#" (PEOPLE_ID) } hx-swap="outerHTML" {
+                            (csrf_field())
+                            (super::inline_select_for(
+                                "invite-role",
+                                "role",
+                                "The link's role",
+                                &[("member".into(), "As a member".into()), ("admin".into(), "As an admin".into())],
+                                "member",
+                            ))
+                            button.(Btn::secondary()) type="submit" { "Create link" }
+                        }
+                    },
                 ))
                 @for i in &v.invites {
                     (setting_row_with(
@@ -438,6 +469,23 @@ pub fn people_region(v: &PeopleView<'_>) -> Markup {
                         None,
                     ))
                 }
+            }))
+            (setting_card(Some("What members can do"), html! {
+                (setting_row(
+                    "Members can",
+                    Some("Chat with Melissa in their own chat, use the helpers made for them, \
+                          open the apps they are given, ask for something new (it comes to \
+                          the owner and admins as a request), change their own password and \
+                          notifications."),
+                    html! {},
+                ))
+                (setting_row(
+                    "Members can't",
+                    Some("Install or remove apps, change settings beyond their own account, \
+                          see other people's chats, approve risky actions. Admins can do all \
+                          of this, except reset Melissa or change who the owner is."),
+                    html! {},
+                ))
             }))
         },
     )

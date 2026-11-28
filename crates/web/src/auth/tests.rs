@@ -13,25 +13,44 @@ fn paths_are_public_member_or_owner() {
     ] {
         assert_eq!(need(p), Need::Public, "{p}");
     }
+    // Members: their own chat, account and apps (each agent or app checked in the gate).
     for p in [
         "/",
         "/chat",
-        "/ui/stream",
-        "/api/lead/status",
-        "/settings/agents",
+        "/settings",
         "/settings/account",
-        "/settings/developer",
         "/settings/about",
-        "/settings/about/rust-crates",
         "/reauth",
         "/logout",
-        "/api/host/setup-code",
-        "/loginx",
-        "/settings/peoplex",
+        "/ui/account/password",
+        "/cluster",
+        "/api/apps",
+        "/api/apps/nextcloud",
+        "/agents/d-0a1b2c3d.a3",
+        "/ui/agents/d-0a1b2c3d.a3/messages",
+        "/ui/files/d-0a1b2c3d.a3/upload",
+        "/ui/confirmations/4/ask",
     ] {
         assert_eq!(need(p), Need::Member, "{p}");
     }
+    // Everything else is the owner's and admins' (a new path too, until it is listed).
     for p in [
+        "/ui/stream",
+        "/api/lead/status",
+        "/settings/agents",
+        "/settings/developer",
+        "/settings/about/rust-crates",
+        "/api/host/setup-code",
+        "/loginx",
+        "/settings/peoplex",
+        "/attention",
+        "/approvals",
+        "/usage",
+        "/chats",
+        "/api/confirmations",
+        "/ui/confirmations/4/approve",
+        "/ui/confirmations/4/always",
+        "/ui/agents/d-0a1b2c3d.a3/backend",
         "/settings/people",
         "/ui/people/invites",
         "/settings/providers",
@@ -47,15 +66,45 @@ fn paths_are_public_member_or_owner() {
         "/ui/settings/restart",
         "/ui/apps/nextcloud/force-delete",
         "/api/apps/nextcloud/force-delete",
-        "/settings/reset",
-        "/ui/settings/reset",
-        "/api/settings/reset",
         "/api/usage/providers",
         "/api/threads",
         "/api/threads/lead/d-0a1b2c3d.a1",
     ] {
+        assert_eq!(need(p), Need::Manager, "{p}");
+    }
+    // The owner's alone: resetting the device.
+    for p in [
+        "/settings/reset",
+        "/ui/settings/reset",
+        "/api/settings/reset",
+    ] {
         assert_eq!(need(p), Need::Owner, "{p}");
     }
+}
+
+/// A member's request names only what they may: a POST where only a GET is theirs (or the
+/// other way round) is the owner's and admins'.
+#[test]
+fn a_members_paths_depend_on_the_method() {
+    let (get, post) = (Method::GET, Method::POST);
+    assert!(member_path(&get, "/api/apps/nextcloud").is_some());
+    assert!(member_path(&post, "/api/apps/nextcloud").is_none());
+    assert!(member_path(&post, "/ui/agents/x/messages").is_some());
+    assert!(member_path(&get, "/ui/agents/x/messages").is_none());
+    assert!(member_path(&post, "/ui/confirmations/4/deny").is_some());
+    assert!(member_path(&post, "/ui/confirmations/4/approve").is_none());
+    // A file box's keep time is the owner's and admins' (its GET path is a file's).
+    assert!(member_path(&post, "/ui/files/d.a3/retention").is_none());
+    assert!(member_path(&get, "/settings").is_some());
+    assert!(member_path(&post, "/settings").is_none());
+    assert_eq!(
+        member_path(&get, "/ui/apps/minecraft"),
+        Some(MemberPath::App("minecraft"))
+    );
+    assert_eq!(
+        member_path(&post, "/api/files/d.a3/f1/delete"),
+        Some(MemberPath::Agent("d.a3"))
+    );
 }
 
 #[test]

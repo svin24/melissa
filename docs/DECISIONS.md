@@ -2243,6 +2243,29 @@ everywhere modern hardware is"); nothing else. Why: "modern Linux devices with m
   code compares the numbers). Alternatives: `YY.M.N` (strict SemVer, not Ubuntu's look), an edge date-time
   instead of a count (depends on commit clocks), rewriting `Cargo.toml` per release (more churn, no gain).
   Nothing is tagged or released by this; the first beta is the owner's call. Open items: PLAN question 116.
+- **2026-11-28 — Members, admins and who can open an app** (owner approved the Penpot design "Draft —
+  Members & permissions"). Three fixed roles instead of editable presets: the **owner** (one, fixed; only
+  they reset or delete the device or change who the owner is), **admins** (everything else the owner
+  does, approvals included; making someone an admin asks for the password again) and **members** (their
+  own chat with Melissa, helpers made for them, the apps they are given, their Account). Today's members
+  stay members; the owner stays owner. **Enforced on the server, never by hiding alone:** the sign-in
+  gate allows a member a fixed list of paths (their chat and its files, their apps, Account, the Apps
+  list) and refuses the rest; approving checks the role in the handler (a member may only ask, withdraw
+  or decline their own request); in a member's turn the agent's tool registry refuses tools outside a
+  member's reach as unknown, refuses apps they can't open, and turns every change into a request no
+  standing rule or bypass answers. A member's request is shown to owners and admins in Needs attention
+  with the member's name, not the chat. **Who can open it** per app: Everyone, Only me or Chosen people,
+  kept in `<config>/app-people.json` (format 1; a missing entry is Everyone, so apps from before stay
+  open; a new app starts as only the person who asked for it; a broken or newer file fails closed:
+  members see no app). It covers menus, the Apps list, app links and agent tools, not the app's own
+  network address yet (after the MVP, PLAN 120 (a)); the card says so. **Removing a person** deletes
+  their chats, moves their helpers to the owner and keeps their file box 5 days (`files/removals.json`),
+  as the confirm says. **State:** `auth.json` format 2 (people with roles), `agents/registry.json`
+  format 2 (each member's own chat in `personal`), so an older image that knows formats reads both
+  read-only and never gives a member the wider rights members had before. Why fixed roles: a household
+  needs "can change the device" or not; per-permission lists can come back as presets later.
+  Alternatives: the presets of section 6c (more UI and more to get wrong for the MVP), hiding in the UI
+  only (rejected: any request bypasses it). Open items: PLAN question 120.
 - **2026-11-28 — Home network HTTPS (phase 2), app links by name, and the LAN ports 7380–7383 (owner).**
   Settings → Tailscale becomes Settings → Remote access: a Home network card ("Open Melissa on your home
   network", turned on with the password) above a Tailscale card (its page, one level down). On: Melissa

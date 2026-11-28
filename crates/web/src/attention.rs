@@ -909,20 +909,56 @@ impl crate::ui::Ui {
         Some(tokio::spawn(async move { ui.notify(&fresh).await }))
     }
 
-    /// Tell the owner's devices (Web Push, where they turned it on).
+    /// The owner's and admins' account ids.
+    fn managers(&self) -> Vec<String> {
+        self.auth
+            .people()
+            .into_iter()
+            .filter(|p| p.manages())
+            .map(|p| p.id)
+            .collect()
+    }
+
+    /// A member asked for approval: tell the owner's and admins' devices. The card's title
+    /// and the member's name only, never their chat; a click opens Needs attention.
+    pub(crate) async fn notify_request(&self, c: &melissa_agent::tools::Confirmation) {
+        let Some(push) = self.settings.push() else {
+            return;
+        };
+        let managers = self.managers();
+        if managers.is_empty() {
+            return;
+        }
+        let who = c
+            .member
+            .as_deref()
+            .and_then(|m| self.auth.person(m))
+            .map_or_else(|| "A member".to_string(), |p| p.username);
+        let a = crate::feed::approval_words(c.id, &c.tool, &c.reason, Some(&c.args), self);
+        let title = format!("{who} asks: {}", a.title);
+        // The call itself, not only the assistant's words for it (2026-11-28 review).
+        let body = match &a.input {
+            Some(Some(input)) => format!("Runs: {input}. Allow or decline it in Needs attention."),
+            Some(None) => "No exact input given. Allow or decline it in Needs attention.".into(),
+            None => "Allow or decline it in Needs attention.".into(),
+        };
+        let notice = melissa_push::Notice::new(
+            &title,
+            &body,
+            crate::components::ATTENTION_URL,
+            format!("request-{}", c.id),
+        );
+        push.notify(&managers, &notice).await;
+    }
+
+    /// Tell the owner's and admins' devices (Web Push, where they turned it on).
     /// The title and the sentence only (lock screens show them); a click opens the item's
     /// page (its action's), else Needs attention.
     async fn notify(&self, items: &[Item]) {
         let Some(push) = self.settings.push() else {
             return;
         };
-        let owners: Vec<String> = self
-            .auth
-            .people()
-            .into_iter()
-            .filter(|p| p.is_owner())
-            .map(|p| p.id)
-            .collect();
+        let owners = self.managers();
         if owners.is_empty() {
             return;
         }
@@ -983,7 +1019,8 @@ async fn page(axum::extract::State(ui): axum::extract::State<crate::ui::Ui>) -> 
     };
     let now = now_secs();
     let clock = crate::feed::Clock::default();
-    let owner = crate::auth::signed_in().is_some_and(|p| p.is_owner());
+    // Routers without the sign-in gate (tests): the owner's view.
+    let owner = crate::auth::signed_in().is_none_or(|p| p.manages());
     let store = ui.settings.attention();
     let (items, resolved) = if owner {
         (store.open_items(), store.resolved())
@@ -1022,19 +1059,51 @@ async fn page(axum::extract::State(ui): axum::extract::State<crate::ui::Ui>) -> 
         sub: String,
         href: String,
         icon: Option<(String, String)>,
+        /// A member's request: answered here (its id), with no way into their chat.
+        request: Option<u64>,
+        /// What a member's request really runs ([`crate::feed::Approval::input`]).
+        input: Option<Option<String>>,
     }
+    let secs = |t: std::time::SystemTime| {
+        t.duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(now)
+    };
     let waiting: Vec<Waiting> = ui
         .lead
         .confirmations()
         .pending()
         .into_iter()
+        .filter(|_| owner)
+        // A member's request shows once they asked for approval.
+        .filter(|c| c.member.is_none() || c.asked.is_some())
         .map(|c| {
             let mut a = crate::feed::approval_words(c.id, &c.tool, &c.reason, Some(&c.args), &ui);
-            let asked = c
-                .created
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(now);
+            if let Some(member) = &c.member {
+                let who = ui
+                    .auth
+                    .person(member)
+                    .map_or_else(|| "A member".to_string(), |p| p.username);
+                let at = c.asked.map_or(now, secs);
+                // The assistant's words are labelled as its; the call itself goes under.
+                let said = if a.agent_words {
+                    format!("The assistant's description: {}", a.consequence)
+                } else {
+                    a.consequence.clone()
+                };
+                return Waiting {
+                    title: format!("{who} asks: {}", a.title),
+                    sub: format!(
+                        "Asked by {who} (member) in their chat with Melissa, {}. {said}",
+                        ago_words(now, at),
+                    ),
+                    href: String::new(),
+                    icon: None,
+                    request: Some(c.id),
+                    input: a.input.take(),
+                };
+            }
+            let asked = secs(c.created);
             let helper = (c.task != lead_task)
                 .then(|| agents.agent_of_task(c.task))
                 .flatten()
@@ -1059,6 +1128,8 @@ async fn page(axum::extract::State(ui): axum::extract::State<crate::ui::Ui>) -> 
                 sub: format!("Asked {} in {name}'s chat", ago_words(now, asked)),
                 href,
                 icon,
+                request: None,
+                input: None,
             }
         })
         .collect();
@@ -1072,6 +1143,8 @@ async fn page(axum::extract::State(ui): axum::extract::State<crate::ui::Ui>) -> 
             title: &w.title,
             sub: &w.sub,
             href: &w.href,
+            request: w.request,
+            input: w.input.as_ref().map(Option::as_deref),
         })
         .collect();
     let when: Vec<String> = resolved
@@ -1125,7 +1198,7 @@ async fn dismiss(
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
     use axum::{http::StatusCode, response::IntoResponse};
-    if !crate::auth::signed_in().is_some_and(|p| p.is_owner()) {
+    if !crate::auth::signed_in().is_some_and(|p| p.manages()) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let store = ui.settings.attention();

@@ -21,7 +21,9 @@ replaces only the image. The Nix service uses the same paths on the host.
 ## How files are versioned and written (melissa-statefile)
 
 - **Format.** Whole files carry a top-level `format` number; a file without one is format 1 (everything
-  written before 2026-11-28). Log lines (JSON Lines) carry `format` per line. All formats are 1 today.
+  written before 2026-11-28). Log lines (JSON Lines) carry `format` per line. All formats are 1 today, except `auth/auth.json`
+  and `agents/registry.json`, which are format 2 since 2026-11-28 (members, admins and each member's own
+  chat; DECISIONS "Members, admins and who can open an app").
   Format lists in code: `melissa_agent::formats`, `melissa_settings::formats`,
   `melissa_auth::{AUTH_FORMAT, SETUP_CODE_FORMAT}`.
 - **Older format:** migrated forward in memory (`Format::migrations`), written in the current format at
@@ -54,7 +56,7 @@ noticeable: history, counters, logins to providers), **cache** (rebuilt or re-fe
 | Path | Format | Written by | Read by | Versioned (v1 key) | Write | Newer (after rollback) | Backup |
 |---|---|---|---|---|---|---|---|
 | `device.json` | JSON `{id, name}` | server, once | server, CLI | yes (key) | atomic | read; never rewritten | **must** (agent ids, workspace labels hang on the id) |
-| `agents/registry.json` | JSON: device, next number, agents, lead name, deleted | server (agent create/rename/stop/delete) | server, UI | yes (key) | atomic | read-only: agents shown, every change fails with the message | **must** |
+| `agents/registry.json` | JSON: device, next number, agents, `personal` (each member's own chat with Melissa; format 2, 2026-11-28), lead name, deleted | server (agent create/rename/stop/delete, a member's first chat, a person removed) | server, UI | yes (key) | atomic | read-only: agents shown (an older image does not see members' own chats), every change fails with the message | **must** |
 | `agents/<id>/transcript.jsonl` (+ `.1` rotated) | JSON Lines, one event per line | server (each event) | server (chat view, recap), UI | per line (key) | append | newer lines skipped, own lines appended | **must** (the chats) |
 | `agents/<id>/session.json` | JSON `{backend, session_id, tainted}` | server (session opened) | server (resume, taint) | yes (key) | atomic (was a plain write until 2026-11-28) | read leniently for resume; counts as **tainted** (so does an unreadable one) | **should** (resume + sticky taint) |
 | `agents/<id>/tainted` | empty marker: the conversation read untrusted content | server (when tainted) | server (start) | no (its presence is the data) | atomic | n/a (any version writes it) | **should** (sticky taint; removed only by a fresh start) |
@@ -72,9 +74,10 @@ noticeable: history, counters, logins to providers), **cache** (rebuilt or re-fe
 | `files/boxes/<box>/` | the file boxes' files (agents' and the owner's uploads) | server, agents (bound into their sandbox) | server, agents, UI | not ours (user files) | the writer's | — | **must** |
 | `files/index/<box>.json` | JSON array of file records | server | server, UI | yes (no key: array) | atomic | re-indexed from the files (counted as added now, nothing expires early); not saved over | should (rebuilt from the files, but "added" dates restart) |
 | `files/retention.json` | JSON `{default, overrides}` | server (Settings → Files) | server (pruning), UI | yes (key) | atomic | **keep forever** meanwhile (nothing pruned); not saved over | **must** |
+| `files/removals.json` | JSON map box key → when (Unix seconds): a removed person's file boxes and when they go (5 days on, 2026-11-28) | server (a person removed) | server (pruning) | yes (no key: data-keyed map) | atomic | nothing removed meanwhile; not saved over | **must** |
 | `audit.jsonl` | JSON Lines, one record per action (0640) | server; root's factory reset (one line) | owner, support; nothing parses it in code | per line (key) | append | lines kept as they are | **must** (history; never rewritten) |
 | `agent-users.json` | JSON: id ranges, slot per agent key | server | server (sandbox users) | yes (key) | atomic | **refused** (agent users not set up; slots decide isolation) | **must** if the files agents made are restored (their owners are these ids) |
-| `auth/auth.json` (dir 0700) | JSON: accounts (Argon2id hashes), invites, sessions (token hashes) | server | server | yes (key) | atomic | read-only: existing sessions work, sign-ins and account changes fail | **must**, encrypted (password hashes) |
+| `auth/auth.json` (dir 0700) | JSON: accounts (Argon2id hashes; format 2, 2026-11-28: the owner in `accounts`, admins and members with their role in `people`), invites (with a role), sessions (token hashes) | server | server | yes (key) | atomic | read-only: existing sessions work, sign-ins and account changes fail; an image that reads up to format 1 finds only the owner | **must**, encrypted (password hashes) |
 | `auth/revoked.json` | JSON `{sessions: [token hash], invites: [id]}`: sign-outs and withdrawn invites made while `auth.json` was read-only | server (only while `auth.json` is a newer Melissa's) | server (applied at every start; removed after the next save of `auth.json`) | yes (key) | atomic | read; not saved over (the sign-out then lasts until a restart, logged as an error) | **must** with `auth.json` |
 | `auth/setup-code.json` | JSON: unclaimed box's code | server | server | yes (key) | atomic | read; not saved over | no |
 | `app-secret-prints/<app>.json` | JSON map field → fingerprints of generated app secrets (no values) | cluster crate on install | redaction of app logs | no (data-keyed map; a change must rename the directory) | atomic (no dir fsync) | — | should (without it generated secrets of existing apps are not redacted in logs) |
@@ -110,6 +113,7 @@ noticeable: history, counters, logins to providers), **cache** (rebuilt or re-fe
 | `ui.toml` | TOML (`deny_unknown_fields`) | UI | UI, root's cluster prepare (device name) | yes (no key) | atomic | defaults shown, saves refused | **must** |
 | `tailscale.toml` | TOML (`deny_unknown_fields`) | UI | root (`melissa-tailscaled` start), UI | yes (no key) | atomic | treated as unreadable (Tailscale stays off); saves refused | **must** |
 | `app-access.toml` | TOML (`deny_unknown_fields`) | UI, agents' `set_app_access` (owner approved) | root (`app-access apply`: nftables) | yes (no key) | atomic | unreadable: the filter fails closed (this device only); saves refused | **must** |
+| `app-people.json` | JSON `{apps: {app: {open: everyone\|only\|chosen, ...}}}`: who can open each app (2026-11-28) | UI ("Who can open it", owner and admins), the server when an app is installed (only the person who asked) or a person is removed | server (gate, Apps list, agents' tools) | yes (key) | atomic | **fails closed**: members see no app until Melissa is updated again; saves refused (an image from before 2026-11-28 ignores the file: every app open to every member) | **must** |
 | `home-network.toml` (2026-11-28: `enabled`, `ca_round`) | TOML (`deny_unknown_fields`) | UI (Settings → Remote access, with the password) | root (`home-network apply`: CA, leaf, nftables), server | yes (no key) | atomic | unreadable: treated as off, the ports stay shut; saves refused | should |
 | `cluster-join.token`, `cluster-invitation.token`, `cluster-request.json`, `cluster-answer.json` | multi-device hand-off files | server / root | root / server | no (short-lived requests) | atomic | — | no (tokens) |
 

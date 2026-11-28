@@ -68,7 +68,7 @@ fn a_state_directory_from_before_formats_loads() {
     // Opening gave the agents their icons and saved the registry in the current format.
     let text = std::fs::read_to_string(state.join("agents/registry.json")).unwrap();
     let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(saved["format"], 1, "{text}");
+    assert_eq!(saved["format"], crate::formats::REGISTRY.current, "{text}");
 
     let schedules = Schedules::open(state.join("schedules.json"), TimeZone::UTC).unwrap();
     assert!(!schedules.read_only());

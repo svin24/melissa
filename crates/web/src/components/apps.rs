@@ -94,6 +94,8 @@ pub struct AppList<'a> {
     pub count: usize,
     /// "Add an app": into the chat.
     pub add: &'a str,
+    /// A member's list: "Ask for an app" (their chat, where an install becomes a request).
+    pub ask: bool,
     pub groups: &'a [AppGroup<'a>],
     /// No rows: why (None: there are rows).
     pub empty: Option<AppsEmpty<'a>>,
@@ -149,9 +151,11 @@ fn show_filter(choices: &[ShowChoice<'_>]) -> Markup {
     }
 }
 
-fn add_button(href: &str) -> Markup {
+fn add_button(href: &str, ask: bool) -> Markup {
     html! {
-        a.(Btn::primary()) href=(href) { (glyph(Glyph::Plus)) "Add an app" }
+        a.(Btn::primary()) href=(href) {
+            (glyph(Glyph::Plus)) @if ask { "Ask for an app" } @else { "Add an app" }
+        }
     }
 }
 
@@ -166,7 +170,7 @@ pub fn app_list(l: &AppList<'_>) -> Markup {
                 span.app-icon.app-icon-lg { (glyph(Glyph::Hexagon)) }
                 @if let Some(title) = empty.title { p.apps-empty-title { (title) } }
                 p { (empty.text) }
-                (add_button(l.add))
+                (add_button(l.add, l.ask))
             }
         } @else {
             @if let Some(n) = &l.notice { (n) }
@@ -179,7 +183,7 @@ pub fn app_list(l: &AppList<'_>) -> Markup {
                     span.apps-count role="status" {
                         (l.count) @if l.count == 1 { " app" } @else { " apps" }
                     }
-                    (add_button(l.add))
+                    (add_button(l.add, l.ask))
                 }
             }
             @for (n, g) in l.groups.iter().enumerate() {
@@ -192,6 +196,9 @@ pub fn app_list(l: &AppList<'_>) -> Markup {
                         @for r in &g.rows { (app_row(r)) }
                     }
                 }
+            }
+            @if l.ask {
+                p.quiet { "Apps you're given show here. Ask Melissa if you need something else." }
             }
         }
     };
@@ -240,12 +247,84 @@ pub struct AppDetailsView<'a> {
     pub facts: &'a [AppFact<'a>],
     /// The Network card ([`super::network_card`]), under the facts.
     pub network: Option<Markup>,
+    /// "Who can open it" ([`who_opens_card`]), above Network (the owner's and admins').
+    pub who: Option<Markup>,
     /// The icon picker: shapes, colours and where to post (None: may not change it).
     pub icon: Option<(&'a [&'a str], &'a [&'a str], &'a str)>,
     pub logs_url: &'a str,
     pub delete_url: Option<&'a str>,
     /// Deleted: the details are gone, only the message is left.
     pub gone: bool,
+}
+
+/// DOM id of the "Who can open it" card.
+pub const APP_WHO_ID: &str = "app-who";
+
+/// One person under "Chosen people".
+pub struct WhoPerson<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    /// "Member", "Admin · admins can always manage it".
+    pub role: &'a str,
+    pub checked: bool,
+}
+
+/// "Who can open it" (owner design 2026-11-28, board 6): Everyone, Only me or Chosen people,
+/// saved on change; for the owner and admins.
+pub struct WhoOpensCard<'a> {
+    /// The app's display name.
+    pub name: &'a str,
+    /// Where the form posts.
+    pub action: &'a str,
+    /// `everyone`, `only` or `chosen`.
+    pub open: &'a str,
+    /// Everyone's names, for the Everyone row ("alex, robin and sam").
+    pub everyone: &'a str,
+    pub people: &'a [WhoPerson<'a>],
+    pub message: Option<(&'a str, Tone)>,
+}
+
+pub fn who_opens_card(c: &WhoOpensCard<'_>) -> Markup {
+    let radio = |value: &str, label: &str, hint: Option<&str>| {
+        html! {
+            label.check {
+                input type="radio" name="open" value=(value) checked[c.open == value];
+                span { (label) @if let Some(h) = hint { " " span.quiet { (h) } } }
+            }
+        }
+    };
+    html! {
+        section.app-card.who-card id=(APP_WHO_ID) aria-labelledby="app-who-h" {
+            h3 #app-who-h { "Who can open it" }
+            @if let Some((text, tone)) = c.message { (super::notice(text, tone)) }
+            form.stack method="post" action=(c.action) hx-post=(c.action) hx-trigger="change, submit"
+                hx-target={ "#" (APP_WHO_ID) } hx-swap="outerHTML" {
+                (super::csrf_field())
+                fieldset.stack {
+                    legend.visually-hidden { "Who can open " (c.name) }
+                    (radio("everyone", "Everyone", Some(c.everyone)))
+                    (radio("only", "Only me", None))
+                    (radio("chosen", "Chosen people", None))
+                    @if !c.people.is_empty() {
+                        div.who-people {
+                            @for p in c.people {
+                                label.check {
+                                    input type="checkbox" name="people" value=(p.id) checked[p.checked];
+                                    span { (p.name) " " span.quiet { (p.role) } }
+                                }
+                            }
+                        }
+                    }
+                }
+                button.toggle-save.(Btn::secondary().sm()) type="submit" { "Save" }
+            }
+            p.quiet {
+                "People who aren't chosen don't see " (c.name) " in Melissa, and Melissa's agents \
+                 don't act on it for them. It doesn't block " (c.name) "'s own address on the \
+                 network yet: its own sign-in protects it there."
+            }
+        }
+    }
 }
 
 /// The details' region (actions swap it whole).
@@ -314,6 +393,7 @@ pub fn app_details_region(d: &AppDetailsView<'_>) -> Markup {
                             }
                         }
                     }
+                    @if let Some(who) = &d.who { (who) }
                     @if let Some(network) = &d.network { (network) }
                 }
             }

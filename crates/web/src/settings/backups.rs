@@ -1914,6 +1914,9 @@ pub(super) async fn reveal_key(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    if let Some(r) = super::setup::owner_only() {
+        return no_store(r);
+    }
     if !crate::setup_password::from_this_page(&headers) {
         return no_store((StatusCode::FORBIDDEN, "cross-site request rejected").into_response());
     }
@@ -1951,6 +1954,10 @@ pub(super) async fn reveal_key(
 /// small text file (the key, the device's name and the date), while the owner hasn't
 /// confirmed it; 410 after.
 pub(super) async fn recovery_key(State(ui): State<Ui>, headers: HeaderMap) -> Response {
+    // The owner's alone (not admins'), also behind the gate (2026-11-28).
+    if let Some(r) = super::setup::owner_only() {
+        return no_store(r);
+    }
     if !crate::setup_password::from_this_page(&headers) {
         return no_store((StatusCode::FORBIDDEN, "cross-site request rejected").into_response());
     }
@@ -2350,6 +2357,9 @@ pub(super) async fn restore(
     headers: HeaderMap,
     Form(form): Form<RestoreForm>,
 ) -> Response {
+    if let Some(r) = super::setup::owner_only() {
+        return r;
+    }
     let Some(env) = ui.settings.parts().backups.as_ref() else {
         return answer(
             &ui,
@@ -2547,6 +2557,9 @@ pub(super) async fn restore_all(
     headers: HeaderMap,
     Form(form): Form<RestoreAllForm>,
 ) -> Response {
+    if let Some(r) = super::setup::owner_only() {
+        return r;
+    }
     let Some(env) = ui.settings.parts().backups.as_ref() else {
         return answer(
             &ui,

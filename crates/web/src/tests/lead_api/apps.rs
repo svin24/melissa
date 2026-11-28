@@ -14,7 +14,23 @@ fn box3() -> TestBox {
 
 /// [`box3`] with more tools.
 fn box3_with(extra: Vec<Arc<dyn Tool>>) -> TestBox {
-    TestBox::with(Settings::detached(), false, |owner, member| {
+    let settings = Settings::detached();
+    let opens = settings.app_people().clone();
+    TestBox::with(settings, false, move |owner, member| {
+        // Who can open each (2026-11-28): each person's own; Forgejo nobody's but the owner's
+        // and admins'. (An app without a setting would be everyone's.)
+        use melissa_settings::app_people::WhoOpens;
+        for (app, who) in [
+            ("jellyfin", Some(&owner.view.person.id)),
+            ("minecraft", Some(&member.view.person.id)),
+            ("forgejo", None),
+        ] {
+            let who = match who {
+                Some(p) => WhoOpens::Only { person: p.clone() },
+                None => WhoOpens::Chosen { people: Vec::new() },
+            };
+            opens.set(app, who).unwrap();
+        }
         let list = serde_json::json!({"apps": [
             {"app": "jellyfin", "phase": "ready", "kind": "media", "port": 30001,
              "url": "http://203.0.113.10:30001", "installed_for": owner.view.person.id},
@@ -164,8 +180,8 @@ async fn a_member_sees_and_reaches_only_their_own_apps() {
     let (status, _) = page(&b.app, &b.member, "/ui/apps/minecraft/logs").await;
     assert_eq!(status, StatusCode::OK);
 
-    // Anyone else's app (or one nobody is recorded for) doesn't exist for them.
-    for app in ["jellyfin", "forgejo", "nosuchapp"] {
+    // Apps "Who can open it" doesn't give them are refused at the gate.
+    for app in ["jellyfin", "forgejo"] {
         for uri in [
             format!("/cluster/apps/{app}"),
             format!("/ui/apps/{app}"),
@@ -174,30 +190,39 @@ async fn a_member_sees_and_reaches_only_their_own_apps() {
             format!("/api/apps/{app}/logs"),
         ] {
             let (status, _) = page(&b.app, &b.member, &uri).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
         }
+    }
+    // Changing an app is the owner's and admins' (2026-11-28), even their own: stop, start,
+    // its icon, its network, force delete.
+    for app in ["minecraft", "jellyfin"] {
         for uri in [
             format!("/ui/apps/{app}/stop"),
             format!("/ui/apps/{app}/start"),
             format!("/ui/apps/{app}/icon"),
+            format!("/ui/apps/{app}/network/internet"),
+            format!("/ui/apps/{app}/force-delete"),
         ] {
             let (status, _, _) = send(&b.app, req(&b.member, "POST", &uri)).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
         }
     }
-    // Force delete stays the owner's, even for their own app.
-    let (status, _, _) = send(
-        &b.app,
-        req(&b.member, "POST", "/ui/apps/minecraft/force-delete"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
-/// Melissa's chat stream for `s`, from where its page ends.
+/// Melissa's chat stream for `s` (a member's: their own chat's), from where its page ends.
 async fn stream_as(b: &TestBox, s: &NewSession) -> Body {
-    let (since, epoch) = (b.lead.events().last_seq(), b.lead.events().epoch());
-    let uri = format!("/ui/stream?since={since}&epoch={epoch}");
+    let uri = if s.view.person.manages() {
+        let (since, epoch) = (b.lead.events().last_seq(), b.lead.events().epoch());
+        format!("/ui/stream?since={since}&epoch={epoch}")
+    } else {
+        let mine = b.lead.agents().personal_chat(&s.view.person.id).unwrap().id;
+        let log = b.lead.agents().events_of(&mine).unwrap();
+        format!(
+            "/ui/agents/{mine}/stream?since={}&epoch={}",
+            log.last_seq(),
+            log.epoch()
+        )
+    };
     let res = b.app.clone().oneshot(req(s, "GET", &uri)).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     res.into_body()
@@ -240,15 +265,15 @@ async fn live_details_updates_keep_each_persons_apps() {
         frames.contains("Jellyfin") && frames.contains("Minecraft") && frames.contains("Forgejo"),
         "{frames}"
     );
+    // A member's own chat (2026-11-28): the apps it looks after (none yet), nobody else's.
     let frames = frames_until(&mut member, services).await;
-    assert!(frames.contains("Minecraft"), "{frames}");
     assert!(
         !frames.contains("Jellyfin") && !frames.contains("Forgejo"),
         "{frames}"
     );
 
-    // Melissa hands both people's apps to a helper: the panel's recent activity names only
-    // the apps the person looking may see.
+    // Melissa hands both people's apps to a helper: the panel's recent activity names them
+    // (a member never sees Melissa's chat).
     let ada = b
         .lead
         .agents()
@@ -277,8 +302,6 @@ async fn live_details_updates_keep_each_persons_apps() {
             .contains("Ada looks after Jellyfin now"),
         "{frames}"
     );
-    let frames = frames_until(&mut member, done).await;
-    assert!(!activity(&frames).unwrap().contains("Jellyfin"), "{frames}");
 }
 
 /// `set_app_network` as a recorder: each call's arguments.

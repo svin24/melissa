@@ -816,6 +816,24 @@ Minecraft server and lets them make their own agents.
   usable provider the composer says so (the owner gets a link to the Provider step). Members who join by
   invite go straight to the chat and never see setup. Open items: Q88.
 
+- **Members & permissions (owner, 2026-11-28; DECISIONS "Members, admins and who can open an app"):**
+  replaces the presets above for the MVP with three fixed roles. **Owner** (one, fixed: only they reset or
+  delete the device or change who the owner is), **Admin** (everything else the owner can, including
+  installing apps, settings and approving), **Member** (their own chat with Melissa, the helpers made for
+  them, the apps they are given, their Account; never installs, changes settings, sees other chats or
+  approves). Every rule is enforced on the server: the sign-in gate (`crates/web/src/auth`: `need`,
+  `member_path`, `MemberScope`), the handlers, the confirmations (`check_approval`, `check_decline`) and
+  the agents' tools (`melissa_agent::people`: in a member's turn tools outside their reach are unknown,
+  apps they can't open are refused, and every change becomes a request). A member's request shows
+  "Ask for approval / Not now", then "Waiting" with Withdraw; owners and admins answer it in Needs
+  attention (Allow / Decline) and see the request and the member's name, never the chat. Each app has
+  "Who can open it" (Everyone / Only me / Chosen people; `<config>/app-people.json`): apps from before
+  start as Everyone, a new app as only the person who asked for it; it applies to menus, the Apps list,
+  app links and agent tools. **It doesn't block the app's own network address yet: network enforcement
+  (per-person filtering at the app's port, ties to section 4 and Q81) comes after the MVP.** Removing a
+  person deletes their chats, moves their helpers to the owner and keeps their files 5 days. Built
+  2026-11-28; open items: question 120.
+
 Build order: (1) logins: accounts, owner claim, invites, sessions, re-auth; (2) agents owned by a person and
 a lead-agent conversation per person; (3) permissions with presets and requests to the owner; (4) shared
 providers with "may use"; (5) HTTPS and passkeys; (6) per-person provider accounts.
@@ -2075,3 +2093,29 @@ Roadmap (rough, phases may overlap):
     (i) The device choice wraps to two lines at 390 px on the certificate page. (j) "Make a new
     certificate" and the "This device moved to another network" row are new card states built from
     existing components after the review (not in the Penpot draft): owner/design review.
+120. Members & permissions, open items (2026-11-28; section 6c; DECISIONS "Members, admins and who can
+    open an app"). (a) **Network enforcement after the MVP:** "Who can open it" hides an app in Melissa
+    and keeps agents off it, but the app's own address still answers anyone on the network (its own
+    sign-in protects it); filtering per person needs to know who is behind a LAN address (Tailscale
+    identity, Q80 (f), or a Melissa-side proxy). (b) Sharing a helper with a member has no UI yet: a member
+    gets the helpers made in their own turns. (c) A member's request waits as long as any confirmation
+    (15 minutes) and fails when no owner or admin answers in time; with Q17 (notifications) open, should a
+    member's request wait longer, or be kept until answered? Members get no notification of the answer
+    (they see it in their chat). (d) Every role change asks for the password again (all of People is
+    sensitive), not only making someone an admin. (e) Rollback (Q112 (c), (f)): `auth.json` format 2 and
+    `agents/registry.json` format 2 are read-only on an older image that knows formats (it lets in only
+    the owner and shows members' chats nowhere); an image from before 2026-11-28 is not protected. An older
+    image doesn't know `app-people.json` and shows every app to every member. (f) A removed person's file
+    box is removed 5 days later by the file pruning; a rollback within those days keeps it until the
+    newer image runs again. (g) The member chat's "Agent settings" menu item opens their Account; the
+    model picker and the files' "Keep files for" are hidden from members (the server refuses both).
+    (h) Backups, restore, reinstall and Help's diagnostics stay the owner's alone (not admins').
+    (i) Review follow-ups (2026-11-28): a stream ends at its next wake (at most 25 s) after a sign-out
+    or role change, not at once; an agent that works for a member keeps member limits even when the
+    owner or an admin talks to it (their answers still decide its requests); only an agent's own tools
+    (`agent:*`) carry a "Runs:" line, Melissa's tools are described from their checked arguments.
+    (j) The home network's names (merge with question 119): Remote access, "Turn on" and "Make a new
+    certificate" are the owner's and admins' (the password in their own forms); the certificate page
+    on 7380 is public on its own listener and never meets the sign-in gate; the app proxy on
+    `<app>.<name>.local` runs before the gate, knows nobody and follows "Apps open to" only (119 (h));
+    "Who can open it" limits who is shown those links in Melissa.

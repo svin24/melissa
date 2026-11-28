@@ -620,10 +620,14 @@ async fn confirmations(State(lead): State<Lead>) -> Response {
         .confirmations()
         .pending()
         .into_iter()
+        // A member's request shows once they asked for approval.
+        .filter(|c| c.member.is_none() || c.asked.is_some())
         .map(|c| {
             json!({
                 "id": c.id,
                 "task": c.task,
+                // A member's request (their account id): only the owner and admins answer.
+                "member": c.member,
                 "tool": c.tool,
                 "reason": c.reason,
                 "args": c.args,
@@ -650,12 +654,14 @@ async fn resolve(
     viewer: Option<axum::Extension<crate::auth::Viewer>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    if verdict != "deny" {
-        if let Err(r) =
-            crate::auth::check_approval(&lead, id, viewer.as_ref().map(|v| &v.0), &headers)
-        {
-            return *r;
-        }
+    let viewer = viewer.as_ref().map(|v| &v.0);
+    let checked = if verdict == "deny" {
+        crate::auth::check_decline(&lead, id, viewer)
+    } else {
+        crate::auth::check_approval(&lead, id, viewer, &headers)
+    };
+    if let Err(r) = checked {
+        return *r;
     }
     let verdict = match verdict.as_str() {
         "approve" => Verdict::Approved,

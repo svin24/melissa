@@ -209,8 +209,10 @@ fn apps_of(
         .iter()
         .filter(|a| {
             cx.is_none_or(|cx| {
-                cx.looker
-                    .may_see(crate::app_list::person_of(a, &cx.owners).as_deref())
+                cx.looker.may_see(
+                    crate::app_list::person_of(a, &cx.owners).as_deref(),
+                    &a.name,
+                )
             })
         })
         .filter(|a| match owner {
@@ -327,9 +329,13 @@ impl Ui {
             })
             .map(|c| {
                 let a = approval_words(c.id, &c.tool, &c.reason, Some(&c.args), self);
-                let sub = match &a.detail {
-                    Some(d) => format!("{d} · waiting for you"),
-                    None => "Waiting for you".into(),
+                // A member's request waits for the owner or an admin, not for them.
+                let member = crate::auth::signed_in().is_some_and(|p| !p.manages());
+                let sub = match (&a.detail, member) {
+                    (Some(d), false) => format!("{d} · waiting for you"),
+                    (None, false) => "Waiting for you".into(),
+                    (Some(d), true) => format!("{d} · a request"),
+                    (None, true) => "A request".into(),
                 };
                 DetailWaiting {
                     kind: a.kind.to_string(),
@@ -401,8 +407,10 @@ impl Ui {
             Apps::Known { installed, .. } => installed
                 .iter()
                 .filter(|a| {
-                    cx.looker
-                        .may_see(crate::app_list::person_of(a, &cx.owners).as_deref())
+                    cx.looker.may_see(
+                        crate::app_list::person_of(a, &cx.owners).as_deref(),
+                        &a.name,
+                    )
                 })
                 .map(|a| a.name.clone())
                 .collect(),
@@ -619,8 +627,10 @@ async fn api_details(State(ui): State<Ui>, Path(key): Path<String>) -> Response 
             .iter()
             // Only apps the person may see (a member: their own).
             .filter(|a| {
-                cx.looker
-                    .may_see(crate::app_list::person_of(a, &cx.owners).as_deref())
+                cx.looker.may_see(
+                    crate::app_list::person_of(a, &cx.owners).as_deref(),
+                    &a.name,
+                )
             })
             .filter_map(|a| {
                 let (agent, agent_name) = match &a.keeper {

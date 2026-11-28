@@ -75,21 +75,16 @@ async fn check_again_refreshes_in_place_and_without_script_goes_back_to_the_page
 }
 
 #[tokio::test]
-async fn a_member_sees_the_agents_and_devices_but_no_provider_limits() {
+async fn usage_is_the_owners_and_admins() {
     let b = TestBox::new();
-    let (status, body) = get(&b.app, &b.member, "/usage?view=limits").await;
+    // Members and admins (2026-11-28): Usage shows everyone's agents; not a member's.
+    let (status, _) = get(&b.app, &b.member, "/usage?view=limits").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = get(&b.app, &b.admin, "/usage?view=limits").await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("Approvals asked"));
     assert!(body.contains("<h2>Devices</h2>"));
-    for absent in [
-        "usage-tabs",
-        "usage-providers",
-        "Check again",
-        "Plan limits",
-    ] {
-        assert!(!body.contains(absent), "unexpected {absent}");
-    }
     for uri in [
+        "/usage",
         "/ui/usage/view?view=limits",
         "/ui/usage/providers?view=limits",
     ] {

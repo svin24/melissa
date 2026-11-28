@@ -208,6 +208,8 @@ pub struct SettingsParts {
     /// Who may open apps (Settings → Apps); `None`: not a container install (the host's
     /// firewall decides).
     pub app_access: Option<AppAccessControl>,
+    /// Who can open each app in Melissa (an app's "Who can open it" card).
+    pub app_people: melissa_settings::app_people::AppPeople,
     /// The setup password card's server side (reveal, dismiss); `None`: no cluster here.
     pub setup_passwords: Option<std::sync::Arc<dyn crate::setup_password::SetupPasswords>>,
     /// Melissa's own Tailscale (Settings → Tailscale); `None`: the page says it isn't
@@ -292,6 +294,7 @@ impl Settings {
             voice: melissa_voice::Voice::unavailable(),
             catalog: Catalog::unavailable(),
             app_access: None,
+            app_people: melissa_settings::app_people::AppPeople::in_memory(),
             setup_passwords: None,
             tailscale: None,
             home_network: None,
@@ -312,6 +315,11 @@ impl Settings {
             .unwrap_or_else(|| unreachable!("a new Settings has one owner"));
         parts.push = Some(push);
         Self::new(parts)
+    }
+
+    /// Who can open each app.
+    pub(crate) fn app_people(&self) -> &melissa_settings::app_people::AppPeople {
+        &self.inner.parts.app_people
     }
 
     /// Settings → Help's last checks.

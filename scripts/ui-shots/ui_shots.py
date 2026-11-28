@@ -204,6 +204,19 @@ MEMBER_SCREENS = [
     ("cy", "attention-member", "/attention", None),
     ("ben", "settings-about-member", "/settings/about", None),
     ("ben", "settings-help-member", "/settings/help", None),
+    # Members & permissions (2026-11-28): what a member sees.
+    ("ben", "members-apps", "/cluster", None),
+    ("ben", "members-settings", "/settings", None),
+    ("ben", "members-chat-empty", "/chat", None),
+]
+
+# Members & permissions: ben's request before he asks, and after (with the owner's views).
+MEMBER_ASK_SCREENS = [("ben", "members-chat-ask", "/chat", None)]
+MEMBER_ASKED_SCREENS = [
+    ("ben", "members-chat-waiting", "/chat", None),
+    (None, "members-attention-request", "/attention", None),
+    (None, "members-people", "/settings/people", None),
+    (None, "members-who-can-open", "/cluster/apps/minecraft", None),
 ]
 
 
@@ -455,6 +468,14 @@ class Shooter:
                 self.visit_all(browser, base, str(state_file), plan)
                 for who, name, path, action in MEMBER_SCREENS:
                     self.visit_all(browser, base, str(members[who]), [(name, path, action)])
+                if self.only is None or "members" in self.only:
+                    self.member_request(browser, base, members["ben"], ask=False)
+                    for who, name, path, action in MEMBER_ASK_SCREENS:
+                        self.visit_all(browser, base, str(members[who]), [(name, path, action)])
+                    self.member_request(browser, base, members["ben"], ask=True)
+                    for who, name, path, action in MEMBER_ASKED_SCREENS:
+                        st = state_file if who is None else members[who]
+                        self.visit_all(browser, base, str(st), [(name, path, action)])
                 # Without an app platform (k3s not set up): the list says so.
                 server.apps_platform(False)
                 self.visit_all(browser, base, str(state_file),
@@ -531,6 +552,21 @@ class Shooter:
             ctx.close()
             states[name] = path
         return states
+
+    def member_request(self, browser, base, state, ask):
+        """As a member: start a change in their chat (a request card), or (`ask`) ask for it."""
+        ctx = self.context(browser, 1440, "dark", str(state))
+        page = ctx.new_page()
+        page.goto(base + "/chat")
+        button = page.get_by_role("button", name="Ask for approval")
+        if ask:
+            button.first.click()
+            page.get_by_text("Waiting").first.wait_for(timeout=15000)
+        else:
+            self.send(page, "Please clean up the old images.")
+            button.first.wait_for(timeout=15000)
+        page.wait_for_timeout(300)
+        ctx.close()
 
     def send(self, page, text):
         page.locator("#composer textarea[name=text]").fill(text)

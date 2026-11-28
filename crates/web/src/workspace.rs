@@ -328,6 +328,50 @@ impl Ui {
         };
         let mut entries = Vec::new();
 
+        // A member's sidebar: their own chat with Melissa and the helpers made for them;
+        // nobody else's chats.
+        if let Some(person) = crate::auth::signed_in().filter(|p| !p.manages()) {
+            let expired = self.settings.attention().signed_out();
+            if let Some(mine) = agents.personal_of(&person.id) {
+                let mut e = self.helper_entry(&mine, &asking, apps, &device, &expired);
+                e.sub = Some("Your chat".into());
+                if e.group == GroupKind::Idle {
+                    e.group = GroupKind::Pinned;
+                }
+                entries.push(e);
+            }
+            for a in agents
+                .list()
+                .into_iter()
+                .filter(|a| a.creator.as_deref() == Some(person.id.as_str()))
+            {
+                entries.push(self.helper_entry(&a, &asking, apps, &device, &expired));
+            }
+            // Their menu offers only what a member may do: Fresh start.
+            for e in &mut entries {
+                e.urls = MenuUrls {
+                    settings: "/settings/account".into(),
+                    rename: None,
+                    icon: None,
+                    pin: None,
+                    fresh: format!("/ui/agents/{}/fresh-start", e.key),
+                    earlier: None,
+                    delete: None,
+                };
+            }
+            let waiting = pending
+                .iter()
+                .filter(|c| c.member.as_deref() == Some(person.id.as_str()))
+                .count();
+            return SideData {
+                entries,
+                devices,
+                waiting,
+                this_device,
+                attention: self.settings.attention().hint(false),
+            };
+        }
+
         // Melissa: always pinned (unless she needs attention).
         let lead_busy = self.lead.status().turn.is_some();
         let lead_asks = asking.iter().any(|a| a.as_deref() == Some("lead"));
@@ -378,7 +422,7 @@ impl Ui {
         for a in agents.list() {
             entries.push(self.helper_entry(&a, &asking, apps, &device, &expired));
         }
-        let owner = crate::auth::signed_in().is_some_and(|p| p.is_owner());
+        let owner = crate::auth::signed_in().is_some_and(|p| p.manages());
         SideData {
             entries,
             devices,
