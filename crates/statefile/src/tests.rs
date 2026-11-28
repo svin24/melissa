@@ -292,9 +292,21 @@ fn an_interrupted_write_leaves_the_old_file_intact() {
     aged(&format!(".state.json.{me}-91.tmp"), 0);
     aged(".state.json.notes.tmp", 120);
     aged(&format!(".other.json.{gone}-0.tmp"), 120);
+    // Live writers hold a lock on theirs: a slow one, and one in another PID namespace (its
+    // pid means nothing here). Their files must survive any cleanup.
+    aged(&format!(".state.json.{me}-92.tmp"), 120);
+    aged(&format!(".state.json.{gone}-2.tmp"), 10);
+    let writers: Vec<fs::File> = [format!("{me}-92"), format!("{gone}-2")]
+        .iter()
+        .map(|id| {
+            let f = fs::File::open(d.join(format!(".state.json.{id}.tmp"))).unwrap();
+            f.lock().unwrap();
+            f
+        })
+        .collect();
     assert_eq!(fs::read(&path).unwrap(), b"old and complete");
-    // ... and the next save removes them: its process gone, or older than a minute. Not one
-    // just made (a writer in another PID namespace) nor one a live writer is filling now.
+    // ... and the next save removes the abandoned ones (unlocked: their writer is gone), but
+    // not one just made (its writer may not have locked it yet) nor one a live writer holds.
     write_private(&path, b"new").unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"new");
     let mut names: Vec<_> = fs::read_dir(&d)
@@ -306,11 +318,49 @@ fn an_interrupted_write_leaves_the_old_file_intact() {
         format!(".other.json.{gone}-0.tmp"),
         format!(".state.json.{gone}-1.tmp"),
         format!(".state.json.{me}-91.tmp"),
+        format!(".state.json.{me}-92.tmp"),
+        format!(".state.json.{gone}-2.tmp"),
         ".state.json.notes.tmp".to_string(),
         "state.json".to_string(),
     ];
     expected.sort();
     assert_eq!(names, expected);
+    drop(writers);
+}
+
+/// Processes sharing a state directory (the server and a tool, or parallel test processes)
+/// save the same file at once: every save succeeds and the file is always one whole version.
+#[test]
+fn concurrent_writers_never_lose_their_temporary_file() {
+    let d = dir("concurrent");
+    let path = d.join("state.json");
+    // Every save cleans up while the others write; each write looks slow (an old mtime), which
+    // the earlier pid-and-age rule took for abandoned.
+    let threads: Vec<_> = (0..8)
+        .map(|t| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                for i in 0..50 {
+                    write_atomic_with(&path, 0o600, |f| {
+                        // Old enough for the cleanup to look at it while it is being written.
+                        f.set_modified(
+                            std::time::SystemTime::now() - std::time::Duration::from_secs(600),
+                        )?;
+                        f.write_all(format!("{t}-{i}").as_bytes())
+                    })
+                    .unwrap();
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let left: Vec<_> = fs::read_dir(&d)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, vec![std::ffi::OsString::from("state.json")]);
 }
 
 #[test]
