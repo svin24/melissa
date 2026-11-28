@@ -69,9 +69,8 @@ async fn the_owner_goes_through_setup_and_members_never_see_it() {
     let (status, _, page) = send(&b.app, as_get(&b.member, "/chat")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(!page.contains("setup-checklist"), "{page}");
-    let (status, h, _) = send(&b.app, as_get(&b.member, "/setup/device")).await;
-    assert_eq!(status, StatusCode::SEE_OTHER);
-    assert_eq!(location(&h), "/chat");
+    let (status, _, _) = send(&b.app, as_get(&b.member, "/setup/device")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _, _) = go(&b, &b.member, "/ui/setup/device", "name=Mine").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _, _) = go(&b, &b.member, "/ui/setup/device/later", "").await;
@@ -313,8 +312,11 @@ async fn the_owner_renames_the_device_in_settings() {
     assert!(page.contains("value=\"Attic\""), "{page}");
     // The chat (header, sidebar, details panel) and Usage name it instead of the k3s node
     // (`device-1`); an app's details instead of the device id.
-    for s in [&b.owner, &b.member] {
-        for uri in ["/chat", "/usage"] {
+    for (s, uris) in [
+        (&b.owner, &["/chat", "/usage"][..]),
+        (&b.member, &["/chat"][..]),
+    ] {
+        for &uri in uris {
             let (status, _, page) = send(&b.app, as_get(s, uri)).await;
             assert_eq!(status, StatusCode::OK, "{uri}");
             assert!(

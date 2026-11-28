@@ -139,6 +139,18 @@ pub struct Approval {
     /// What an app may reach, as (label, value) rows: Internet, Local network, Links (an
     /// install or change that grants network access). Empty: no such box.
     pub network: Vec<(String, String)>,
+    /// A member's request (the card's "ask" state, 2026-11-28): they can't allow it, the
+    /// owner and admins decide. None: an ordinary card.
+    pub ask: Option<Ask>,
+}
+
+/// A member's request on their card: who decides, and whether they asked yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    /// The owner's and admins' names ("alex or robin").
+    pub deciders: String,
+    /// When they asked ("10:42"); None: not yet.
+    pub asked: Option<String>,
 }
 
 /// A feed item with its stable key (used as the DOM id suffix).
@@ -622,6 +634,7 @@ impl Feed {
                 let mut approval = approval_words(*id, tool, reason, args.as_ref(), look);
                 if self.prefix.is_empty() {
                     approval.always = look.rule_offer(*id).map(|o| always_words(&o, look));
+                    approval.ask = look.confirmation_ask(*id);
                 }
                 // In Melissa's chat, say which helper asks (its own chat needs no label).
                 if let (false, Some(agent)) = (self.helper, agent) {
@@ -1414,6 +1427,10 @@ pub trait Lookup {
     fn confirmation_quote(&self, _id: u64) -> Option<String> {
         None
     }
+    /// A pending confirmation that is a member's request: who decides, whether they asked.
+    fn confirmation_ask(&self, _id: u64) -> Option<Ask> {
+        None
+    }
 }
 
 /// No extra knowledge.
@@ -1643,6 +1660,7 @@ pub fn approval_words(
         detail: None,
         quote: None,
         network: Vec::new(),
+        ask: None,
     };
     match tool_name(tool) {
         "deploy_app" | "update_app" => {

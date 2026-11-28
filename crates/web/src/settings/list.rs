@@ -44,8 +44,18 @@ pub(crate) fn current() -> Option<ListLevel> {
 }
 
 /// `GET /settings`: the list (phones) over the first section this person may open.
-pub(super) async fn index(State(ui): State<Ui>) -> Response {
-    let owner = crate::auth::signed_in().is_none_or(|p| p.is_owner());
+pub(super) async fn index(
+    State(ui): State<Ui>,
+    viewer: Option<axum::Extension<crate::auth::Viewer>>,
+) -> Response {
+    let owner = crate::auth::signed_in().is_none_or(|p| p.manages());
+    // A member's settings are their Account (and About).
+    if let (false, Some(v)) = (owner, &viewer) {
+        let level = values(&ui, None).await;
+        return LIST
+            .scope(level, crate::auth::pages::account_for(&ui, &v.0, false))
+            .await;
+    }
     if owner {
         let v = providers::view(&ui, None, None).await;
         let level = values(&ui, Some(&v)).await;

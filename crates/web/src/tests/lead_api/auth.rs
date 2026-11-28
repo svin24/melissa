@@ -641,90 +641,133 @@ async fn owner_only_sections_refuse_members() {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
     }
-    // Members keep everything else, and Settings opens on a section they have.
-    let (status, _, _) = send(
-        &app,
-        as_(&bob, "GET", "/api/lead/status")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    // `/settings` is the list over the Agents section, with no owner section or value in it.
+    // Melissa's (the household's) chat and the agents' settings are the owner's and admins'
+    // too (2026-11-28).
+    for uri in ["/api/lead/status", "/settings/agents"] {
+        let (status, _, _) = send(&app, as_(&bob, "GET", uri).body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+    }
+    // `/settings` is the list over their Account, with Account and About only, and whom to
+    // ask about the rest.
     let (status, _, list) = send(
         &app,
         as_(&bob, "GET", "/settings").body(Body::empty()).unwrap(),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(list.contains("data-section=\"/settings/agents\" data-list"));
     assert!(
-        !list.contains("href=\"/settings/providers\"")
-            && !list.contains("settings-label\">Updates<")
+        list.contains("data-section=\"/settings/account\" data-list"),
+        "{list}"
     );
-    let (_, _, page) = send(
-        &app,
-        as_(&bob, "GET", "/settings/agents")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    assert!(list.contains("href=\"/settings/about\""));
+    for other in [
+        "providers",
+        "people",
+        "agents",
+        "updates",
+        "reset",
+        "developer",
+    ] {
+        assert!(
+            !list.contains(&format!("href=\"/settings/{other}\"")),
+            "{other}"
+        );
+    }
     assert!(
-        !page.contains("href=\"/settings/providers\"")
-            && !page.contains("href=\"/settings/people\"")
+        list.contains("Other settings are managed by ana."),
+        "{list}"
     );
-    assert!(page.contains("href=\"/settings/account\""));
 }
 
-/// PLAN 6c step 1: members share the chats (Melissa's and the helpers'), the file boxes and the
-/// approvals; only the owner, with the password fresh, approves what widens who can reach the
-/// box. Denying stays open to everyone signed in.
+/// Members and admins (2026-11-28): a member reaches neither the household's chats, file
+/// boxes nor approvals; they never approve, not even their own request, and decline only
+/// their own. They ask the owner and admins, who answer it.
 #[tokio::test]
-async fn a_member_shares_chats_files_and_approvals_but_never_widens_access() {
+async fn a_member_never_approves_and_answers_only_their_own_request() {
     let (auth, _) = store();
     let owner = claimed(&auth);
     let bob = member(&auth, &owner);
     let (app, lead) = app_signed_out(auth);
     for uri in [
-        "/chat",
         "/chats",
         "/approvals",
         "/api/agents",
         "/api/lead/chats",
         "/api/confirmations",
         "/api/files/melissa",
+        "/agents/lead",
+        "/agents/melissa",
+        "/ui/stream",
     ] {
         let (status, _, _) = send(&app, as_(&bob, "GET", uri).body(Body::empty()).unwrap()).await;
-        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
     }
-    let answer = |id: u64, verdict: &str| {
-        as_(&bob, "POST", &format!("/api/confirmations/{id}/{verdict}"))
-            .header(CSRF_HEADER, &bob.view.csrf)
-            .header(header::CONTENT_TYPE, "application/json")
+    let post = |s: &NewSession, uri: String| {
+        as_(s, "POST", &uri)
+            .header(CSRF_HEADER, &s.view.csrf)
+            .header("hx-request", "true")
             .body(Body::empty())
             .unwrap()
     };
-    let args = serde_json::json!({});
-    let (c, rx) = lead.confirmations().request(7, "touch", &args, "r");
-    assert_eq!(send(&app, answer(c.id, "approve")).await.0, StatusCode::OK);
-    assert_eq!(rx.await.unwrap(), melissa_agent::tools::Verdict::Approved);
-    for tool in ["set_app_access", "enable_tailscale", "set_app_network"] {
-        let (c, rx) = lead.confirmations().request(8, tool, &args, "r");
-        for verdict in ["approve", "always"] {
-            let (status, _, _) = send(&app, answer(c.id, verdict)).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{tool} {verdict}");
-        }
+    let args = serde_json::json!({"app": "minecraft"});
+    // Someone else's request (Melissa's): nothing a member can do with it.
+    let (other, _rx) = lead.confirmations().request(7, "deploy_app", &args, "r");
+    for verdict in ["approve", "always", "deny", "ask", "withdraw"] {
+        let (status, _, body) = send(
+            &app,
+            post(&bob, format!("/ui/confirmations/{}/{verdict}", other.id)),
+        )
+        .await;
         assert!(
-            lead.confirmations().get(c.id).is_some(),
-            "{tool}: still waiting"
+            status == StatusCode::FORBIDDEN || body.contains("no longer"),
+            "{verdict}: {status} {body}"
         );
-        assert_eq!(send(&app, answer(c.id, "deny")).await.0, StatusCode::OK);
-        assert_eq!(
-            rx.await.unwrap(),
-            melissa_agent::tools::Verdict::Denied,
-            "{tool}"
-        );
+        assert!(lead.confirmations().get(other.id).is_some(), "{verdict}");
+        assert!(lead.confirmations().get(other.id).unwrap().asked.is_none());
     }
+    // Their own request: ask, withdraw, ask again; never approve.
+    let mine = &bob.view.person.id;
+    let (c, rx) = lead
+        .confirmations()
+        .request_member(9, "deploy_app", &args, "r", mine);
+    for verdict in ["approve", "always"] {
+        let (status, _, _) = send(
+            &app,
+            post(&bob, format!("/ui/confirmations/{}/{verdict}", c.id)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{verdict}");
+    }
+    let (status, _, card) = send(&app, post(&bob, format!("/ui/confirmations/{}/ask", c.id))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        card.contains("Waiting") && card.contains("Asked ana at "),
+        "{card}"
+    );
+    assert!(lead.confirmations().get(c.id).unwrap().asked.is_some());
+    let (_, _, card) = send(
+        &app,
+        post(&bob, format!("/ui/confirmations/{}/withdraw", c.id)),
+    )
+    .await;
+    assert!(card.contains("Ask for approval"), "{card}");
+    assert!(lead.confirmations().get(c.id).unwrap().asked.is_none());
+    send(&app, post(&bob, format!("/ui/confirmations/{}/ask", c.id))).await;
+    // The owner answers it.
+    let (status, _, _) = send(
+        &app,
+        post(&owner, format!("/ui/confirmations/{}/approve", c.id)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rx.await.unwrap(), melissa_agent::tools::Verdict::Approved);
+    // "Not now" on their own declines it.
+    let (c, rx) = lead
+        .confirmations()
+        .request_member(10, "deploy_app", &args, "r", mine);
+    let (status, _, _) = send(&app, post(&bob, format!("/ui/confirmations/{}/deny", c.id))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rx.await.unwrap(), melissa_agent::tools::Verdict::Denied);
 }
 
 #[tokio::test]

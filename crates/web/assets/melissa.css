@@ -2770,6 +2770,12 @@ svg.icon.stopped {
   font-size: var(--font-size-sm);
 }
 
+/* A member's request ("ask" state): who decides, or Waiting since when. */
+.approval-ask {
+  color: var(--color-text-default);
+  font-size: var(--font-size-sm);
+}
+
 /* "NETWORK ACCESS · TCP 25565": the owner's design asks for the small capitals here. */
 .approval-tag {
   display: flex;
@@ -4187,6 +4193,25 @@ a.app-row-address:hover {
   padding: var(--space-3) var(--space-4);
   border-top: var(--border-width-hairline) solid var(--color-border-default);
   color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+}
+
+/* "Who can open it" (2026-11-28): a radio list, the chosen people's checkboxes under
+   "Chosen people", the plain line about the app's own address. */
+.who-card fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  gap: 0;
+}
+
+.who-people {
+  display: flex;
+  flex-direction: column;
+  padding-left: calc(var(--size-icon-sm) + var(--space-2));
+}
+
+.who-card > p.quiet {
   font-size: var(--font-size-xs);
 }
 

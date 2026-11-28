@@ -94,12 +94,24 @@ pub(crate) fn signed_in() -> Option<Person> {
     CURRENT.try_with(|c| c.person.clone()).ok().flatten()
 }
 
+/// What a member may reach of the things a path names ([`member_path`]).
+pub(crate) trait MemberScope: Send + Sync {
+    /// Agent `key` (an id or name; `melissa`/`lead` is Melissa's own chat) is `person`'s own
+    /// chat or a helper given to them.
+    fn may_use_agent(&self, person: &str, key: &str) -> bool;
+    /// `person` may open app `app` ("Who can open it").
+    fn may_open_app(&self, person: &str, app: &str) -> bool;
+}
+
 /// The middleware's state: the login store.
 #[derive(Clone)]
 pub struct Gate {
     pub(crate) auth: Auth,
     /// Actions waiting for the password (shared by every clone).
     pub(crate) pending: pending::PendingActions,
+    /// What members may reach; None: members reach no agent and no app (routers without a
+    /// lead agent).
+    pub(crate) scope: Option<std::sync::Arc<dyn MemberScope>>,
 }
 
 impl Gate {
@@ -107,15 +119,25 @@ impl Gate {
         Self {
             auth,
             pending: pending::PendingActions::default(),
+            scope: None,
         }
+    }
+
+    pub(crate) fn with_scope(mut self, scope: std::sync::Arc<dyn MemberScope>) -> Self {
+        self.scope = Some(scope);
+        self
     }
 }
 
-/// What a path needs.
+/// What a path needs (DECISIONS 2026-11-28 "Members and admins").
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Need {
     Public,
+    /// Anyone signed in; a member only what [`member_path`] lets them.
     Member,
+    /// The owner or an admin.
+    Manager,
+    /// The owner alone: resetting the device.
     Owner,
 }
 
@@ -129,46 +151,101 @@ fn public(path: &str) -> bool {
         .any(|p| path.starts_with(p))
 }
 
-/// Owner-only for now (PLAN 6c step 1): People, providers, app access, Tailscale, updates, force
-/// delete, factory reset, providers' plan usage.
+/// The owner's alone: resetting (wiping) the device. Changing who the owner is has no route.
 const OWNER_PREFIXES: &[&str] = &[
-    "/settings/people",
-    "/ui/people",
-    "/api/people",
-    "/settings/providers",
-    "/ui/settings/providers",
-    "/api/settings/providers",
-    "/settings/apps",
-    "/ui/settings/apps",
-    "/api/settings/app-access",
-    "/settings/tailscale",
-    "/ui/settings/tailscale",
-    "/settings/updates",
-    "/ui/settings/updates",
-    "/api/settings/updates",
-    "/ui/settings/restart",
-    "/ui/settings/device-name",
-    "/ui/settings/time-format",
     "/settings/reset",
     "/ui/settings/reset",
     "/api/settings/reset",
-    // Plan usage reads the providers' usage with the agents' sign-ins (the JSON and the
-    // Usage panel's views; members see the agents and devices at /usage).
-    "/api/usage/providers",
-    "/ui/usage",
-    // What agents said to each other (agent-to-agent threads).
-    "/api/threads",
-    "/ui/threads",
 ];
 
+/// What `path` needs. Members get only what [`member_path`] names; everything else is the
+/// owner's and admins' (a new route is closed to members until it is listed there).
 pub(crate) fn need(path: &str) -> Need {
     if public(path) {
         return Need::Public;
     }
-    if OWNER_PREFIXES.iter().any(|p| under(path, p)) || path.ends_with("/force-delete") {
+    if OWNER_PREFIXES.iter().any(|p| under(path, p)) {
         return Need::Owner;
     }
-    Need::Member
+    // Members' paths depend on the method too: [`member_path`] decides in the gate.
+    if member_path(&Method::GET, path).is_some() || member_path(&Method::POST, path).is_some() {
+        return Need::Member;
+    }
+    Need::Manager
+}
+
+/// What a member's request names that must be theirs.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MemberPath<'a> {
+    /// Nothing: their own account, the app list (filtered), Settings' list (theirs).
+    Free,
+    /// An agent's chat or file box (`melissa` and `lead` are Melissa's: never a member's).
+    Agent(&'a str),
+    /// An app.
+    App(&'a str),
+    /// A confirmation: the handler checks it is their own request.
+    Confirmation,
+}
+
+/// The paths a member may use (DECISIONS 2026-11-28 "Members and admins": their own chat,
+/// the helpers and apps given to them, their own account). Default: none.
+pub(crate) fn member_path<'a>(method: &Method, path: &'a str) -> Option<MemberPath<'a>> {
+    let read = matches!(*method, Method::GET | Method::HEAD);
+    let seg: Vec<&'a str> = path.trim_start_matches('/').split('/').collect();
+    let free = Some(MemberPath::Free);
+    match (read, seg.as_slice()) {
+        // The chat (a member's goes to their own), Settings' list, Account and About.
+        (
+            true,
+            [""] | ["chat"] | ["settings"] | ["settings", "account"] | ["settings", "about"],
+        ) => free,
+        (_, ["ui", "account", ..]) | (_, ["ui", "push", ..]) | (false, ["logout"]) => free,
+        (_, ["reauth"]) => free,
+        // Voice input in the composer.
+        (false, ["ui", "voice", "transcribe"]) => free,
+        // Apps: the list (only theirs) and one app's details, read only.
+        (true, ["cluster"] | ["ui", "cluster", "apps"] | ["api", "apps"]) => free,
+        (
+            true,
+            ["cluster", "apps", app]
+            | ["ui", "apps", app]
+            | ["api", "apps", app]
+            | ["ui", "apps", app, "logs"]
+            | ["api", "apps", app, "logs"],
+        ) => Some(MemberPath::App(app)),
+        // Their own chat (or a helper given to them).
+        (true, ["agents", a] | ["ui", "agents", a, "stream" | "older"]) => {
+            Some(MemberPath::Agent(a))
+        }
+        (true, ["api", "agents", a] | ["api", "agents", a, "events" | "status" | "queue"]) => {
+            Some(MemberPath::Agent(a))
+        }
+        (
+            false,
+            ["ui", "agents", a, "messages" | "cancel" | "fresh-start"]
+            | ["ui", "agents", a, "queue", _, _]
+            | ["api", "agents", a, "messages" | "cancel" | "fresh-start"]
+            | ["api", "agents", a, "queue", _, _],
+        ) => Some(MemberPath::Agent(a)),
+        // Its files.
+        (true, ["ui", "files", k, _] | ["api", "files", k] | ["api", "files", k, _]) => {
+            Some(MemberPath::Agent(k))
+        }
+        (
+            false,
+            ["ui", "files", k, "upload"]
+            | ["ui", "files", k, _, "delete"]
+            | ["api", "files", k, "upload"]
+            | ["api", "files", k, _, "delete"],
+        ) => Some(MemberPath::Agent(k)),
+        // Its details panel's apps (only theirs).
+        (true, ["ui", "details", k, "apps"]) => Some(MemberPath::Agent(k)),
+        // Their own requests: ask, withdraw the ask, or decline (never approve).
+        (false, ["ui", "confirmations", _, "ask" | "withdraw" | "deny"]) => {
+            Some(MemberPath::Confirmation)
+        }
+        _ => None,
+    }
 }
 
 /// `path` is `prefix` or below it.
@@ -481,8 +558,8 @@ pub(crate) async fn layer(State(gate): State<Gate>, req: Request, next: Next) ->
         return res;
     };
 
-    if need == Need::Owner && !view.person.is_owner() {
-        return refuse(&req, StatusCode::FORBIDDEN, "Only the owner can do this.");
+    if let Err(message) = allowed(&gate, &view.person, req.method(), &path, need) {
+        return refuse(&req, StatusCode::FORBIDDEN, message);
     }
 
     let mutating = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
@@ -535,6 +612,43 @@ pub(crate) async fn layer(State(gate): State<Gate>, req: Request, next: Next) ->
         hold(a);
     }
     res
+}
+
+/// May `person` make this request? `Err`: why not, in words.
+pub(crate) fn allowed(
+    gate: &Gate,
+    person: &Person,
+    method: &Method,
+    path: &str,
+    need: Need,
+) -> Result<(), &'static str> {
+    const MANAGERS: &str = "Only the owner and admins can do this.";
+    match need {
+        Need::Public => Ok(()),
+        Need::Owner if person.is_owner() => Ok(()),
+        Need::Owner => Err("Only the owner can do this."),
+        _ if person.manages() => Ok(()),
+        Need::Manager => Err(MANAGERS),
+        Need::Member => {
+            let mine = match member_path(method, path) {
+                None => false,
+                Some(MemberPath::Free | MemberPath::Confirmation) => true,
+                Some(MemberPath::Agent(key)) => gate
+                    .scope
+                    .as_ref()
+                    .is_some_and(|s| s.may_use_agent(&person.id, key)),
+                Some(MemberPath::App(app)) => gate
+                    .scope
+                    .as_ref()
+                    .is_some_and(|s| s.may_open_app(&person.id, app)),
+            };
+            if mine {
+                Ok(())
+            } else {
+                Err(MANAGERS)
+            }
+        }
+    }
 }
 
 /// A page's form post (htmx or plain, urlencoded or empty): read its body and keep a copy
@@ -609,8 +723,22 @@ pub(crate) fn reauth_needed(req: &Request) -> Response {
 }
 
 /// For handlers: an action only the owner may take, with the password entered recently
-/// (an agent's request to widen app access). `Err` is the answer to send.
+/// (factory reset). `Err` is the answer to send.
 pub(crate) fn require_owner_reauth(
+    viewer: Option<&Viewer>,
+    headers: &HeaderMap,
+) -> Result<(), Box<Response>> {
+    if viewer.is_some_and(|v| !v.person.is_owner()) {
+        return Err(Box::new(
+            (StatusCode::FORBIDDEN, "Only the owner can do this.").into_response(),
+        ));
+    }
+    require_manager_reauth(viewer, headers)
+}
+
+/// For handlers: an action only the owner or an admin may take, with the password entered
+/// recently (an agent's request to widen app access). `Err` is the answer to send.
+pub(crate) fn require_manager_reauth(
     viewer: Option<&Viewer>,
     headers: &HeaderMap,
 ) -> Result<(), Box<Response>> {
@@ -619,9 +747,13 @@ pub(crate) fn require_owner_reauth(
             (StatusCode::UNAUTHORIZED, "Sign in first.").into_response(),
         ));
     };
-    if !v.person.is_owner() {
+    if !v.person.manages() {
         return Err(Box::new(
-            (StatusCode::FORBIDDEN, "Only the owner can approve this.").into_response(),
+            (
+                StatusCode::FORBIDDEN,
+                "Only the owner and admins can approve this.",
+            )
+                .into_response(),
         ));
     }
     if !v.reauth_fresh {
@@ -652,26 +784,66 @@ pub(crate) fn require_owner_reauth(
     Ok(())
 }
 
-/// Tools whose approval widens who can reach the box: only the owner, with the password
-/// entered recently, may approve them (denying stays open to everyone signed in).
-const OWNER_REAUTH_TOOLS: &[&str] = &["set_app_access", "enable_tailscale", "set_app_network"];
+/// Tools whose approval widens who can reach the box: the owner or an admin, with the
+/// password entered recently, approves them.
+const REAUTH_TOOLS: &[&str] = &["set_app_access", "enable_tailscale", "set_app_network"];
 
-/// For the approve/always handlers: refuse when confirmation `id` is one only the owner
-/// may approve and this person can't right now.
+/// For the approve/always handlers: only the owner and admins approve anything (a member
+/// never does, not even their own request), with the password entered recently when it
+/// widens who can reach the box. Routers without the sign-in gate (tests) have nobody
+/// signed in and pass, as before.
 pub(crate) fn check_approval(
     lead: &melissa_agent::lead::Lead,
     id: u64,
     viewer: Option<&Viewer>,
     headers: &HeaderMap,
 ) -> Result<(), Box<Response>> {
-    let owner_only = lead
+    if viewer.is_some_and(|v| !v.person.manages()) {
+        return Err(Box::new(
+            (
+                StatusCode::FORBIDDEN,
+                "Only the owner and admins can approve this.",
+            )
+                .into_response(),
+        ));
+    }
+    let widens = lead
         .confirmations()
         .get(id)
-        .is_some_and(|c| OWNER_REAUTH_TOOLS.contains(&c.tool.as_str()));
-    if owner_only {
-        require_owner_reauth(viewer, headers)?;
+        .is_some_and(|c| REAUTH_TOOLS.contains(&c.tool.as_str()));
+    if widens {
+        require_manager_reauth(viewer, headers)?;
     }
     Ok(())
+}
+
+/// For the deny handlers: the owner and admins decline anything; a member only their own
+/// request. `Err` is the answer to send.
+pub(crate) fn check_decline(
+    lead: &melissa_agent::lead::Lead,
+    id: u64,
+    viewer: Option<&Viewer>,
+) -> Result<(), Box<Response>> {
+    match viewer {
+        Some(v) if !v.person.manages() => {
+            let theirs = lead
+                .confirmations()
+                .get(id)
+                .is_some_and(|c| c.member.as_deref() == Some(v.person.id.as_str()));
+            if theirs {
+                Ok(())
+            } else {
+                Err(Box::new(
+                    (
+                        StatusCode::FORBIDDEN,
+                        "Only the owner and admins can do this.",
+                    )
+                        .into_response(),
+                ))
+            }
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Check the CSRF token: the header, else the `_csrf` field of a form body (taken out).

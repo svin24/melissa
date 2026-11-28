@@ -1139,6 +1139,10 @@ async fn serve(
     let prefs = melissa_settings::prefs::PrefsStore::open(
         path.with_file_name(melissa_settings::prefs::FILE_NAME),
     );
+    // Who can open each app in Melissa (members), next to providers.toml.
+    let app_people = melissa_settings::app_people::AppPeople::open(
+        &path.with_file_name(melissa_settings::app_people::FILE_NAME),
+    );
     // Voice input: whisper.cpp from the packaging (if any); the model under the data dir.
     let voice = melissa_voice::Voice::new(melissa_voice::VoiceConfig {
         data: dirs.data.clone(),
@@ -1163,6 +1167,7 @@ async fn serve(
         // The ACP registry cache sits with Melissa's state; fetched only on the owner's request.
         catalog: melissa_web::Catalog::new(&dirs.state),
         app_access: start.app_access,
+        app_people,
         setup_passwords: Some(start.setup_passwords),
         tailscale: Some(start.tailscale.clone()),
         // The container's root unit erases and restarts (Settings → Reset); elsewhere none.

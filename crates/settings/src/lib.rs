@@ -21,6 +21,7 @@
 //!   the host helper writes; the fixed list of actions the lead agent may ask it for.
 
 pub mod app_access;
+pub mod app_people;
 pub mod cluster;
 pub mod disk;
 pub mod factory_reset;

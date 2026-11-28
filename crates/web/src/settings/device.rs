@@ -108,7 +108,7 @@ fn time_view(ui: &Ui, flash: Option<Flash>) -> TimeFormatView {
 /// About's "This device" card, for the owner (None for members).
 pub(super) fn this_device(ui: &Ui) -> Option<ThisDeviceView> {
     crate::auth::signed_in()
-        .is_some_and(|p| p.is_owner())
+        .is_some_and(|p| p.manages())
         .then(|| ThisDeviceView {
             name: view(ui, None),
             time_format: time_view(ui, None),

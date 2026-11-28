@@ -1735,6 +1735,10 @@ impl ListApps {
             Err(e) => return Err(failed(e)),
         };
         for name in names {
+            // A member's turn: the apps they can't open don't exist for it.
+            if !melissa_agent::people::may_see_app(&name) {
+                continue;
+            }
             if let Some(me) = scope.agent() {
                 match self.0.owner_unless(read.as_ref(), &name, me).await? {
                     Ownedness::Mine => {}
@@ -1916,6 +1920,10 @@ impl MyApps {
         // The lead agent's view: owner id (None: unassigned) → apps.
         let mut groups: BTreeMap<Option<String>, Vec<Value>> = BTreeMap::new();
         for name in names {
+            // A member's turn: the apps they can't open don't exist for it.
+            if !melissa_agent::people::may_see_app(&name) {
+                continue;
+            }
             if let Some(me) = me {
                 match self.0.owner_unless(read.as_ref(), &name, me).await? {
                     Ownedness::Mine => {}
@@ -3228,6 +3236,11 @@ impl WaitForApps {
             until,
             timeout,
         } = wait_args(&args)?;
+        if let Some(app) = apps.iter().find(|a| !melissa_agent::people::may_see_app(a)) {
+            return Err(ToolError::Refused(format!(
+                "there is no app `{app}` you can use"
+            )));
+        }
         let Some(read) = &self.read else {
             return Ok(crate::cluster::unavailable(&ClusterError::NotConfigured));
         };

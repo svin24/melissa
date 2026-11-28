@@ -104,10 +104,11 @@ async fn threads_are_the_owners_only() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _, _) = get(&owner, format!("/ui/threads/{ada}?in=lead")).await;
     assert_eq!(status, StatusCode::OK);
-    // A member's chat: the event line without a link, no Conversations, no thread.
+    // A member's chat is their own (2026-11-28): nothing of Melissa's, no thread.
     let (status, _, page) = get(&bob, format!("/chat?thread={ada}")).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(page.contains("Messaged Ada"), "{page}");
+    assert!(page.contains("Your chat"), "{page}");
+    assert!(!page.contains("Messaged Ada"), "{page}");
     assert!(!page.contains("/ui/threads/"), "{page}");
     assert!(!page.contains("data-view=\"thread\""));
     assert!(!page.contains("Yes, at 02:10."));

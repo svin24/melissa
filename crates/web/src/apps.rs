@@ -87,6 +87,7 @@ pub(crate) fn routes(ui: Ui) -> Router {
         .route("/ui/apps/{app}/stop", post(stop))
         .route("/ui/apps/{app}/start", post(start))
         .route("/ui/apps/{app}/icon", post(set_icon))
+        .route("/ui/apps/{app}/people", post(set_people))
         .route("/ui/apps/{app}/confirmations/{id}/{verdict}", post(answer))
         .route("/ui/apps/{app}/force-delete", post(force_delete))
         .route("/ui/apps/{app}/network", get(network_region))
@@ -154,7 +155,9 @@ async fn allowed(ui: &Ui, app: &str) -> Option<(AppsCx, Option<String>)> {
             .and_then(|a| person_of(a, &cx.owners)),
         _ => None,
     };
-    cx.looker.may_see(person.as_deref()).then_some((cx, person))
+    cx.looker
+        .may_see(person.as_deref(), app)
+        .then_some((cx, person))
 }
 
 fn not_found() -> Response {
@@ -381,6 +384,9 @@ async fn render_details(
     };
     let icon_url = format!("/ui/apps/{app}/icon");
     let delete_url = format!("/ui/apps/{app}/force-delete");
+    // The owner and admins change an app; a member opens it and reads its logs.
+    let manages = cx.looker.owner;
+    let who = (manages && !extra.gone).then(|| who_opens(ui, app, &view.name, None));
     app_details_region(&AppDetailsView {
         app,
         name: &view.name,
@@ -391,7 +397,7 @@ async fn render_details(
         // Whose it is: for the owner, who sees everyone's.
         person: cx.looker.owner.then_some(person_name.as_str()),
         open: view.link.as_deref(),
-        toggle,
+        toggle: toggle.filter(|_| manages),
         ask: ask_texts
             .as_ref()
             .map(|(question, detail, label, approve, deny)| AppAsk {
@@ -404,12 +410,114 @@ async fn render_details(
         message,
         facts: &facts,
         network,
-        icon: Some((SHAPES, COLORS, icon_url.as_str())),
+        who,
+        icon: manages.then_some((SHAPES, COLORS, icon_url.as_str())),
         logs_url: &format!("/ui/apps/{app}/logs"),
         // Force delete is the owner's (the sign-in gate refuses members too).
         delete_url: cx.looker.owner.then_some(delete_url.as_str()),
         gone: extra.gone,
     })
+}
+
+/// The "Who can open it" card of `app` (display name `name`) as it is saved now.
+fn who_opens(ui: &Ui, app: &str, name: &str, message: Option<(&str, Tone)>) -> Markup {
+    use melissa_settings::app_people::WhoOpens;
+    let me = crate::auth::signed_in().map(|p| p.id).unwrap_or_default();
+    let people = ui.auth.people();
+    let saved = ui.settings.app_people().get(app);
+    // "Only" someone else (who asked for it) shows as that one person chosen.
+    let (open, chosen): (&str, Vec<String>) = match &saved {
+        WhoOpens::Everyone => ("everyone", Vec::new()),
+        WhoOpens::Only { person } if *person == me => ("only", Vec::new()),
+        WhoOpens::Only { person } => ("chosen", vec![person.clone()]),
+        WhoOpens::Chosen { people } => ("chosen", people.clone()),
+    };
+    let names: Vec<&str> = people.iter().map(|p| p.username.as_str()).collect();
+    let everyone = match names.as_slice() {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    let rows: Vec<crate::components::WhoPerson<'_>> = people
+        .iter()
+        .filter(|p| p.role != melissa_auth::Role::Owner)
+        .map(|p| crate::components::WhoPerson {
+            id: &p.id,
+            name: &p.username,
+            role: if p.manages() {
+                "Admin · admins can always manage it"
+            } else {
+                "Member"
+            },
+            checked: chosen.contains(&p.id),
+        })
+        .collect();
+    crate::components::who_opens_card(&crate::components::WhoOpensCard {
+        name,
+        action: &format!("/ui/apps/{app}/people"),
+        open,
+        everyone: &everyone,
+        people: &rows,
+        message,
+    })
+}
+
+/// `POST /ui/apps/{app}/people` (the owner's and admins'; the gate refuses members): who can
+/// open it. Form: `open` = everyone | only | chosen, and `people` (repeated) for chosen.
+/// Audited `app.people`.
+async fn set_people(
+    State(ui): State<Ui>,
+    Path(app): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    use melissa_settings::app_people::WhoOpens;
+    if !valid(&app) {
+        return not_found();
+    }
+    let Some(me) = crate::auth::signed_in().filter(|p| p.manages()) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let fields: Vec<(String, String)> = std::str::from_utf8(&body)
+        .unwrap_or_default()
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.replace('+', " ")))
+        .collect();
+    let field = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let known: Vec<String> = ui.auth.people().into_iter().map(|p| p.id).collect();
+    let chosen: Vec<String> = fields
+        .iter()
+        .filter(|(n, v)| n == "people" && known.contains(v))
+        .map(|(_, v)| v.clone())
+        .collect();
+    let who = match field("open") {
+        Some("everyone") => WhoOpens::Everyone,
+        Some("only") => WhoOpens::Only { person: me.id },
+        Some("chosen") => WhoOpens::Chosen { people: chosen },
+        _ => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+    };
+    let name = display_app(&app);
+    let message = match ui.settings.app_people().set(&app, who.clone()) {
+        Ok(()) => {
+            let words = match &who {
+                WhoOpens::Everyone => "everyone".to_string(),
+                WhoOpens::Only { .. } => "only the one who chose it".to_string(),
+                WhoOpens::Chosen { people } => format!("{} chosen", people.len()),
+            };
+            ui.settings
+                .audit("app.people", "ui", &format!("{app}: {words}"), None);
+            None
+        }
+        Err(e) => {
+            tracing::error!("who can open {app}: {e}");
+            Some(("Couldn't save that. Nothing changed.", Tone::Caution))
+        }
+    };
+    if !crate::is_htmx(&headers) {
+        return axum::response::Redirect::to(&format!("/cluster/apps/{app}")).into_response();
+    }
+    who_opens(&ui, &app, &name, message).into_response()
 }
 
 async fn details(State(ui): State<Ui>, Path(app): Path<String>, headers: HeaderMap) -> Response {
@@ -1317,8 +1425,11 @@ async fn api_set_network(
     Path(app): Path<String>,
     body: Option<Json<Value>>,
 ) -> Response {
-    if !crate::auth::signed_in().is_some_and(|p| p.is_owner()) {
-        return error(StatusCode::FORBIDDEN, "Only the owner can do this.");
+    if !crate::auth::signed_in().is_some_and(|p| p.manages()) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Only the owner and admins can do this.",
+        );
     }
     if let Some(r) = api_allowed(&ui, &app).await {
         return r;

@@ -209,8 +209,10 @@ fn apps_of(
         .iter()
         .filter(|a| {
             cx.is_none_or(|cx| {
-                cx.looker
-                    .may_see(crate::app_list::person_of(a, &cx.owners).as_deref())
+                cx.looker.may_see(
+                    crate::app_list::person_of(a, &cx.owners).as_deref(),
+                    &a.name,
+                )
             })
         })
         .filter(|a| match owner {
@@ -401,8 +403,10 @@ impl Ui {
             Apps::Known { installed, .. } => installed
                 .iter()
                 .filter(|a| {
-                    cx.looker
-                        .may_see(crate::app_list::person_of(a, &cx.owners).as_deref())
+                    cx.looker.may_see(
+                        crate::app_list::person_of(a, &cx.owners).as_deref(),
+                        &a.name,
+                    )
                 })
                 .map(|a| a.name.clone())
                 .collect(),
@@ -619,8 +623,10 @@ async fn api_details(State(ui): State<Ui>, Path(key): Path<String>) -> Response 
             .iter()
             // Only apps the person may see (a member: their own).
             .filter(|a| {
-                cx.looker
-                    .may_see(crate::app_list::person_of(a, &cx.owners).as_deref())
+                cx.looker.may_see(
+                    crate::app_list::person_of(a, &cx.owners).as_deref(),
+                    &a.name,
+                )
             })
             .filter_map(|a| {
                 let (agent, agent_name) = match &a.keeper {

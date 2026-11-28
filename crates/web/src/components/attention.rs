@@ -90,6 +90,9 @@ pub struct WaitingRow<'a> {
     /// "Asked 10 min ago in Research's chat".
     pub sub: &'a str,
     pub href: &'a str,
+    /// A member's request (its confirmation id): Allow and Decline right here, and no way
+    /// into the member's chat (`href` is unused).
+    pub request: Option<u64>,
 }
 
 /// Something that was open in the last days and is not any more.
@@ -198,7 +201,19 @@ fn waiting_row(w: &WaitingRow<'_>) -> Markup {
                 p.setting-desc { (w.sub) }
             }
             div.setting-control {
-                a.(Btn::secondary()) href=(w.href) { "Open chat" }
+                @if let Some(id) = w.request {
+                    // Plain posts: the answer comes back to this page.
+                    form method="post" action={ "/ui/confirmations/" (id) "/approve?back=attention" } {
+                        (csrf_field())
+                        button.(Btn::primary()) type="submit" { "Allow" }
+                    }
+                    form method="post" action={ "/ui/confirmations/" (id) "/deny?back=attention" } {
+                        (csrf_field())
+                        button.(Btn::secondary()) type="submit" { "Decline" }
+                    }
+                } @else {
+                    a.(Btn::secondary()) href=(w.href) { "Open chat" }
+                }
             }
         }
     }

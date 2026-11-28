@@ -242,6 +242,9 @@ pub fn settings_frame_at(
     list: bool,
     head: SettingsHead<'_>,
     content: Markup,
+    // A member's list: the owner's name, for the quiet line under the sections ("Other
+    // settings are managed by alex.").
+    managed_by: Option<&str>,
 ) -> Markup {
     let section_href = sections.iter().find(|s| s.label == current).map(|s| s.href);
     // Where the phone's back link goes: up one level.
@@ -289,6 +292,9 @@ pub fn settings_frame_at(
                         }
                     }
                     p.settings-none.quiet role="status" hidden { "No settings match." }
+                }
+                @if let Some(owner) = managed_by {
+                    (super::notice(&format!("Other settings are managed by {owner}."), super::Tone::Neutral))
                 }
             }
             // `data-section`: the list entry to mark current when only this part is swapped in.
@@ -458,7 +464,18 @@ pub fn inline_select(
     choices: &[(String, String)],
     selected: &str,
 ) -> Markup {
-    let id = format!("f-{name}");
+    inline_select_for(name, name, label, choices, selected)
+}
+
+/// [`inline_select`] with its own DOM id key (several on one page: a role per person).
+pub fn inline_select_for(
+    key: &str,
+    name: &str,
+    label: &str,
+    choices: &[(String, String)],
+    selected: &str,
+) -> Markup {
+    let id = format!("f-{key}");
     html! {
         label.visually-hidden for=(id) { (label) }
         span.select-wrap {
@@ -600,13 +617,18 @@ pub fn section_bar(current: Nav, update: &UpdateHint, status: &super::StatusHint
             }
         }
     };
+    // A member's bar: Settings and Apps (Needs attention, Usage and Updates are the owner's
+    // and admins'; 2026-11-28).
+    let manages = crate::auth::signed_in().is_none_or(|p| p.manages());
     html! {
         nav.tab-bar aria-label="Sections" {
-            (super::status_tab(status, current == Nav::Attention, false))
+            @if manages { (super::status_tab(status, current == Nav::Attention, false)) }
             (tab("/settings", "Settings", "Settings", Glyph::Gear, current == Nav::Settings))
             (tab("/cluster", "Apps", "Apps", Glyph::Hexagon, current == Nav::Cluster))
-            (tab("/usage", "Usage", "Usage and resources", Glyph::Chart, current == Nav::Usage))
-            (update_tab(update))
+            @if manages {
+                (tab("/usage", "Usage", "Usage and resources", Glyph::Chart, current == Nav::Usage))
+                (update_tab(update))
+            }
         }
     }
 }

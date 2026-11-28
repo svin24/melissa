@@ -24,6 +24,7 @@ mod looks;
 mod markdown;
 mod pages;
 mod panel;
+mod people;
 mod push;
 mod settings;
 mod setup_password;
@@ -134,7 +135,14 @@ pub fn router_with_settings(
     if ui.settings.attention().watching() {
         attention::watch(ui.clone());
     }
-    let gate = Gate::new(auth);
+    // What members may reach: checked by the gate, and by the tools in a member's turn.
+    let people = std::sync::Arc::new(people::People {
+        auth: auth.clone(),
+        apps: ui.settings.app_people().clone(),
+        lead: lead.clone(),
+    });
+    mcp.registry().set_people(people.clone());
+    let gate = Gate::new(auth).with_scope(people);
     let app = ui_routes(board, Some(ui.clone()))
         .merge(ui::routes(ui.clone()))
         .merge(apps::routes(ui.clone()))
@@ -667,6 +675,7 @@ mod tests {
         mod push;
         mod reauth;
         mod reset;
+        mod roles;
         mod setup;
         mod threads;
         mod usage;
@@ -810,12 +819,15 @@ mod tests {
             (router, lead)
         }
 
-        /// The full router behind the sign-in gate, with an owner (`ana`) and a member (`bob`).
+        /// The full router behind the sign-in gate, with an owner (`ana`), a member (`bob`)
+        /// and an admin (`cy`).
         struct TestBox {
             app: Router,
             owner: melissa_auth::NewSession,
             member: melissa_auth::NewSession,
+            admin: melissa_auth::NewSession,
             lead: Lead,
+            auth: crate::auth::Auth,
         }
 
         impl TestBox {
@@ -844,13 +856,21 @@ mod tests {
                 let member = auth
                     .accept_invite(&inv.token, "bob", "member-password", "test", "Test")
                     .unwrap();
+                let inv = auth
+                    .create_invite(&owner.view.person.id, melissa_auth::Role::Admin, "test")
+                    .unwrap();
+                let admin = auth
+                    .accept_invite(&inv.token, "cy", "admin-password", "test", "Test")
+                    .unwrap();
                 let (board, mcp, lead) = lead_parts_with(None, signed_out, tools(&owner, &member));
-                let app = router_with_settings(board, mcp, lead.clone(), settings, auth);
+                let app = router_with_settings(board, mcp, lead.clone(), settings, auth.clone());
                 Self {
                     app,
                     owner,
                     member,
+                    admin,
                     lead,
+                    auth,
                 }
             }
         }
@@ -1171,6 +1191,12 @@ mod tests {
                         }),
                         Some(melissa_agent::AuditLog::new(self.dir.join("audit.jsonl"))),
                     )),
+                    app_people: melissa_settings::app_people::AppPeople::open(
+                        &self
+                            .dir
+                            .join("config")
+                            .join(melissa_settings::app_people::FILE_NAME),
+                    ),
                     setup_passwords: self.setup.clone(),
                     tailscale: self.tailscale.clone(),
                     factory_reset: Some(melissa_settings::factory_reset::Requester::new(

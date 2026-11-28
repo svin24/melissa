@@ -184,6 +184,9 @@ pub struct AgentView {
     /// turn or a fresh start).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,
+    /// A member's own chat with Melissa: whose (account id). Not a helper.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub personal: Option<String>,
 }
 
 /// What the user's force delete did.
@@ -499,6 +502,12 @@ impl AgentPool {
         }
         let handable = self.handable(a);
         let allow: Vec<&'static str> = match &agent.tools {
+            // A member's own chat: what a member's turn may use at all (crate::people).
+            None if agent.personal.is_some() => handable
+                .iter()
+                .map(|(n, _)| *n)
+                .filter(|n| !crate::people::REFUSED_FOR_MEMBERS.contains(n))
+                .collect(),
             None => handable.iter().map(|(n, _)| *n).collect(),
             // Every agent can see which apps are its own and ask the lead agent, whatever
             // tools it was given.
@@ -520,7 +529,21 @@ impl AgentPool {
         let owner = Principal::Agent(agent.id.clone());
         // With its own and the lead agent's current names, read when a session starts (a
         // rename applies from the next session; the open one gets a note, see `rename`).
-        let system_prompt = {
+        let system_prompt = if agent.personal.is_some() {
+            let base = a.agent_prompt.trim_end().to_string();
+            let files = super::file_box_words(&a.files, &owner);
+            let id = agent.id.clone();
+            SystemPrompt::new(move || {
+                format!(
+                    "{base}\n\nYou are Melissa (id {id}) on device {device}, in the own chat of \
+                     a member of this household. Act only for them and within what they may \
+                     do: the apps they can open (list_apps shows them) and new apps they ask \
+                     for. Anything that changes the device becomes their request, which the \
+                     owner or an admin allows or declines; say so plainly. You can't reach \
+                     other people's chats, helpers or the device's settings.\n\n{files}"
+                )
+            })
+        } else {
             let base = a.agent_prompt.trim_end().to_string();
             let files = super::file_box_words(&a.files, &owner);
             let registry = self.inner.registry.clone();
@@ -560,8 +583,9 @@ impl AgentPool {
             task: a.board.reserve_id(),
             ctx: TaskContext {
                 // Agents work on jobs while nobody watches; the user chatting with one does not
-                // change that (one MCP session per agent session).
-                attended: false,
+                // change that (one MCP session per agent session). A member's own chat only
+                // ever runs on their message, with them in it.
+                attended: agent.personal.is_some(),
                 delegate: false,
                 scope: Scope::Agent {
                     id: agent.id.clone(),
@@ -623,7 +647,109 @@ impl AgentPool {
             icon: agent.icon(),
             pinned: agent.pinned,
             failed,
+            personal: agent.personal.clone(),
         }
+    }
+
+    /// `person`'s own chat with Melissa (a member's: made on first use, on the backend new
+    /// agents get). Audited `agent.create` once, actor `ui`. The lead agent never hears of it.
+    pub fn personal_chat(&self, person: &str) -> Result<AgentView, LeadError> {
+        if let Some(a) = self.inner.registry.personal_of(person) {
+            return Ok(self.view(&a));
+        }
+        let a = self
+            .attached()
+            .map_err(|e| LeadError::Failed(e.to_string()))?;
+        let backend = lock(&a.lead_choice)
+            .clone()
+            .unwrap_or_else(|| a.default_backend.clone());
+        let agent = self
+            .inner
+            .registry
+            .create_personal(person, &backend)
+            .map_err(registry_error)?;
+        self.audit(
+            "agent.create",
+            "ui",
+            &format!("{}: {person}'s own chat on {}", agent.id, agent.backend),
+        );
+        Ok(self.view(&agent))
+    }
+
+    /// `person`'s own chat, if it was made.
+    pub fn personal_of(&self, person: &str) -> Option<AgentView> {
+        self.inner
+            .registry
+            .personal_of(person)
+            .map(|a| self.view(&a))
+    }
+
+    /// A person was removed (audited `person.removed_chats`, actor `ui`): their own chat goes
+    /// with its transcript and session store; its file box stays `keep_files_secs` more and
+    /// is then removed; the apps it looked after keep running (named in the audit line, the
+    /// owner reassigns them); the helpers made for them are made for `to` (the owner) from
+    /// now on.
+    pub async fn remove_person(
+        &self,
+        person: &str,
+        to: &str,
+        keep_files_secs: u64,
+    ) -> Result<Vec<String>, LeadError> {
+        let mut done = Vec::new();
+        if let Some(agent) = self.inner.registry.personal_of(person) {
+            // Its apps keep running, looked after by nobody until the owner reassigns them.
+            if let Some(store) = &self.inner.workspaces {
+                if let Ok(all) = store.workspaces().await {
+                    let apps: Vec<String> = all
+                        .into_iter()
+                        .filter(|w| !w.deleting && w.owner.label_value() == Some(agent.id.as_str()))
+                        .map(|w| w.name)
+                        .collect();
+                    if !apps.is_empty() {
+                        done.push(format!("apps it looked after: {}", apps.join(", ")));
+                    }
+                }
+            }
+            let conv = lock(&self.inner.convs).remove(&agent.id);
+            if let Some(conv) = conv {
+                conv.cancel(None, "ui").await;
+                if let Some(turn) = conv.busy() {
+                    conv.wait_turn(turn, STOP_GRACE).await;
+                }
+                conv.close().await;
+            }
+            self.inner
+                .registry
+                .remove(&agent.id)
+                .map_err(registry_error)?;
+            if let Some(a) = self.inner.attached.get() {
+                let owner = Principal::Agent(agent.id.clone());
+                let due = a.files.now() + keep_files_secs;
+                match a.files.remove_box_at(&owner, due, "ui") {
+                    Ok(()) => done.push("its files are removed in 5 days".into()),
+                    Err(e) => tracing::warn!("keeping {}'s files: {e}", agent.id),
+                }
+                remove_tree(&a.workroot.join(&agent.id), &agent.id);
+            }
+            if remove_tree(&self.inner.registry.agent_dir(&agent.id), &agent.id) {
+                done.push(format!("their chat ({})", agent.id));
+            }
+        }
+        let moved = self
+            .inner
+            .registry
+            .move_creator(person, to)
+            .map_err(registry_error)?;
+        if !moved.is_empty() {
+            done.push(format!("helpers moved to the owner: {}", moved.join(", ")));
+        }
+        self.audit(
+            "person.removed_chats",
+            "ui",
+            &format!("{person}: {}", done.join("; ")),
+        );
+        self.inner.registry.touch();
+        Ok(done)
     }
 
     /// The user makes an agent (the sidebar's "+"): a name and an icon, on the backend new

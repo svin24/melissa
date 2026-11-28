@@ -300,6 +300,8 @@ pub fn sidebar(s: &Sidebar<'_>) -> Markup {
         .iter()
         .find(|d| d.current)
         .map_or("This device", |d| d.name);
+    // Members don't make helpers (the owner and admins do).
+    let manages = crate::auth::signed_in().is_none_or(|p| p.manages());
     html! {
         nav.sidebar id=(SIDEBAR_ID) aria-label="Agents" {
             div.side-head {
@@ -334,7 +336,7 @@ pub fn sidebar(s: &Sidebar<'_>) -> Markup {
                         (super::people::sign_out_item())
                     }
                 }
-                (new_agent_round(s.new_agent))
+                @if manages { (new_agent_round(s.new_agent)) }
             }
             div.side-search role="search" {
                 label.visually-hidden for="agent-search" { "Search agents" }
@@ -343,9 +345,11 @@ pub fn sidebar(s: &Sidebar<'_>) -> Markup {
                     input #agent-search type="search" placeholder="Search agents" autocomplete="off"
                         spellcheck="false" data-agent-search aria-controls=(AGENT_GROUPS_ID);
                 }
-                a.side-new.(Btn::ghost().icon()) href=(s.new_agent) title="New helper" {
-                    (glyph(Glyph::Plus))
-                    span.visually-hidden { "New helper" }
+                @if manages {
+                    a.side-new.(Btn::ghost().icon()) href=(s.new_agent) title="New helper" {
+                        (glyph(Glyph::Plus))
+                        span.visually-hidden { "New helper" }
+                    }
                 }
             }
             div.side-main {
@@ -746,6 +750,10 @@ pub struct PermissionCard<'a> {
     pub network: &'a [(&'a str, &'a str)],
     /// The owner's own words the request cites, verified by Melissa: a "You asked: …" line.
     pub quote: Option<&'a str>,
+    /// A member's request (the "ask" state, owner design 2026-11-28): the owner's and admins'
+    /// names, and when the member asked ("10:42"; None: not yet). The card has no Allow:
+    /// "Ask for approval" and "Not now", then "Waiting" and Withdraw.
+    pub ask: Option<(&'a str, Option<&'a str>)>,
 }
 
 /// The card: a warning mark and the question, what happens and why Melissa asks, the tag line,
@@ -781,8 +789,40 @@ pub fn permission_card(c: &PermissionCard<'_>) -> Markup {
                 span.tag-kind { (c.kind) }
                 @if let Some(d) = c.detail { span.tag-sep aria-hidden="true" { "·" } span.tag-detail { (d) } }
             }
-            @match c.state {
-                ApprovalState::Pending => div.actions {
+            @match (c.state, c.ask) {
+                (ApprovalState::Pending, Some((deciders, None))) => {
+                    p.approval-ask {
+                        "Only " (deciders) " can allow this. They see this card and your name, \
+                         not the rest of this chat."
+                    }
+                    div.actions {
+                        form method="post" action=(action("ask")) hx-post=(action("ask"))
+                            hx-target=(target) hx-swap="innerHTML" {
+                            (crate::components::csrf_field())
+                            button.(Btn::primary()) type="submit" { "Ask for approval" }
+                        }
+                        form method="post" action=(action("deny")) hx-post=(action("deny"))
+                            hx-target=(target) hx-swap="innerHTML" {
+                            (crate::components::csrf_field())
+                            button.(Btn::secondary()) type="submit" { "Not now" }
+                        }
+                    }
+                },
+                (ApprovalState::Pending, Some((deciders, Some(at)))) => {
+                    p.approval-ask {
+                        (crate::components::status_badge("Waiting", crate::components::Tone::Attention, crate::components::Mark::Dot)) " "
+                        "Asked " (deciders) " at " (at) ". You'll see the answer here."
+                    }
+                    div.actions {
+                        form method="post" action=(action("withdraw")) hx-post=(action("withdraw"))
+                            hx-target=(target) hx-swap="innerHTML" {
+                            (crate::components::csrf_field())
+                            button.(Btn::secondary()) type="submit" { "Withdraw" }
+                        }
+                    }
+                },
+                (state, Some(_)) => (request_outcome(state)),
+                (ApprovalState::Pending, None) => div.actions {
                     form method="post" action=(action("approve")) hx-post=(action("approve"))
                         hx-target=(target) hx-swap="innerHTML" {
                         (crate::components::csrf_field())
@@ -804,8 +844,20 @@ pub fn permission_card(c: &PermissionCard<'_>) -> Markup {
                     }
                     span.waiting { "Waiting for your decision" }
                 },
-                state => (approval_state_outcome(state)),
+                (state, None) => (approval_state_outcome(state)),
             }
+        }
+    }
+}
+
+/// What a member's decided request says (the owner or an admin answered it).
+fn request_outcome(state: ApprovalState) -> Markup {
+    html! {
+        @match state {
+            ApprovalState::Pending => {},
+            ApprovalState::Approved => p.outcome.ok { "Allowed." },
+            ApprovalState::Denied => p.outcome { "Declined." },
+            ApprovalState::Withdrawn => p.outcome { "No longer asked (withdrawn, timed out or the chat moved on)." },
         }
     }
 }

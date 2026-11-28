@@ -204,7 +204,15 @@ impl PolicyPermissions {
                 let rule = RuleOffer::new(&ctx.scope, &name, None);
                 match self
                     .registry
-                    .confirm_within(self.ctx.task, rule, &name, &args, &reason, ctx.confirm_wait)
+                    .confirm_for(
+                        ctx.person.as_deref(),
+                        self.ctx.task,
+                        rule,
+                        &name,
+                        &args,
+                        &reason,
+                        ctx.confirm_wait,
+                    )
                     .await
                 {
                     Ok(()) => {

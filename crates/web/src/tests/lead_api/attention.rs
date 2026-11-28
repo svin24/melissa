@@ -45,11 +45,19 @@ async fn the_owner_sees_the_items_and_dismisses_what_already_happened() {
     assert!(page.contains("Needs attention: 2 problems"));
     assert!(page.contains("id=\"tab-status\" href=\"/attention\""));
 
-    // A member sees neither the items nor a count.
-    let (_, _, theirs) = get(&b.member, "/attention").await;
+    // An admin sees what the owner sees.
+    let (status, _, admins) = get(&b.admin, "/attention").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(admins.contains("Backup failed") && admins.contains("Needs attention: 2 problems"));
+    // A member can't open it (2026-11-28), and their chat shows no status item.
+    let (status, _, theirs) = get(&b.member, "/attention").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(!theirs.contains("Backup failed"));
-    assert!(theirs.contains("Nothing needs you"));
-    assert!(theirs.contains("data-status=\"fine\""));
+    let (_, _, chat) = get(&b.member, "/chat").await;
+    assert!(
+        !chat.contains("tab-status") && !chat.contains("Backup failed"),
+        "{chat}"
+    );
     let req = as_(&b.member, "POST", "/ui/attention/backup:failed:1/dismiss")
         .body(Body::empty())
         .unwrap();

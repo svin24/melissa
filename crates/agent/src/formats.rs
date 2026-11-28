@@ -18,8 +18,16 @@ const fn v1(name: &'static str, v1_marker: bool) -> JsonFormat {
 
 /// `<state>/device.json`.
 pub static DEVICE: JsonFormat = v1("device identity", true);
-/// `<state>/agents/registry.json`.
-pub static REGISTRY: JsonFormat = v1("agent registry", true);
+/// `<state>/agents/registry.json`. Format 2 (2026-11-28): members' own chats in `personal`,
+/// apart from the helpers. An image that reads up to format 1 would ignore that list and drop
+/// it at its next save; as a newer file it reads the registry read-only instead.
+pub static REGISTRY: JsonFormat = Format {
+    name: "agent registry",
+    current: 2,
+    // Format 1 has no members' chats: nothing to change.
+    migrations: &[|_| Ok(())],
+    v1_marker: true,
+};
 /// `session.json` in a conversation's state directory.
 pub static SESSION: JsonFormat = v1("saved agent session", true);
 /// `backend.json` in a conversation's state directory.
@@ -34,6 +42,9 @@ pub static SCHEDULES: JsonFormat = v1("schedules", true);
 pub static PERMISSIONS: JsonFormat = v1("standing permissions", true);
 /// `<state>/files/retention.json`.
 pub static RETENTION: JsonFormat = v1("file retention", true);
+/// `<files>/removals.json` (2026-11-28): whole boxes to remove later (a removed person's).
+/// New: older images don't read it, so they keep those boxes.
+pub static REMOVALS: JsonFormat = v1("file box removals", true);
 /// `<state>/files/index/<box>.json` (a JSON array).
 pub static FILE_INDEX: JsonFormat = v1("file box index", false);
 /// `<state>/agent-users.json`.

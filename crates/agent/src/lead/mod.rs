@@ -780,8 +780,13 @@ fn forward_confirmations(store: &ConfirmationStore, events: EventLog, pool: Agen
         // Pending confirmations of agents → that agent's log (for the outcome).
         let mut agent_logs: std::collections::HashMap<ConfirmationId, EventLog> =
             std::collections::HashMap::new();
+        // A member's requests are theirs: shown in their own chat only (the owner and admins
+        // see them in Needs attention once asked, never in Melissa's chat).
+        let mut members: std::collections::HashSet<ConfirmationId> =
+            std::collections::HashSet::new();
         loop {
             match rx.recv().await {
+                Ok(ConfirmationEvent::Changed(_)) => {}
                 Ok(ConfirmationEvent::Requested(c)) => {
                     let asker = pool.conversation_of_task(c.task);
                     let event = LeadEvent::ConfirmationNeeded {
@@ -795,7 +800,11 @@ fn forward_confirmations(store: &ConfirmationStore, events: EventLog, pool: Agen
                         log.push(event.clone());
                         agent_logs.insert(c.id, log);
                     }
-                    events.push(event);
+                    if c.member.is_some() {
+                        members.insert(c.id);
+                    } else {
+                        events.push(event);
+                    }
                 }
                 Ok(ConfirmationEvent::Resolved { id, verdict }) => {
                     let event = LeadEvent::ConfirmationResolved {
@@ -805,11 +814,14 @@ fn forward_confirmations(store: &ConfirmationStore, events: EventLog, pool: Agen
                     if let Some(log) = agent_logs.remove(&id) {
                         log.push(event.clone());
                     }
-                    events.push(event);
+                    if !members.remove(&id) {
+                        events.push(event);
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!("Lead missed {n} confirmation events");
                     agent_logs.retain(|id, _| store.get(*id).is_some());
+                    members.retain(|id| store.get(*id).is_some());
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }

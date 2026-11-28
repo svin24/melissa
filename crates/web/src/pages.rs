@@ -60,6 +60,8 @@ pub struct Frame<'a> {
     pub host: Option<&'a str>,
     /// The bottom bar's update button.
     pub update: UpdateHint,
+    /// The owner's user name (members are told whom to ask).
+    pub owner_name: Option<String>,
 }
 
 impl Frame<'_> {
@@ -497,9 +499,14 @@ pub fn approval_content(a: &Approval, target: &str) -> Markup {
         yes: a.yes,
         no: a.no,
         state: a.state,
-        always: a.always.as_deref(),
+        // A member's request never offers "Always allow".
+        always: a.always.as_deref().filter(|_| a.ask.is_none()),
         quote: a.quote.as_deref(),
         network: &network,
+        ask: a
+            .ask
+            .as_ref()
+            .map(|k| (k.deciders.as_str(), k.asked.as_deref())),
     })
 }
 
@@ -761,6 +768,12 @@ pub fn chat(f: &Frame<'_>, v: &ChatView<'_>, head: &ChatHead<'_>) -> Markup {
                 (setup_checklist(v.checklist, crate::settings::setup::DISMISS_URL))
             }
         },
+        // A member's own chat with Melissa (2026-11-28).
+        Who::Agent(_) if crate::auth::signed_in().is_some_and(|p| !p.manages()) => empty_state(
+            &format!("Hi, I'm {}.", v.speaker.name),
+            "Ask me about the apps you can use, or for something new. Changes to the device \
+             go to the owner or an admin as a request.",
+        ),
         Who::Agent(_) => empty_state(
             &format!("Nothing here yet with {}.", v.speaker.name),
             &format!(
@@ -1138,7 +1151,13 @@ fn row_address(a: &App, host: Option<&str>) -> (Option<String>, Option<String>) 
 /// The Apps list (refreshes itself): the apps `cx.looker` may see, grouped by kind; the owner
 /// can show one person's. App links use `host`, the address the visitor reached the UI at.
 pub fn cluster_apps(snap: &ClusterSnapshot, host: Option<&str>, cx: &AppsCx) -> Markup {
-    const ADD: &str = "/?draft=Install%20";
+    // A member asks in their own chat; the install becomes a request (2026-11-28).
+    let ask = !cx.looker.owner;
+    let add = if ask {
+        "/?draft=Could%20you%20set%20up%20"
+    } else {
+        "/?draft=Install%20"
+    };
     let url = if cx.looker.owner {
         format!("/ui/cluster/apps?by={}", cx.show.key(&cx.looker))
     } else {
@@ -1148,7 +1167,8 @@ pub fn cluster_apps(snap: &ClusterSnapshot, host: Option<&str>, cx: &AppsCx) -> 
         app_list(&AppList {
             filter: None,
             count: 0,
-            add: ADD,
+            add,
+            ask,
             groups: &[],
             empty: Some(AppsEmpty { title, text }),
             url: &url,
@@ -1263,7 +1283,8 @@ pub fn cluster_apps(snap: &ClusterSnapshot, host: Option<&str>, cx: &AppsCx) -> 
     app_list(&AppList {
         filter: (!choices.is_empty()).then_some(choices.as_slice()),
         count,
-        add: ADD,
+        add,
+        ask,
         groups: &app_groups,
         empty,
         url: &url,
