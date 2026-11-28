@@ -797,7 +797,13 @@ fn restore_card(r: &RestoreCard) -> Markup {
             ))
             (setting_row_with(
                 html! { (WHOLE) },
-                Some(html! { "Melissa\u{2019}s settings, people and chats, as they were in a backup." }),
+                Some(html! {
+                    @if r.plain.is_some() {
+                        "Chats and files, as they were in a backup. The backups aren\u{2019}t encrypted, so nothing else comes back."
+                    } @else {
+                        "Melissa\u{2019}s settings, people and chats, as they were in a backup."
+                    }
+                }),
                 html! {
                     @if r.blocked.is_some() { (busy_button(Btn::danger_quiet().sm(), WHOLE)) }
                 },
@@ -808,12 +814,12 @@ fn restore_card(r: &RestoreCard) -> Markup {
                         (danger_confirm(&DangerConfirm {
                             label: WHOLE,
                             facts: if r.plain.is_some() { &[
-                                ("Replaced", "Melissa\u{2019}s settings and chats, with the copies from that backup"),
-                                ("Not replaced", "People, passwords, sign-ins and AI provider settings: the backup isn\u{2019}t encrypted, so Melissa keeps this device\u{2019}s"),
+                                ("Comes back", super::backups::PLAIN_COMES_BACK),
+                                ("Starts fresh", super::backups::PLAIN_FRESH),
                                 ("Apps", "The cluster starts fresh, without apps. Afterwards Melissa lists the backup\u{2019}s apps and, once you say yes, installs each again with its data"),
-                                ("Lost", "Everything changed since that backup"),
+                                ("Lost", "Chats and files changed since that backup"),
                                 ("Meanwhile", "Melissa stops and starts again: this page goes away for a few minutes. Sign in afterwards with your password now"),
-                                ("Kept", "A safety copy of Melissa\u{2019}s settings and of the old cluster with its apps, for 7 days"),
+                                ("Kept", "A safety copy of the chats and files it replaces and of the old cluster with its apps, for 7 days"),
                                 ("Tailscale", "Needs signing in again"),
                             ] } else { &[
                                 ("Replaced", "Melissa\u{2019}s settings, people and chats, with the copies from that backup"),

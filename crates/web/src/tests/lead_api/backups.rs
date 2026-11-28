@@ -620,7 +620,8 @@ async fn restoring_everything_unencrypted_needs_the_tick() {
     assert!(
         page.contains("This backup isn\u{2019}t encrypted, so anyone who had the drive could have changed it.")
             && page.contains("name=\"unencrypted\"")
-            && page.contains("Not replaced"),
+            && page.contains("Starts fresh")
+            && page.contains("Sign-ins, AI providers, agents and their permissions"),
         "{page}"
     );
     let url = "/ui/settings/backups/restore-all";
@@ -908,6 +909,50 @@ fn location(h: &axum::http::HeaderMap) -> String {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string()
+}
+
+/// The first-run Backup step from backups that aren't encrypted: what comes back and what
+/// starts fresh, and the tick is required (refused without it, sent as
+/// `restore-all-unencrypted@t` with it).
+#[tokio::test]
+async fn first_run_unencrypted_restore_needs_the_tick() {
+    let b = backups_box("backups-first-run-plain");
+    b.drives(Some((DATA, true)));
+    let mut s = ready();
+    s["encrypted"] = json!(false);
+    s["last_adopt"] = json!({"at": melissa_backup::now(), "ok": true});
+    b.status(s);
+    b.listed(json!([
+        {"time": 2_000, "melissa_version": "0.0.1", "complete": true, "state": true,
+         "apps": [{"name": "notes", "bytes": 1}], "bytes": 1},
+    ]));
+    let (_, _, page) = send(&b.app, get(&b.owner, "/setup/restore")).await;
+    assert!(
+        page.contains("Starts fresh")
+            && page.contains("Chats and files, as they were in that backup")
+            && page.contains("name=\"unencrypted\"")
+            && page.contains("With the account you just made"),
+        "{page}"
+    );
+    assert!(
+        !page.contains("the backup\u{2019}s accounts replace"),
+        "{page}"
+    );
+    let url = "/ui/setup/restore/start";
+    let (_, h, _) = send(&b.app, form(&b.owner, url, "at=2000&confirm=RESTORE")).await;
+    assert_eq!(location(&h), "/setup/restore?e=plain");
+    let (_, _, page) = send(&b.app, get(&b.owner, "/setup/restore?e=plain")).await;
+    assert!(page.contains("Tick the box"), "{page}");
+    assert!(b.requests().is_empty());
+    send(
+        &b.app,
+        form(&b.owner, url, "at=2000&confirm=RESTORE&unencrypted=on"),
+    )
+    .await;
+    assert_eq!(
+        b.requests(),
+        vec!["restore-all-unencrypted@2000".to_string()]
+    );
 }
 
 #[tokio::test]

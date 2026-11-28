@@ -2265,3 +2265,13 @@ everywhere modern hardware is"); nothing else. Why: "modern Linux devices with m
   plant their own accounts or a weaker app and have the owner install them with one click. Alternatives: refuse
   unencrypted whole restores entirely (loses the only recovery path for owners who chose no encryption), trust
   the marker (the review's finding). PLAN question 113 (e).
+- **2026-11-28 — From an unencrypted backup only chats, files and app data come back (owner decision).** A whole
+  restore from backups that aren't encrypted takes an allowlist (`inventory::PLAIN_RESTORED`: transcripts and
+  archived chats, agent-to-agent threads, the file boxes and their index; app data per app through the confirmed
+  re-install). Everything else starts fresh, keeping this device's: agent permissions, schedules, agent settings
+  and the registry's grants, agent-users, device settings (`server.toml`, `ui.toml`, `tailscale.toml`,
+  `app-access.toml`, the cluster setting), sign-ins and providers. Restored conversations are marked tainted. Why:
+  nothing from a drive anyone could have changed may grant an agent new powers. An allowlist rather than a
+  denylist, so state added later starts fresh until someone decides it is safe. Alternatives: a denylist (the
+  previous fix: sign-ins and providers only), refuse unencrypted whole restores (loses the chats and files).
+  Supersedes the "leaves out `auth/` and `providers.toml`" part of the entry above. PLAN question 113 (e).
