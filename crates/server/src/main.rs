@@ -298,8 +298,14 @@ async fn main() -> anyhow::Result<()> {
         Command::Serve { demo: false } | Command::Tool { .. } => "info",
         _ => "warn",
     };
+    // Also kept in memory (the last 200 lines, nowhere else) for Settings → Help's diagnostics,
+    // which redact them before showing or copying.
+    let tail = melissa_web::diagnostics::log_tail();
     tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
+        .with_writer(tracing_subscriber::fmt::writer::MakeWriterExt::and(
+            std::io::stderr,
+            move || tail.writer(),
+        ))
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level)),
         )

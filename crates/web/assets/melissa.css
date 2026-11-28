@@ -5297,6 +5297,139 @@ main:empty {
   }
 }
 
+/* Settings → Help's topics (2026-11-28): a setting row with a status mark in front, like
+   Needs attention's; a topic with a problem lists its checks below, under the text. */
+.help-topic {
+  column-gap: var(--space-3);
+}
+
+.help-topic h3.setting-title {
+  font-size: var(--font-size-md);
+}
+
+.help-mark {
+  flex: none;
+  display: inline-flex;
+  justify-content: center;
+  align-self: center;
+  width: var(--size-icon-md);
+  color: var(--color-text-muted);
+}
+
+.help-mark .glyph,
+.help-check-mark .glyph {
+  width: var(--size-icon-sm);
+  height: var(--size-icon-sm);
+}
+
+.help-topic[data-status="fine"] .help-mark {
+  color: var(--color-ok-fg);
+}
+
+.help-topic[data-status="warn"] .help-mark {
+  color: var(--color-attention-fg);
+}
+
+.help-topic[data-status="broken"] .help-mark {
+  color: var(--color-caution-text);
+}
+
+.help-topic:has(.help-extra) .help-mark {
+  align-self: flex-start;
+  margin-top: var(--space-2);
+}
+
+.help-extra {
+  margin-left: calc(var(--size-icon-md) + var(--space-3));
+}
+
+.help-checks {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: var(--space-2);
+  font-size: var(--font-size-sm);
+}
+
+.help-checks li {
+  display: flex;
+  gap: var(--space-2);
+  align-items: flex-start;
+}
+
+.help-check-mark {
+  flex: none;
+  display: inline-flex;
+  padding-top: var(--space-half);
+  color: var(--color-text-muted);
+}
+
+.help-checks li[data-result="ok"] .help-check-mark {
+  color: var(--color-ok-fg);
+}
+
+.help-checks li[data-result="fail"] .help-check-mark {
+  color: var(--color-caution-text);
+}
+
+.help-check-text {
+  display: grid;
+  min-width: 0;
+}
+
+.help-check-text code {
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.help-command-lead {
+  margin: 0;
+  font-size: var(--font-size-sm);
+}
+
+.help-topic + .notice,
+.setting-group + .notice,
+.notice + .setting-group {
+  margin-top: var(--space-4);
+}
+
+/* Copy diagnostics: the button needs the clipboard (melissa.js sets `can-copy` in a secure
+   context); without it, a line says to select the text. "Copied" shows for a few seconds. */
+.help-diagnostics .copy-text {
+  display: none;
+}
+
+.can-copy .help-diagnostics .copy-text {
+  display: inline-flex;
+}
+
+.can-copy .help-diagnostics .copy-manual {
+  display: none;
+}
+
+.help-diagnostics .log {
+  max-height: 24rem;
+}
+
+@media (max-width: 760px) {
+  .help-topic .help-mark {
+    align-self: flex-start;
+    margin-top: var(--space-2);
+  }
+
+  .help-topic .setting-text {
+    flex-basis: calc(100% - var(--size-icon-md) - var(--space-3));
+  }
+
+  .help-topic .setting-control {
+    margin-left: calc(var(--size-icon-md) + var(--space-3));
+    justify-content: flex-start;
+  }
+}
+
 .setting-control .toggle,
 .setting-control form {
   margin: 0;

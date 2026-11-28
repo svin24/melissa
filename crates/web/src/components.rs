@@ -2406,6 +2406,11 @@ pub use apps::{
     app_logs_region, app_status, AppAsk, AppDetailsView, AppFact, AppGroup, AppList, AppLogsView,
     AppRow, AppsEmpty, ShowChoice, APPS_LIST_ID, APP_DETAILS_ID,
 };
+mod help;
+pub use help::{
+    help_diagnostics, help_topic, help_topics, CheckResult, HelpCheck, HelpTopic, TopicState,
+    DIAGNOSTICS_TEXT_ID,
+};
 mod network;
 pub use network::{
     add_link_form, link_row, network_box, network_card, AddLinkForm, NetworkCard, NetworkLink,

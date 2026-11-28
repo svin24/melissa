@@ -717,6 +717,23 @@ Kept separate from the container-first text above on purpose (two tracks, two au
   `datastore_error`) and installs `deploy_app` refused for space (Q36). State in `<state>/attention.json`. Items are
   the owner's: members see approvals only and a grey dot. New items (and still-open ones every six hours) go to the
   owners' browsers through Web Push above. Open items: Q115.
+- **Settings → Help (owner-approved design 2026-11-28, Penpot "Draft — Troubleshooting"; built,
+  `crates/web/src/settings/help.rs`):** in the Melissa group above About (About is facts, Help is actions;
+  Settings search finds it). Six topics, always listed: can't open Melissa from another device (the home
+  network, the host's firewall, Tailscale and its HTTPS), an agent can't sign in, an app won't start, disk
+  full, backup drive not found, update failed or rolled back. Each has a short sentence, what Melissa checked
+  with its result, and one action (the page that fixes it); a problem (or a topic Melissa couldn't judge)
+  lists its checks. Checks only read; they run when the page opens (a result younger than a minute is reused)
+  and on Check again, with a Checking state while they run. Pages link to a topic with
+  `/settings/help?topic=<id>#help-<id>` (`melissa_web::help_topic_href`). Host commands (firewalld's
+  StrictForwardPorts, the host's own `tailscale serve`) show with Copy, under the `tailscale serve` exception.
+  The firewall comes from the host helper's read-only `network.json` (request `network-check`, also written at
+  every container start); without it the page says it couldn't tell. Copy diagnostics (owner only): fixed
+  facts plus Melissa's last 200 log lines (kept in memory only), every line redacted
+  (`crates/web/src/diagnostics.rs`: secrets by field, prefix and long random runs, links, email and IP
+  addresses, `*.ts.net` names, file names, people's names, chat fields), shown in full under "Show what's
+  copied" before it can leave. Members see three topics (opening Melissa, their agents, their apps) without
+  checks, commands or diagnostics. Open items: Q117.
 
 ## 6b. Clients (later)
 
@@ -1926,3 +1943,14 @@ Roadmap (rough, phases may overlap):
     stable release needs a GitHub Release (not only the tag), and a beta must not be published as a full
     GitHub Release (mark it pre-release, or make none). (e) Old `:sha-<rev>` tags stay in the registry;
     no retention yet (101h).
+117. Settings → Help, open items (2026-11-28; section 6 "Settings → Help"). (a) The design's LAN HTTPS
+    lines (port 7383, "Install the certificate") wait for phase 2 of HTTPS access; today the remote topic
+    checks the home network (UI_BIND), the firewall and Tailscale's HTTPS. (b) With podman's DNAT, firewalld
+    zones don't matter, so the design's `firewall-cmd --add-port` would not help; Help shows the
+    StrictForwardPorts fix instead. ufw is reported as "can't tell" (whether its routed policy drops
+    podman's ports isn't worked out). (c) Members' "Ask <owner>" action (a request to the owner) isn't built:
+    their remote topic says to ask, with no button. (d) No Needs attention item links to Help yet (each keeps
+    its one action); `help_topic_href` is there for when one should. (e) "Open Backups" goes to
+    `/settings/backups`, not built yet (Q115a). (f) Diagnostics redaction catches accidents in log lines,
+    not a determined writer (see `diagnostics.rs`); should the log tail keep only WARN and above?
+    (g) The member's note uses the owner's username, so it can start in lower case.

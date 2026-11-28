@@ -35,7 +35,7 @@ pub struct Section {
 }
 
 /// The Settings sections, in order and grouped. Add new ones here (and a route in `mod.rs`).
-pub const SECTIONS: [Section; 14] = [
+pub const SECTIONS: [Section; 15] = [
     Section {
         href: "/settings/providers",
         label: "Providers",
@@ -127,7 +127,15 @@ pub const SECTIONS: [Section; 14] = [
         icon: Glyph::Person,
         keywords: "Members invite link reset password remove owner",
     },
-    // Last, for everyone signed in (2026-11-22).
+    // Help and About last, for everyone signed in (2026-11-22; Help 2026-11-28: actions, where
+    // About is facts).
+    Section {
+        href: super::help::HELP_URL,
+        label: "Help",
+        group: "Melissa",
+        icon: Glyph::Help,
+        keywords: "Help troubleshoot troubleshooting problem can't open from another device phone firewall firewalld port HTTPS certificate Tailscale sign in signed out app won't start disk full space backup drive not found update failed rolled back diagnostics copy logs",
+    },
     Section {
         href: ABOUT_URL,
         label: "About",
@@ -2159,6 +2167,122 @@ pub fn mb(bytes: u64) -> String {
 }
 
 // --- About ---------------------------------------------------------------------------------------
+
+// --- Help ---------------------------------------------------------------------------------------
+
+/// What Settings → Help shows (`help.rs` fills it).
+pub struct HelpView {
+    pub(crate) topics: Vec<super::help::Topic>,
+    /// The checks run now: every topic says "Checking", the region polls.
+    pub checking: bool,
+    /// "Checked just now" (empty while checking, and for members).
+    pub checked: String,
+    /// The topic a link asked for (its checks are listed).
+    pub open: Option<String>,
+    /// The diagnostics text, redacted (the owner's; None for members and while checking).
+    pub diagnostics: Option<Vec<String>>,
+    /// For members: who hears about the rest.
+    pub member_note: Option<String>,
+}
+
+const HELP_LEAD: &str =
+    "Melissa checks the usual causes and says what to do. Nothing here changes a setting by itself.";
+const DIAGNOSTICS_INCLUDED: &str =
+    "Included: versions, these check results, app and agent states, \
+     disk and memory use, the last 200 log lines.";
+const DIAGNOSTICS_LEFT_OUT: &str = "Left out: passwords, keys, tokens, links, email addresses, \
+     IP addresses, the tailnet name, file names, people\u{2019}s names and chats.";
+
+/// The head bar's tools: when Melissa last checked, and Check again (busy while checking).
+/// Members have no checks to run again.
+fn help_tools(v: &HelpView) -> Option<Markup> {
+    if v.member_note.is_some() {
+        return None;
+    }
+    let look = Btn::secondary().sm();
+    Some(if v.checking {
+        settings_head_busy("", "Checking\u{2026}", look, true)
+    } else {
+        settings_head(
+            &v.checked,
+            super::help::CHECK_URL,
+            super::help::HELP_ID,
+            "Check again",
+            look,
+        )
+    })
+}
+
+pub fn help_page(f: &Frame<'_>, v: &HelpView) -> Markup {
+    let head = SettingsHead {
+        lead: Some(HELP_LEAD),
+        tools: help_tools(v),
+    };
+    frame(f, "Help", head, help_body(v))
+}
+
+/// The region for htmx answers and its poll: the topics and, out of band, the head bar's tools.
+pub fn help_region(v: &HelpView) -> Markup {
+    html! {
+        (help_body(v))
+        (settings_tools_oob(help_tools(v).unwrap_or_default()))
+    }
+}
+
+fn help_body(v: &HelpView) -> Markup {
+    use crate::components::{help_diagnostics, help_topics, HelpCheck, HelpTopic, TopicState};
+    let checks: Vec<Vec<HelpCheck<'_>>> = v
+        .topics
+        .iter()
+        .map(|t| {
+            t.checks
+                .iter()
+                .map(|c| HelpCheck {
+                    result: c.result,
+                    text: &c.text,
+                    detail: c.detail.as_deref(),
+                    code: c.code.as_deref(),
+                })
+                .collect()
+        })
+        .collect();
+    let topics: Vec<HelpTopic<'_>> = v
+        .topics
+        .iter()
+        .zip(&checks)
+        .map(|(t, c)| HelpTopic {
+            id: t.id,
+            title: t.title,
+            summary: &t.summary,
+            state: t.state,
+            checks: c,
+            command: t.command.as_ref().map(|(l, c)| (l.as_str(), c.as_str())),
+            action: t.action.as_ref().map(|(l, h)| (l.as_str(), h.as_str())),
+            // A problem, or something Melissa couldn't tell: say what was checked.
+            open: matches!(
+                t.state,
+                TopicState::Problem | TopicState::Check | TopicState::Unknown
+            ) || v.open.as_deref() == Some(t.id),
+        })
+        .collect();
+    let content = html! {
+        (help_topics(&topics))
+        @if let Some(note) = &v.member_note { (notice(note, Tone::Neutral)) }
+        @if let Some(lines) = &v.diagnostics {
+            (help_diagnostics(lines, DIAGNOSTICS_INCLUDED, DIAGNOSTICS_LEFT_OUT))
+        }
+    };
+    live_region(
+        super::help::HELP_ID,
+        &match &v.open {
+            Some(t) => format!("{}?topic={t}", super::help::REGION_URL),
+            None => super::help::REGION_URL.to_string(),
+        },
+        1,
+        v.checking,
+        content,
+    )
+}
 
 /// DOM id of the About region.
 pub const ABOUT_ID: &str = "about";

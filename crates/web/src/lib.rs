@@ -12,6 +12,7 @@ pub mod attention;
 pub mod auth;
 pub mod components;
 mod details;
+pub mod diagnostics;
 #[cfg(feature = "fake-apps")]
 mod fake_apps;
 #[cfg(feature = "fake-usage")]
@@ -55,6 +56,9 @@ pub use attention::{Attention, BackupFacts, BackupRun, InstallRefused, Sources};
 pub use auth::{bind_host, pages::log_setup_code, serve_host, Auth, Gate, Viewer};
 pub use axum::Router;
 pub use front::{serve, Front};
+/// Where a page (a Needs attention item, an agent's answer) links for help with one of Settings →
+/// Help's topics: `/settings/help?topic=<id>#help-<id>`.
+pub use settings::help::{topic_href as help_topic_href, TOPICS as HELP_TOPICS};
 pub use settings::{Catalog, CheckFn, ProbeFn, ProbeRequest, Settings, SettingsParts};
 pub use setup_password::{RevealedPassword, SetupError, SetupPasswords, SetupState};
 
@@ -663,6 +667,7 @@ mod tests {
         mod attention;
         mod auth;
         mod details;
+        mod help;
         mod mobile;
         mod push;
         mod reauth;

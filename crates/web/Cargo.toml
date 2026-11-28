@@ -10,6 +10,8 @@ description = "Melissa web UI: axum + maud, fixed component library, embedded ht
 melissa-agent = { workspace = true }
 melissa-appspec = { workspace = true }
 melissa-auth = { workspace = true }
+# Settings → Help reads the host helper's network.json (firewall facts only root can read).
+melissa-hoststatus = { workspace = true }
 # Web Push for alerts (Settings → Account, Notifications on this device).
 melissa-push = { workspace = true }
 melissa-settings = { workspace = true }

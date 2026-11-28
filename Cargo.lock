@@ -1483,6 +1483,7 @@ dependencies = [
  "melissa-agent",
  "melissa-appspec",
  "melissa-auth",
+ "melissa-hoststatus",
  "melissa-push",
  "melissa-settings",
  "melissa-statefile",
