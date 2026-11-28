@@ -494,7 +494,9 @@ class Shooter:
             page.wait_for_load_state("load")
             if "/setup/" not in page.url:
                 break
-            later = page.get_by_role("button", name=re.compile("^(Later|Finish setup)$"))
+            # The Start step has "Start fresh" chosen already: its button is Continue.
+            later = page.get_by_role("button",
+                                     name=re.compile("^(Later|Finish setup|Continue)$"))
             link = page.get_by_role("link", name=re.compile("^(Later|Finish setup)$"))
             target = later if later.count() else link
             with page.expect_navigation():
