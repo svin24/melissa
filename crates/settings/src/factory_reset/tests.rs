@@ -118,6 +118,46 @@ fn every_erased_path_is_backed_up_or_said_why_not() {
 }
 
 #[test]
+fn a_fresh_cluster_wipes_only_what_a_reset_wipes() {
+    for t in FRESH_CLUSTER_WIPE {
+        let under_state = BACKUP_STATE.iter().any(|d| Path::new(t).starts_with(d));
+        // Either a reset target outside the state backup, or a cluster file the backup excludes.
+        assert!(
+            (WIPE.contains(t) && !under_state) || BACKUP_EXCLUDE.contains(t),
+            "{t}"
+        );
+        assert!(WIPE.contains(t), "{t}");
+    }
+    for t in FRESH_CLUSTER_EMPTY {
+        assert!(EMPTY.contains(t), "{t}");
+    }
+    // Never Melissa's state or the backup's own directories.
+    for t in FRESH_CLUSTER_WIPE.iter().chain(FRESH_CLUSTER_EMPTY) {
+        assert!(!t.starts_with("/var/lib/melissa/"), "{t}");
+        assert!(!t.starts_with("/var/lib/melissa-container/backup"), "{t}");
+        assert!(!t.starts_with("/run/melissa-backup"), "{t}");
+    }
+    for u in CLUSTER_START {
+        assert!(START.contains(u), "{u}");
+    }
+
+    let tree = Tree::new("fresh-cluster");
+    let host = Fake::default();
+    let ts = at(&tree.root, "/var/lib/melissa-tailscale/tailscaled.state");
+    let kube = at(&tree.root, "/run/melissa-kube/config");
+    let device = at(&tree.root, "/var/lib/melissa/device.json");
+    for p in [&ts, &kube, &device] {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "x").unwrap();
+    }
+    clear_targets(&tree.root, &host, FRESH_CLUSTER_WIPE, true).unwrap();
+    clear_targets(&tree.root, &host, FRESH_CLUSTER_EMPTY, false).unwrap();
+    assert!(!ts.exists() && !kube.exists());
+    assert!(at(&tree.root, "/run/melissa-kube").is_dir());
+    assert!(device.exists());
+}
+
+#[test]
 fn a_file_nobody_listed_still_goes_but_kept_ones_stay() {
     let tree = Tree::new("sweep");
     let host = Fake::default();

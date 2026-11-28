@@ -154,6 +154,9 @@ const OWNER_PREFIXES: &[&str] = &[
     "/settings/reset",
     "/ui/settings/reset",
     "/api/settings/reset",
+    // Backups: the recovery key, the drive, restores.
+    "/settings/backups",
+    "/ui/settings/backups",
     // Plan usage reads the providers' usage with the agents' sign-ins (the JSON and the
     // Usage panel's views; members see the agents and devices at /usage).
     "/api/usage/providers",
@@ -211,6 +214,16 @@ pub(crate) fn sensitive(method: &Method, path: &str) -> bool {
             "/api/people",
             "/ui/settings/reset",
             "/api/settings/reset",
+            // Restoring replaces an app's data, or the whole device's.
+            "/ui/settings/backups/restore",
+            "/ui/settings/backups/restore-all",
+            // Re-installing a whole restore's apps (one confirmation for the list).
+            "/ui/settings/backups/reinstall",
+            // The first-run restore: the recovery key typed in, the whole device replaced.
+            "/ui/setup/restore",
+            // The recovery key opens every backup: shown, copied or downloaded only after the
+            // password again.
+            "/ui/settings/backups/recovery-key",
         ]
         .iter()
         .any(|p| under(path, p))

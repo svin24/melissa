@@ -2220,8 +2220,11 @@ pub fn action_button(look: Btn, action: &str, target: &str, label: &str, confirm
 pub struct DangerConfirm<'a> {
     /// The button, the card's heading and the final button ("Reset Melissa").
     pub label: &'a str,
-    pub erased: &'a str,
-    pub kept: &'a str,
+    /// What happens, as label/value rows: ("Erased", …), ("Kept", …) for a reset; ("Replaced",
+    /// …), ("Lost", …), ("Meanwhile", …), ("Kept", …) for a restore.
+    pub facts: &'a [(&'a str, &'a str)],
+    /// Fields of the form above the typed word (a restore's app), if any.
+    pub fields: Option<Markup>,
     /// The word to type.
     pub word: &'a str,
     pub action: &'a str,
@@ -2231,14 +2234,16 @@ pub struct DangerConfirm<'a> {
 }
 
 pub fn danger_confirm(c: &DangerConfirm<'_>) -> Markup {
+    let rows: Vec<(&str, Markup)> = c.facts.iter().map(|(k, v)| (*k, html! { (v) })).collect();
     html! {
         details.confirm-inline.danger-confirm open[c.error.is_some()] {
             summary.(Btn::danger_quiet()) { (c.label) }
             section.approval.destructive.confirm aria-label=(c.label) {
-                (facts(&[("Erased", html! { (c.erased) }), ("Kept", html! { (c.kept) })]))
+                (facts(&rows))
                 form.stack method="post" action=(c.action) hx-post=(c.action)
                     hx-target={ "#" (c.target) } hx-swap="outerHTML" hx-disabled-elt="find button" {
                     (crate::components::csrf_field())
+                    @if let Some(f) = &c.fields { (f) }
                     label.field {
                         span { "Type " strong { (c.word) } " to confirm" }
                         input.input type="text" name="confirm" required autocomplete="off"
@@ -2406,6 +2411,11 @@ pub use apps::{
     app_logs_region, app_status, AppAsk, AppDetailsView, AppFact, AppGroup, AppList, AppLogsView,
     AppRow, AppsEmpty, ShowChoice, APPS_LIST_ID, APP_DETAILS_ID,
 };
+mod help;
+pub use help::{
+    help_diagnostics, help_topic, help_topics, CheckResult, HelpCheck, HelpTopic, TopicState,
+    DIAGNOSTICS_TEXT_ID,
+};
 mod network;
 pub use network::{
     add_link_form, link_row, network_box, network_card, AddLinkForm, NetworkCard, NetworkLink,
@@ -2443,10 +2453,15 @@ pub use threads::{
     detail_conversations, event_line, relayed_mark, thread_panel, ConversationRow, EventLine,
     ThreadLink, ThreadMessage, ThreadPanel, DETAILS_CONVERSATIONS_ID, THREAD_SLOT_ID,
 };
+mod backups;
+pub use backups::{
+    check_box, disabled_fieldset, key_block, post_button, post_button_with, radio_list,
+    reload_on_back, section_steps, KeyBlock, RadioRow,
+};
 mod onboarding;
 pub use onboarding::{
-    notice_link, setup_actions, setup_checklist, setup_page, setup_submit, suggestion_chips,
-    ChecklistItem, Suggestion, CHECKLIST_ID,
+    notice_link, setup_actions, setup_actions_with, setup_checklist, setup_page, setup_submit,
+    suggestion_chips, ChecklistItem, PostAction, SetupActions, Suggestion, CHECKLIST_ID,
 };
 
 /// A provider's logo where Melissa ships one for `name` (a backend name, provider id or ACP

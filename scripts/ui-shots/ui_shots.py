@@ -203,7 +203,26 @@ MEMBER_SCREENS = [
     ("ben", "usage-member", "/usage", None),
     ("cy", "attention-member", "/attention", None),
     ("ben", "settings-about-member", "/settings/about", None),
+    ("ben", "settings-help-member", "/settings/help", None),
 ]
+
+
+def help_checking(page):
+    """Settings → Help while its checks run: Check again, with the region's polls held back."""
+    page.route("**/ui/settings/help", lambda route: route.abort())
+    present(page, page.locator("#settings-tools button", has_text="Check again"),
+            "Check again").click()
+    page.locator("#help [data-status=checking]").first.wait_for()
+    page.wait_for_timeout(150)
+
+
+def help_diagnostics(page):
+    """Settings → Help with "Show what's copied" open, scrolled to it."""
+    summary = present(page, page.locator(".help-diagnostics summary"), "Show what's copied")
+    summary.click()
+    page.evaluate("""() => document.getElementById('help-diagnostics-text')
+      .scrollIntoView({block: 'end'})""")
+    page.wait_for_timeout(150)
 
 
 def fill(selector, value):
@@ -289,13 +308,16 @@ def screens(helper, quiet):
          open_confirm("confirm-inline", "Delete")),
         ("dialog-reset", "/settings/reset", open_confirm("danger-confirm", "Reset")),
         ("settings-about-open", "/settings/about", open_all_details),
+        ("settings-help-remote", "/settings/help?topic=remote#help-remote", None),
+        ("settings-help-checking", "/settings/help", help_checking),
+        ("settings-help-diagnostics", "/settings/help", help_diagnostics),
     ]
     return s
 
 
 SETTINGS_SECTIONS = ("account", "people", "agents", "providers", "permissions", "schedules",
                      "apps", "files", "voice", "tailscale", "updates", "developer", "reset",
-                     "about")
+                     "help", "about")
 
 
 # --- running ------------------------------------------------------------------------------
@@ -472,7 +494,9 @@ class Shooter:
             page.wait_for_load_state("load")
             if "/setup/" not in page.url:
                 break
-            later = page.get_by_role("button", name=re.compile("^(Later|Finish setup)$"))
+            # The Start step has "Start fresh" chosen already: its button is Continue.
+            later = page.get_by_role("button",
+                                     name=re.compile("^(Later|Finish setup|Continue)$"))
             link = page.get_by_role("link", name=re.compile("^(Later|Finish setup)$"))
             target = later if later.count() else link
             with page.expect_navigation():

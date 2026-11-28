@@ -138,7 +138,7 @@ avahi already answers for `<hostname>.local` on Fedora (checked: `avahi-resolve 
 answers, nsswitch has `mdns4_minimal`), so Melissa adds no daemon. Avahi does **not** answer for
 `<app>.<name>.local`: app names by mDNS need a host-side publisher (an `/etc/avahi/hosts` entry per app, or
 `avahi-publish -a`), not built; until then app names resolve only where something else answers them (a
-router's DNS, a hosts file). Open: Q117.
+router's DNS, a hosts file). Open: Q119.
 
 **Root's unit `melissa-home-network.service`** (oneshot, `CAP_NET_ADMIN`, started by the server through a
 polkit rule that allows only this unit and only `start`; also at boot before the server):
@@ -209,7 +209,7 @@ this device" notice where the page didn't come by the name.
 **Devices** install the CA from the certificate page (a QR code in Settings → Remote access opens it by
 LAN address), with steps for Android, iPhone, Windows, macOS and Linux and "Check it works" (an image from
 the HTTPS address; the page's CSP allows that one origin). Android apps and some browsers refuse
-user-installed CAs: the Android app (6b) pins the CA instead. Open: Q22, Q117.
+user-installed CAs: the Android app (6b) pins the CA instead. Open: Q22, Q119.
 
 Needs real devices: mDNS for `<name>.local` on Android and Windows; the CA install steps on Android and
 iOS (the profile flow, "Certificate Trust Settings"); name-constraint handling on every OS and browser

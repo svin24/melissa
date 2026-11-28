@@ -1307,7 +1307,7 @@ eq "SCHEDULE: a reinstall keeps the owner's" "sun-05" "$(unset SCHEDULE; INSTALL
     eq "forget-snapshots: snapshots and the rollback record gone" "no no" \
         "$(yes_no test -e "$SNAPSHOTS") $(yes_no test -e "$STATE/rollback-snapshot")"
     eq "forget-snapshots: request removed" "" "$(ls -A "$REQUESTS")"
-    eq "helper file says snapshots=1 and drives=1" "snapshots=1 drives=1" "$(helper_file; paste -sd ' ' "$STATUS/helper")"
+    eq "helper file says snapshots=1, drives=1 and network=1" "snapshots=1 drives=1 network=1" "$(helper_file; paste -sd ' ' "$STATUS/helper")"
 
     # No room for a copy: no update, Melissa started again on the image she ran.
     again
@@ -1624,6 +1624,50 @@ eq "DRIVE_AUTOMOUNT: written to install.env" yes "$(yes_no grep -qx 'DRIVE_AUTOM
     out=$(podman_timer_migrate yes 2>&1 >/dev/null)
     eq "migrate: a Quadlet with AutoUpdate=: kept" "" "$(cat "$calls")"
     eq "migrate: ...named" yes "$(yes_no grep -q 'other containers use it (gitea)' <<<"$out")"
+    exit "$fails"
+) || fails=$((fails + $?))
+# network.json (Settings → Help): read-only facts, asked for with the request network-check.
+(
+    # shellcheck source=packaging/container/host/melissa-host-update
+    . "$hu"
+    set +e
+    fails=0
+    STATE="$hu_t/net"
+    paths
+    mkdir -p "$REQUESTS" "$STATUS"
+    calls="$hu_t/ncalls"; : > "$calls"
+    UI_BIND=127.0.0.1 UI_PORT=8080
+    FW=active STRICT='s "no"' UFW_OUT=none
+    systemctl() { echo "systemctl $*" >> "$calls"; [ "$*" = "is-active -q firewalld.service" ] && [ "$FW" = active ]; }
+    firewall-cmd() { echo "firewall-cmd $*" >> "$calls"; [ "$1" = --state ]; }
+    busctl() { echo "$STRICT"; }
+    ufw() { echo "ufw $*" >> "$calls"; [ "$UFW_OUT" = none ] && return 1; echo "$UFW_OUT"; }
+    field() { sed -n "s/.*\"$1\":\"\{0,1\}\([^\",}]*\)\"\{0,1\}[,}].*/\1/p" "$STATUS/network.json"; }
+    touch "$REQUESTS/network-check"
+    requests > /dev/null
+    eq "network: the request is taken" "" "$(ls -A "$REQUESTS")"
+    eq "network: format 1, the UI's address" "1 127.0.0.1 8080" "$(field format) $(field ui_bind) $(field ui_port)"
+    eq "network: firewalld lets podman's ports through" on "$(field firewalld)"
+    eq "network: ufw that doesn't answer" unknown "$(field ufw)"
+    STRICT='s "yes"'; network_scan
+    eq "network: StrictForwardPorts=yes" strict "$(field firewalld)"
+    STRICT=''; printf 'StrictForwardPorts=yes\n' > "$hu_t/fwconf"; FIREWALLD_CONF="$hu_t/fwconf"; network_scan
+    eq "network: StrictForwardPorts from the config file" strict "$(field firewalld)"
+    FW=inactive UFW_OUT='Status: active'; network_scan
+    eq "network: no firewalld" off "$(field firewalld)"
+    eq "network: ufw active" on "$(field ufw)"
+    UFW_OUT='Status: inactive'; UI_PORT='80;x' UI_BIND='0.0.0.0"'; network_scan
+    eq "network: ufw inactive" off "$(field ufw)"
+    eq "network: odd values are cleaned" "0.0.0.0 null" "$(field ui_bind) $(field ui_port)"
+    UI_PORT=65536; network_scan
+    eq "network: a port above 65535 is null" null "$(field ui_port)"
+    UI_PORT=99999999999999999999999; network_scan
+    eq "network: a huge port is null" null "$(field ui_port)"
+    UI_PORT=0; network_scan
+    eq "network: port 0 is null" null "$(field ui_port)"
+    UI_PORT=08080; network_scan
+    eq "network: leading zeros read as decimal" 8080 "$(field ui_port)"
+    eq "network: nothing changed on the host" "" "$(grep -vE '^(systemctl is-active|firewall-cmd --state|ufw status)' "$calls")"
     exit "$fails"
 ) || fails=$((fails + $?))
 rm -rf "$hu_t"

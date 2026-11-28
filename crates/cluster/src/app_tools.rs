@@ -451,6 +451,112 @@ where
     ]
 }
 
+/// Deploys again the apps a whole-device restore listed (owner decision 2026-11-28, PLAN Q113
+/// (d), Option A): after the owner confirmed the whole list once, with the password again, the
+/// web calls [`Reinstaller::reinstall`] for each app. It is `deploy_app`'s own path, as the owner
+/// (Scope::User): the spec's checks, the disk check before anything is applied, isolation (a
+/// `gvisor` app needs gVisor), ports, links and network policies. What it does not do is ask
+/// again per app (the owner's one confirmation covers the list).
+pub struct Reinstaller {
+    deployer: Arc<Deployer>,
+}
+
+impl Reinstaller {
+    pub fn new<C: AppRead + AppDeployer + 'static>(
+        settings: AppSettings,
+        cluster: Option<Arc<C>>,
+    ) -> Self {
+        Self {
+            deployer: Arc::new(Deployer {
+                settings: Arc::new(settings),
+                read: cluster.clone().map(|c| c as Arc<dyn AppRead>),
+                deploy: cluster.map(|c| c as Arc<dyn AppDeployer>),
+            }),
+        }
+    }
+
+    /// Is `app` deployed now (its Deployment exists)?
+    pub async fn installed(&self, app: &str) -> Result<bool, String> {
+        let read = self
+            .deployer
+            .read
+            .as_ref()
+            .ok_or("no cluster on this device")?;
+        if !valid_app_name(app) {
+            return Err(format!("`{app}` is not an app name"));
+        }
+        read.deployment(app)
+            .await
+            .map(|d| d.is_some())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Are all of `app`'s volumes bound to their storage (local-path binds a claim when the
+    /// first pod is scheduled), so a restore can find where their data goes?
+    pub async fn volumes_ready(&self, app: &str) -> Result<bool, String> {
+        let read = self
+            .deployer
+            .read
+            .as_ref()
+            .ok_or("no cluster on this device")?;
+        let claims = read.volumes(app).await.map_err(|e| e.to_string())?;
+        Ok(claims
+            .iter()
+            .all(|c| c.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Bound")))
+    }
+
+    /// Deploy `app` from `spec` (a backup's, already checked by root; parsed and checked again
+    /// here). Who deploys is the request's person ([`melissa_agent::requester`]: the caller
+    /// runs this as the owner who confirmed). `agent`: the agent that looked after it, kept
+    /// only when an agent of that id or name exists now; otherwise the workspace is unassigned
+    /// (the owner's). `installed_for`: the person it is for (the backup's when they exist,
+    /// chosen by the caller): only the ownership annotation. An app that is deployed already is
+    /// refused (nothing changes).
+    pub async fn reinstall(
+        &self,
+        app: &str,
+        spec: &str,
+        agent: Option<&str>,
+        installed_for: Option<&str>,
+    ) -> Result<(), String> {
+        if installed_for.is_some_and(|p| !melissa_appspec::valid_person_id(p)) {
+            return Err("not a person's id".into());
+        }
+        if !valid_app_name(app) {
+            return Err(format!("`{app}` is not an app name"));
+        }
+        let parsed = AppSpec::from_text(spec).map_err(|e| format!("its spec: {e}"))?;
+        if let Some(disk) = &self.deployer.settings.disk {
+            disk.check(app, &parsed).map_err(|e| e.to_string())?;
+        }
+        let agent = agent.and_then(|a| {
+            self.deployer
+                .settings
+                .agents
+                .as_ref()
+                .and_then(|n| n.resolve_id(a).ok())
+        });
+        let mut args = json!({ "app": app, "spec": spec });
+        if let Some(a) = &agent {
+            args["agent"] = json!(a);
+        }
+        let scope = Scope::User;
+        self.deployer
+            .run(
+                args,
+                Installer {
+                    scope: &scope,
+                    task: 0,
+                    installed_for,
+                },
+                Mode::New,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// The `app` argument as a scope target.
 const fn app_target(access: Access, verb: &'static str) -> Target {
     Target {
@@ -810,6 +916,10 @@ struct Deployer {
 struct Installer<'a> {
     scope: &'a Scope,
     task: TaskId,
+    /// Who a new app is installed for, when not the person asking
+    /// ([`melissa_agent::requester`]): a restore's re-install keeps the backup's person. Only
+    /// the ownership annotation; who deploys stays the requester.
+    installed_for: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1048,7 +1158,10 @@ impl Deployer {
                     owner,
                     installed_by: actor,
                     installed_at: now,
-                    installed_for: melissa_agent::requester(),
+                    installed_for: who
+                        .installed_for
+                        .map(str::to_string)
+                        .or_else(melissa_agent::requester),
                     origin: ORIGIN_SPEC.into(),
                     legacy_owner: None,
                 }
@@ -1420,6 +1533,7 @@ impl Tool for DeployApp {
             Installer {
                 scope: &Scope::User,
                 task: 0,
+                installed_for: None,
             },
             Mode::New,
         ))
@@ -1436,6 +1550,7 @@ impl Tool for DeployApp {
             Installer {
                 scope: &ctx.scope,
                 task,
+                installed_for: None,
             },
             Mode::New,
         ))
@@ -1509,6 +1624,7 @@ impl Tool for UpdateApp {
             Installer {
                 scope: &Scope::User,
                 task: 0,
+                installed_for: None,
             },
             Mode::Update,
         ))
@@ -1525,6 +1641,7 @@ impl Tool for UpdateApp {
             Installer {
                 scope: &ctx.scope,
                 task,
+                installed_for: None,
             },
             Mode::Update,
         ))

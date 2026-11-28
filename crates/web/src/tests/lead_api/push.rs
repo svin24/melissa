@@ -109,7 +109,7 @@ async fn people_turn_notifications_on_for_their_own_browser() {
         );
     }
     assert!(
-        page.contains("href=\"/settings/tailscale\""),
+        page.contains("href=\"/settings/remote\""),
         "the owner gets the link"
     );
 

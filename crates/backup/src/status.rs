@@ -45,6 +45,39 @@ pub struct Status {
     /// there; it runs within the hour once the drive is back.
     #[serde(default)]
     pub waiting_for_drive: Option<i64>,
+    /// The outcome of the last `adopt.json` request (use the backups on a drive).
+    #[serde(default)]
+    pub last_adopt: Option<AdoptOutcome>,
+}
+
+/// How the last adopt request went. Never holds the key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptOutcome {
+    pub at: i64,
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<AdoptError>,
+    /// For the owner.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// Rate limited: no new try before this (unix seconds).
+    #[serde(default)]
+    pub retry_after: Option<i64>,
+}
+
+/// Why an adopt failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdoptError {
+    /// The key is missing, mistyped, or doesn't open the backups.
+    WrongKey,
+    /// Too many wrong keys lately: not tried (see `retry_after`).
+    RateLimited,
+    /// The drive holds no Melissa backups (or ones that don't match their marker).
+    NotMelissa,
+    /// The drive is not connected (not mounted, or the folder is gone).
+    DriveMissing,
+    Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +223,29 @@ mod tests {
         assert_eq!(back, s);
         std::fs::write(d.join(STATUS_FILE), r#"{"version": 9}"#).unwrap();
         assert!(Status::load(&d).is_err());
+    }
+
+    #[test]
+    fn older_status_files_still_parse_and_adopt_errors_are_snake_case() {
+        let d = scratch("status-old");
+        // As written before `last_adopt` and `waiting_for_drive` existed.
+        let old = r#"{"version":1,"target":null,"encrypted":true,"ready":false,"repo_id":null,
+            "schedule":null,"retention":null,"next_due":null,"running":null,"last_backup":null,
+            "last_ok":null,"last_restore":null,"recovery_key_pending":false,"problem":null}"#;
+        std::fs::write(d.join(STATUS_FILE), old).unwrap();
+        assert_eq!(Status::load(&d).unwrap().last_adopt, None);
+        let s = Status {
+            last_adopt: Some(AdoptOutcome {
+                at: 5,
+                error: Some(AdoptError::RateLimited),
+                retry_after: Some(905),
+                ..AdoptOutcome::default()
+            }),
+            ..Status::default()
+        };
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(text.contains(r#""error":"rate_limited""#), "{text}");
+        assert!(text.contains(r#""retry_after":905"#), "{text}");
     }
 
     #[test]

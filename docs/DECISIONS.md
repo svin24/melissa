@@ -2272,4 +2272,36 @@ everywhere modern hardware is"); nothing else. Why: "modern Linux devices with m
   is off), name-only constraints (no IP fallback at all), every private range (the first build: the leaf
   could follow any move, but a stolen key could vouch for any private address, the router's admin page
   included), a /32 (a new CA at every DHCP change). Design:
-  `docs/design/HTTPS-ACCESS-2026-11-28.md` phase 2; open items: PLAN question 117.
+  `docs/design/HTTPS-ACCESS-2026-11-28.md` phase 2; open items: PLAN question 119.
+- **2026-11-28 — A whole-device restore brings the apps back after one confirmation (Option A).** Root reads
+  each missing app's `app.json` from the run, checks it as a restore does (strict parse, names and paths) plus
+  the spec, and writes the checked list to its status directory (`reinstall.json`). The server shows the owner
+  ONE confirmation for the whole list, with the password again; on yes it deploys each app through the normal
+  deploy path (spec checks, gVisor/sandbox rules, ports, disk check), then asks root to restore its data
+  (`restore-<app>@<t>`), one app after another, with progress and an outcome per app; a failure on one app
+  never stops the others. Ownership and workspace labels come from the backup only for people and agents that
+  exist after the state restore, otherwise the owner. Why: deploying stays the server's (one deploy path, its
+  checks), root never renders or applies app objects, and nothing is deployed from a drive without the owner's
+  yes. Alternatives: root renders and applies the apps itself (a second deploy path in root), the owner
+  installs each app again by hand (the previous state), a confirmation per app (many prompts for one decision).
+  PLAN question 113 (d).
+- **2026-11-28 — A drive never lowers a device's security on restore.** The drive's marker is untrusted: adopt
+  refuses a typed key with an "unencrypted" marker and an unencrypted drive on a device set up with encryption,
+  and never deletes the key. A whole restore from unencrypted backups needs an explicit tick and leaves out
+  `auth/` and `providers.toml` (the owner keeps their current sign-in); restored state is staged, checked and
+  normalised (owners, modes, no setuid/setgid, no links) before anything stops. The re-install confirmation shows
+  each app's spec in a deploy confirmation's words, needs a per-app tick for isolation `standard` from
+  unencrypted backups, and deploys as the owner who confirmed. Why: an attacker with the drive could otherwise
+  plant their own accounts or a weaker app and have the owner install them with one click. Alternatives: refuse
+  unencrypted whole restores entirely (loses the only recovery path for owners who chose no encryption), trust
+  the marker (the review's finding). PLAN question 113 (e).
+- **2026-11-28 — From an unencrypted backup only chats, files and app data come back (owner decision).** A whole
+  restore from backups that aren't encrypted takes an allowlist (`inventory::PLAIN_RESTORED`: transcripts and
+  archived chats, agent-to-agent threads, the file boxes and their index; app data per app through the confirmed
+  re-install). Everything else starts fresh, keeping this device's: agent permissions, schedules, agent settings
+  and the registry's grants, agent-users, device settings (`server.toml`, `ui.toml`, `tailscale.toml`,
+  `app-access.toml`, the cluster setting), sign-ins and providers. Restored conversations are marked tainted. Why:
+  nothing from a drive anyone could have changed may grant an agent new powers. An allowlist rather than a
+  denylist, so state added later starts fresh until someone decides it is safe. Alternatives: a denylist (the
+  previous fix: sign-ins and providers only), refuse unencrypted whole restores (loses the chats and files).
+  Supersedes the "leaves out `auth/` and `providers.toml`" part of the entry above. PLAN question 113 (e).

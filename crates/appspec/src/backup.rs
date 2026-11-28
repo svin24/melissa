@@ -119,6 +119,15 @@ impl Backup {
             (BackupMode::Live, _) => "copy its files while it runs".into(),
             (BackupMode::Skip, _) => "settings and secrets only, no files".into(),
         };
+        // The command a restore runs inside the app: shown wherever the spec is confirmed.
+        let base = match &self.restore {
+            Some(r) => format!(
+                "{base}; a restore loads the dump with `{}` in {}",
+                r.command.join(" "),
+                r.container
+            ),
+            None => base,
+        };
         if self.exclude.is_empty() {
             base
         } else {
@@ -491,6 +500,14 @@ mod tests {
             .summary()
             .iter()
             .any(|l| l.starts_with("backup: dump with")));
+        // The command a restore runs is in what the owner confirms.
+        assert!(
+            s.summary()
+                .iter()
+                .any(|l| l.contains("a restore loads the dump with `psql -U postgres` in db")),
+            "{:?}",
+            s.summary()
+        );
     }
 
     #[test]

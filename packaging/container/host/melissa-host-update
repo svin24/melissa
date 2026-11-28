@@ -21,11 +21,13 @@
 #   melissa-host-update drives     write drives.json (also after `status` and `check`)
 #   melissa-host-update drive-use <id>   use the drive with that filesystem UUID for backups
 #   melissa-host-update drive-forget     stop using the backup drive (its data stays)
+#   melissa-host-update network    write network.json: read-only facts for Settings → Help (also
+#                                  after `status`)
 #
 # The server (inside the container, unprivileged) asks by creating an empty file in
 # /var/lib/melissa-container/request (bind-mounted at /run/melissa-update-request), named check,
 # apply, rollback, auto-on, auto-off, schedule-<daily|mon|...|sun>-<00..23>, drives-scan, lan-scan,
-# backup-drive-use-<filesystem UUID> or backup-drive-forget. Only those names are acted on (a UUID
+# backup-drive-use-<filesystem UUID>, backup-drive-forget or network-check. Only those names are acted on (a UUID
 # only when lsblk lists exactly one filesystem with it); file contents are never read and nothing
 # else travels from the web.
 # Results go to /var/lib/melissa-container/status (root, read-only inside at /run/melissa-update):
@@ -40,6 +42,7 @@
 #   action.json  while something runs: {"action", "step", "version", "bytes_done", "bytes_total",
 #                 "started", "updated"}
 #   drives.json  the drives for backups and the disk check (format 1, see "Drives" below)
+#   network.json what decides whether other devices reach Melissa (format 1, see "Network" below)
 #   lan.json     {"format":1,"ipv4","prefix","updated"}: the host's private LAN address and its
 #                prefix length, or null (home network HTTPS: root's certificate names it as the
 #                IP fallback; a new CA names its subnet, at most a /24); never a VPN's
@@ -71,6 +74,8 @@ KEEP_SNAPSHOTS=3
 IMAGE=
 AUTO_UPDATE=off
 SCHEDULE=daily-03
+UI_BIND=
+UI_PORT=
 
 paths() {
     STATUS=$STATE/status
@@ -338,7 +343,8 @@ status() {
 # What this helper can do, for the image (read-only inside at /run/melissa-update/helper): k3s-prepare
 # turns Secrets encryption on for an older datastore only once the host snapshots before updates.
 HELPER_FEATURES="snapshots=1
-drives=1"
+drives=1
+network=1"
 helper_file() { printf '%s\n' "$HELPER_FEATURES" | write helper; }
 
 # --- Health ---------------------------------------------------------------------------------------
@@ -1420,6 +1426,66 @@ lan() {
     printf '%s,"updated":%s}\n' "$json" "$(now)" | write lan.json
 }
 
+# --- Network --------------------------------------------------------------------------------------
+# network.json (format 1), for Settings → Help ("Can't open Melissa from another device"): facts only
+# root can read, read and never changed (install.sh checks the same at install time; README,
+# "firewalld"). podman publishes Melissa's ports with its own DNAT rules, so firewalld's zones play no
+# part; only StrictForwardPorts=yes stops them. Whether ufw lets them through is not worked out
+# here: the page says it can't tell.
+#   {"format":1, "updated", "ui_bind", "ui_port",
+#    "firewalld": "off"|"on"|"strict"|"unknown", "ufw": "off"|"on"|"unknown"}
+FIREWALL_CMD=${FIREWALL_CMD:-firewall-cmd}
+FIREWALLD_CONF=${FIREWALLD_CONF:-/etc/firewalld/firewalld.conf}
+BUSCTL=${BUSCTL:-busctl}
+
+# net_firewalld: off, on (StrictForwardPorts=no) or strict. The running value (what netavark reads
+# over D-Bus), else the config file, else firewalld's default (no).
+net_firewalld() {
+    local v
+    systemctl is-active -q firewalld.service 2>/dev/null || { echo off; return; }
+    t20 "$FIREWALL_CMD" --state >/dev/null 2>&1 || { echo unknown; return; }
+    v=$(t20 "$BUSCTL" get-property org.fedoraproject.FirewallD1 /org/fedoraproject/FirewallD1/config \
+        org.fedoraproject.FirewallD1.config StrictForwardPorts 2>/dev/null | sed -n 's/^s "\(.*\)"$/\1/p')
+    [ -n "$v" ] || v=$(sed -n 's/^[[:space:]]*StrictForwardPorts[[:space:]]*=[[:space:]]*//p' "$FIREWALLD_CONF" 2>/dev/null | tail -n 1)
+    case "$(printf '%s' "$v" | tr 'A-Z' 'a-z' | tr -d '[:space:]')" in
+    yes|true) echo strict ;;
+    *) echo on ;;
+    esac
+}
+
+# net_ufw: off (not installed or inactive), on, or unknown.
+net_ufw() {
+    local out
+    command -v ufw >/dev/null 2>&1 || { echo off; return; }
+    out=$(t20 ufw status 2>/dev/null) || { echo unknown; return; }
+    case "$out" in
+    "Status: active"*) echo on ;;
+    "Status: inactive"*) echo off ;;
+    *) echo unknown ;;
+    esac
+}
+
+# A TCP port (1-65535, at most 5 digits so the shell's arithmetic can't overflow) or null.
+net_port() {
+    case "$1" in ''|*[!0-9]*) echo null; return ;; esac
+    if [ "${#1}" -le 5 ] && [ "$((10#$1))" -ge 1 ] && [ "$((10#$1))" -le 65535 ]; then
+        echo "$((10#$1))"
+    else
+        echo null
+    fi
+}
+
+network_scan() {
+    printf '{"format":1,"updated":%s,"ui_bind":"%s","ui_port":%s,"firewalld":"%s","ufw":"%s"}\n' \
+        "$(now)" "$(clean "$UI_BIND" 64)" "$(net_port "$UI_PORT")" "$(net_firewalld)" "$(net_ufw)" \
+        | write network.json
+}
+
+network_scan_later() {
+    systemd-run --no-block --quiet --collect --unit=melissa-network-scan \
+        "$(readlink -f "$0")" network >/dev/null 2>&1 || true
+}
+
 # --- Requests from the server ---------------------------------------------------------------------
 
 # Delete the datastore snapshots (a factory reset: they hold the old data and its Secrets key).
@@ -1479,6 +1545,8 @@ requests() {
         elif [ "${#use[@]}" -gt 1 ]; then drive_last use false "" "several drives were asked for at once: none was used"; fi
         drives_scan
     fi
+    # Settings → Help: read-only, quick.
+    if has network-check; then network_scan; fi
     for verb in "${todo[@]}"; do "$verb"; done
 }
 
@@ -1492,8 +1560,8 @@ status)
     status
     # After every start: drives_shared says whether this container sees the backup drives. In the
     # background, so a hanging drive never holds up Melissa's start.
-    if [ "$(id -u)" = 0 ]; then drives_scan_later; resume_later; fi
-    # The LAN address (quick: one route lookup).
+    if [ "$(id -u)" = 0 ]; then drives_scan_later; network_scan_later; resume_later; fi
+    # The LAN address (quick: one route lookup and the address list).
     lan || true ;;
 check|requests)
     [ "$(id -u)" = 0 ] || { echo "melissa-host-update: run as root" >&2; exit 1; }
@@ -1515,5 +1583,8 @@ drives|drive-use|drive-forget)
     esac
     drives_scan && echo "melissa-host-update: $STATUS/drives.json"
     exit "$rc" ;;
-*) sed -n '2,44p' "$0"; exit 2 ;;
+network)
+    [ "$(id -u)" = 0 ] || { echo "melissa-host-update: run as root" >&2; exit 1; }
+    network_scan && echo "melissa-host-update: $STATUS/network.json" ;;
+*) sed -n '2,47p' "$0"; exit 2 ;;
 esac
