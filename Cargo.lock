@@ -1472,6 +1472,7 @@ dependencies = [
 name = "melissa-web"
 version = "0.0.2"
 dependencies = [
+ "aho-corasick",
  "axum",
  "base64 0.22.1",
  "futures",
@@ -1497,6 +1498,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

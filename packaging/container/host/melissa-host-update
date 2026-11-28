@@ -1414,9 +1414,19 @@ net_ufw() {
     esac
 }
 
+# A TCP port (1-65535, at most 5 digits so the shell's arithmetic can't overflow) or null.
+net_port() {
+    case "$1" in ''|*[!0-9]*) echo null; return ;; esac
+    if [ "${#1}" -le 5 ] && [ "$((10#$1))" -ge 1 ] && [ "$((10#$1))" -le 65535 ]; then
+        echo "$((10#$1))"
+    else
+        echo null
+    fi
+}
+
 network_scan() {
     printf '{"format":1,"updated":%s,"ui_bind":"%s","ui_port":%s,"firewalld":"%s","ufw":"%s"}\n' \
-        "$(now)" "$(clean "$UI_BIND" 64)" "$(num "$UI_PORT")" "$(net_firewalld)" "$(net_ufw)" \
+        "$(now)" "$(clean "$UI_BIND" 64)" "$(net_port "$UI_PORT")" "$(net_firewalld)" "$(net_ufw)" \
         | write network.json
 }
 

@@ -51,8 +51,9 @@ pub struct Network {
     /// install.sh's `UI_BIND`: where the web UI's port is published on the host.
     #[serde(default)]
     pub ui_bind: String,
-    /// install.sh's `UI_PORT`.
-    #[serde(default)]
+    /// install.sh's `UI_PORT` (`None` when it isn't a port: a bad value never makes the whole
+    /// file unreadable).
+    #[serde(default, deserialize_with = "port")]
     pub ui_port: Option<u16>,
     pub firewalld: Firewalld,
     pub ufw: Ufw,
@@ -65,6 +66,14 @@ impl Network {
         let b = self.ui_bind.trim();
         b.starts_with("127.") || matches!(b, "::1" | "[::1]" | "localhost")
     }
+}
+
+/// A TCP port (1–65535); any other value (too large, negative, a string) is `None`.
+fn port<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|p| *p != 0))
 }
 
 /// Parse `network.json`; `None` for anything this Melissa can't read as format 1.
@@ -109,6 +118,25 @@ mod tests {
         assert_eq!(n.ufw, Ufw::Unknown);
         assert!(!n.loopback_only());
         assert_eq!(n.ui_port, None);
+    }
+
+    #[test]
+    fn a_bad_port_is_no_port() {
+        for port in [
+            "65536",
+            "99999999999999999999999",
+            "-1",
+            "0",
+            "\"80\"",
+            "8.5",
+        ] {
+            let n = parse(&format!(
+                r#"{{"format":1,"updated":1,"ui_bind":"0.0.0.0","ui_port":{port},"firewalld":"on","ufw":"off"}}"#
+            ))
+            .unwrap_or_else(|| panic!("{port} made the file unreadable"));
+            assert_eq!(n.ui_port, None, "{port}");
+            assert_eq!(n.firewalld, Firewalld::On);
+        }
     }
 
     #[test]

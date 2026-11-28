@@ -2189,9 +2189,9 @@ const HELP_LEAD: &str =
     "Melissa checks the usual causes and says what to do. Nothing here changes a setting by itself.";
 const DIAGNOSTICS_INCLUDED: &str =
     "Included: versions, these check results, app and agent states, \
-     disk and memory use, the last 200 log lines.";
+     disk and memory use, the last 200 warnings and errors.";
 const DIAGNOSTICS_LEFT_OUT: &str = "Left out: passwords, keys, tokens, links, email addresses, \
-     IP addresses, the tailnet name, file names, people\u{2019}s names and chats.";
+     IP addresses, device and drive names, file names, people\u{2019}s names and chats.";
 
 /// The head bar's tools: when Melissa last checked, and Check again (busy while checking).
 /// Members have no checks to run again.

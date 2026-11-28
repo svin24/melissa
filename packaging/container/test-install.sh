@@ -1590,6 +1590,14 @@ eq "DRIVE_AUTOMOUNT: written to install.env" yes "$(yes_no grep -qx 'DRIVE_AUTOM
     UFW_OUT='Status: inactive'; UI_PORT='80;x' UI_BIND='0.0.0.0"'; network_scan
     eq "network: ufw inactive" off "$(field ufw)"
     eq "network: odd values are cleaned" "0.0.0.0 null" "$(field ui_bind) $(field ui_port)"
+    UI_PORT=65536; network_scan
+    eq "network: a port above 65535 is null" null "$(field ui_port)"
+    UI_PORT=99999999999999999999999; network_scan
+    eq "network: a huge port is null" null "$(field ui_port)"
+    UI_PORT=0; network_scan
+    eq "network: port 0 is null" null "$(field ui_port)"
+    UI_PORT=08080; network_scan
+    eq "network: leading zeros read as decimal" 8080 "$(field ui_port)"
     eq "network: nothing changed on the host" "" "$(grep -vE '^(systemctl is-active|firewall-cmd --state|ufw status)' "$calls")"
     exit "$fails"
 ) || fails=$((fails + $?))

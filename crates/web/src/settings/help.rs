@@ -29,7 +29,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Mutex,
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use axum::{
@@ -68,6 +68,8 @@ const FRESH_SECS: u64 = 60;
 const PAGE_WAIT: Duration = Duration::from_secs(3);
 /// How long Check again without script waits before it redirects.
 const FORM_WAIT: Duration = Duration::from_secs(15);
+/// How long Check again waits for the host helper's fresh `network.json`.
+const NETWORK_WAIT: Duration = Duration::from_secs(3);
 
 /// The topics' ids (their anchors are `help-<id>`).
 pub const TOPICS: [&str; 6] = ["remote", "sign-in", "apps", "disk", "backup", "update"];
@@ -84,15 +86,26 @@ pub(crate) struct Check {
     pub text: String,
     pub detail: Option<String>,
     pub code: Option<String>,
+    /// What the diagnostics say about it: fixed words and numbers only, never a name, an
+    /// address or a label (the text can hold the backup drive's label or an app's name).
+    pub fact: String,
 }
 
 impl Check {
-    fn new(result: CheckResult, text: impl Into<String>) -> Self {
+    /// A check with fixed words (they are its diagnostics fact too).
+    fn new(result: CheckResult, text: &'static str) -> Self {
+        Self::said(result, text.to_string(), text)
+    }
+
+    /// A check whose words are put together; `fact` says the same for the diagnostics without
+    /// names, labels or addresses.
+    fn said(result: CheckResult, text: String, fact: impl Into<String>) -> Self {
         Self {
             result,
-            text: text.into(),
+            text,
             detail: None,
             code: None,
+            fact: fact.into(),
         }
     }
 
@@ -137,8 +150,8 @@ fn title(id: &str) -> &'static str {
 pub(crate) struct Report {
     pub at: u64,
     pub topics: Vec<Topic>,
-    /// The diagnostics' fixed facts (redacted when shown).
-    pub facts: Vec<String>,
+    /// The diagnostics: the fixed facts and the log tail as of the check, redacted.
+    pub diagnostics: Vec<String>,
 }
 
 /// The last result and whether checks run now (one run at a time).
@@ -164,12 +177,21 @@ impl Cache {
 
 /// Start the checks in the background unless they run already.
 fn start(ui: &Ui) {
+    start_after(ui, None);
+}
+
+/// [`start`], first waiting (up to [`NETWORK_WAIT`]) for a `network.json` newer than `before`
+/// when `net_before` is given (Check again just asked the helper for one).
+fn start_after(ui: &Ui, net_before: Option<Option<SystemTime>>) {
     let cache = &ui.settings.help_cache();
     if cache.running.swap(true, Ordering::AcqRel) {
         return;
     }
     let ui = ui.clone();
     tokio::spawn(async move {
+        if let Some(before) = net_before {
+            wait_for_network(Path::new(network::FILE), before, NETWORK_WAIT).await;
+        }
         let report = gather(&ui).await;
         let cache = ui.settings.help_cache();
         cache.store(report);
@@ -222,10 +244,18 @@ pub(crate) async fn gather(ui: &Ui) -> Report {
         update(ui, now),
     ];
     let facts = facts(ui, &topics);
+    let names: Vec<String> = ui.auth.people().into_iter().map(|p| p.username).collect();
+    // Reading the executable (is a message fixed text?) takes a moment: off the async threads.
+    let log = tokio::task::spawn_blocking(|| {
+        let events = crate::diagnostics::log_tail().events();
+        crate::diagnostics::log_lines(&events, &crate::diagnostics::shipped)
+    })
+    .await
+    .unwrap_or_default();
     Report {
         at: now,
         topics,
-        facts,
+        diagnostics: crate::diagnostics::text(&facts, &log, &names),
     }
 }
 
@@ -236,21 +266,52 @@ fn network_report(ui: &Ui) -> Option<Network> {
         .flatten()
 }
 
-/// Ask the host helper for a fresh `network.json` (read-only on the host; it lands within a
-/// few seconds, for the next check).
-fn ask_network(ui: &Ui) {
+/// Ask the host helper for a fresh `network.json` (read-only on the host; it usually lands
+/// within a second or two). `Some(the file's time before)` when asked, `None` when there is no
+/// helper to ask.
+fn ask_network(ui: &Ui) -> Option<Option<SystemTime>> {
     let env = &ui.settings.parts().updates;
-    if !env.helper_installed() {
-        return;
+    if env.kind != HostKind::Container || !env.helper_installed() {
+        return None;
     }
+    let before = modified(Path::new(network::FILE));
     let path = env.request_dir.join(network::REQUEST);
-    if let Err(e) = std::fs::OpenOptions::new()
+    match std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(&path)
     {
-        tracing::warn!("Help: couldn't ask the host helper for the network facts: {e}");
+        Ok(_) => Some(before),
+        Err(e) => {
+            tracing::warn!(error.kind = %io_kind(&e), "Help: couldn't ask the host helper for the network facts");
+            None
+        }
+    }
+}
+
+/// An I/O error's kind as one word (`permission_denied`), for the log.
+fn io_kind(e: &std::io::Error) -> String {
+    format!("{:?}", e.kind()).to_ascii_lowercase()
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Wait until `path` is newer than `before` (written again), at most `max`; the checks then
+/// read the old file (or none) and say what they can.
+async fn wait_for_network(path: &Path, before: Option<SystemTime>, max: Duration) -> bool {
+    let until = tokio::time::Instant::now() + max;
+    loop {
+        let now = modified(path);
+        if now.is_some() && now != before {
+            return true;
+        }
+        if tokio::time::Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -456,6 +517,30 @@ async fn remote(ui: &Ui, net: Option<&Network>) -> Topic {
     }
 }
 
+/// `s` for the diagnostics when it is one short word of lowercase letters, digits, `_` and `-`
+/// (a backend's id), else `instead`.
+fn fact_word(s: &str, instead: &str) -> String {
+    let ok = (1..=32).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    if ok { s } else { instead }.to_string()
+}
+
+/// `s` for the diagnostics when it is plain words, numbers and a version (letters, digits,
+/// spaces and `.,:()'’+-`, at most 120 characters), else `instead`. Only for text Melissa puts
+/// together from fixed words and versions; never for names or labels.
+fn fact_text(s: &str, instead: &str) -> String {
+    let ok = s.chars().count() <= 120
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    ' ' | '.' | ',' | ':' | '(' | ')' | '\'' | '\u{2019}' | '+' | '-'
+                )
+        });
+    if ok { s } else { instead }.to_string()
+}
+
 /// A check's words as a sentence.
 fn sentence(text: &str) -> String {
     if text.ends_with('.') {
@@ -510,23 +595,27 @@ fn sign_in(ui: &Ui, member: Option<&str>) -> Topic {
     let mut checks: Vec<Check> = Vec::new();
     for (name, available, reason) in &in_use {
         let label = crate::feed::backend_label(name);
-        checks.push(match (available, reason) {
-            (true, _) => Check::new(CheckResult::Ok, format!("{label} is ready")),
-            (false, Some("not_logged_in")) => {
-                Check::new(CheckResult::Fail, format!("{label} needs signing in again"))
-            }
-            (false, Some("not_installed")) => {
-                Check::new(CheckResult::Fail, format!("{label} isn\u{2019}t installed"))
-            }
-            (false, _) => Check::new(CheckResult::Unknown, format!("{label} isn\u{2019}t ready")),
-        });
+        let id = fact_word(name, "a provider");
+        let (result, rest) = match (available, reason) {
+            (true, _) => (CheckResult::Ok, "is ready"),
+            (false, Some("not_logged_in")) => (CheckResult::Fail, "needs signing in again"),
+            (false, Some("not_installed")) => (CheckResult::Fail, "isn\u{2019}t installed"),
+            (false, _) => (CheckResult::Unknown, "isn\u{2019}t ready"),
+        };
+        checks.push(Check::said(
+            result,
+            format!("{label} {rest}"),
+            format!("{id} {rest}"),
+        ));
     }
     for b in out.keys() {
         if !in_use.iter().any(|(n, _, _)| n == b) {
             let label = crate::feed::backend_label(b);
-            checks.push(Check::new(
+            let id = fact_word(b, "a provider");
+            checks.push(Check::said(
                 CheckResult::Fail,
                 format!("{label} needs signing in again"),
+                format!("{id} needs signing in again"),
             ));
         }
     }
@@ -615,29 +704,31 @@ async fn apps(ui: &Ui, member: Option<&str>) -> Topic {
             let ready = mine.iter().filter(|a| a.phase == "ready").count();
             for a in mine.iter().filter(|a| a.phase != "ready") {
                 let name = a.display_name();
-                checks.push(match a.phase.as_str() {
-                    "failing" => {
-                        Check::new(CheckResult::Fail, format!("{name} keeps failing to start"))
-                    }
-                    "starting" => Check::new(CheckResult::Info, format!("{name} is starting")),
-                    "stopped" | "stopping" => {
-                        Check::new(CheckResult::Info, format!("{name} is stopped"))
-                    }
-                    _ => Check::new(CheckResult::Unknown, format!("{name}: state unknown")),
-                });
+                // The diagnostics name no app (an app's name can be the owner's own words).
+                let (result, rest) = match a.phase.as_str() {
+                    "failing" => (CheckResult::Fail, " keeps failing to start"),
+                    "starting" => (CheckResult::Info, " is starting"),
+                    "stopped" | "stopping" => (CheckResult::Info, " is stopped"),
+                    _ => (CheckResult::Unknown, ": state unknown"),
+                };
+                checks.push(Check::said(
+                    result,
+                    format!("{name}{rest}"),
+                    format!("an app{rest}"),
+                ));
             }
             match (ready, checks.is_empty()) {
                 (0, _) => {}
                 (1, true) => checks.push(Check::new(CheckResult::Ok, "The app is running")),
-                (n, true) => checks.push(Check::new(
-                    CheckResult::Ok,
-                    format!("All {n} apps are running"),
-                )),
+                (n, true) => {
+                    let t = format!("All {n} apps are running");
+                    checks.push(Check::said(CheckResult::Ok, t.clone(), t));
+                }
                 (1, false) => checks.push(Check::new(CheckResult::Ok, "1 other app is running")),
-                (n, false) => checks.push(Check::new(
-                    CheckResult::Ok,
-                    format!("{n} other apps are running"),
-                )),
+                (n, false) => {
+                    let t = format!("{n} other apps are running");
+                    checks.push(Check::said(CheckResult::Ok, t.clone(), t));
+                }
             }
             let failing: Vec<_> = mine.iter().filter(|a| a.phase == "failing").collect();
             let running: Vec<String> = mine
@@ -739,7 +830,10 @@ fn disk(ui: &Ui) -> Topic {
             (
                 state,
                 format!("{words}{more}"),
-                vec![Check::new(result, words.trim_end_matches('.'))],
+                vec![{
+                    let t = words.trim_end_matches('.').to_string();
+                    Check::said(result, t.clone(), t)
+                }],
             )
         }
         None => (
@@ -789,19 +883,25 @@ fn backup(ui: &Ui, now: u64) -> Topic {
                 .as_ref()
                 .map(|d| d.name())
                 .unwrap_or_else(|| "The backup drive".into());
+            // The diagnostics never carry the drive's label.
             if b.waiting_for_drive || drive.as_ref().is_some_and(|d| !d.connected) {
-                checks.push(Check::new(
+                checks.push(Check::said(
                     CheckResult::Fail,
                     format!("{name} isn\u{2019}t connected"),
+                    "the backup drive isn\u{2019}t connected",
                 ));
             } else {
-                checks.push(Check::new(CheckResult::Ok, format!("{name} is connected")));
+                checks.push(Check::said(
+                    CheckResult::Ok,
+                    format!("{name} is connected"),
+                    "the backup drive is connected",
+                ));
             }
             match b.last_ok {
-                Some(t) => checks.push(Check::new(
-                    CheckResult::Ok,
-                    format!("Last backup {}", days_ago(now, t)),
-                )),
+                Some(t) => {
+                    let t = format!("Last backup {}", days_ago(now, t));
+                    checks.push(Check::said(CheckResult::Ok, t.clone(), t));
+                }
                 None => checks.push(Check::new(CheckResult::Info, "No backup yet")),
             }
             if b.last_run.as_ref().is_some_and(|r| !r.ok) {
@@ -855,16 +955,26 @@ fn update(ui: &Ui, now: u64) -> Topic {
     let version = ui.settings.parts().release.version.clone();
     let state = ui.settings.update_state();
     let items = attention::update_items(&state);
-    let mut checks = vec![Check::new(CheckResult::Ok, format!("{version} is running"))];
+    let running = format!("{version} is running");
+    let mut checks = vec![Check::said(
+        CheckResult::Ok,
+        running.clone(),
+        fact_text(&running, "this version is running"),
+    )];
     let just = state.status.as_ref().and_then(|s| s.just_updated.as_ref());
     if let Some(j) = just {
-        checks.push(Check::new(
-            CheckResult::Ok,
-            format!("The last update went fine {}", days_ago(now, j.at)),
-        ));
+        let t = format!("The last update went fine {}", days_ago(now, j.at));
+        checks.push(Check::said(CheckResult::Ok, t.clone(), t));
     }
     for i in &items {
-        checks.push(Check::new(CheckResult::Fail, i.title.clone()).detail(i.body.clone()));
+        checks.push(
+            Check::said(
+                CheckResult::Fail,
+                i.title.clone(),
+                fact_text(&i.title, "an update problem"),
+            )
+            .detail(i.body.clone()),
+        );
     }
     let (topic_state, summary) = match items.iter().max_by_key(|i| i.severity) {
         Some(i) => (
@@ -935,13 +1045,16 @@ fn facts(ui: &Ui, topics: &[Topic]) -> Vec<String> {
     if !host.is_empty() {
         out.push(host.join(" · "));
     }
+    out.extend(topic_facts(topics));
+    out
+}
+
+/// Each topic's state and its checks' facts; never the summaries or the checks' words, which
+/// can hold the backup drive's label, app names or the tailnet address.
+fn topic_facts(topics: &[Topic]) -> Vec<String> {
+    let mut out = Vec::new();
     for t in topics {
-        out.push(format!(
-            "{}: {} · {}",
-            t.title,
-            state_word(t.state),
-            t.summary
-        ));
+        out.push(format!("{}: {}", t.title, state_word(t.state)));
         for c in &t.checks {
             let mark = match c.result {
                 CheckResult::Ok => "ok",
@@ -949,7 +1062,7 @@ fn facts(ui: &Ui, topics: &[Topic]) -> Vec<String> {
                 CheckResult::Unknown => "couldn't tell",
                 CheckResult::Info => "info",
             };
-            out.push(format!("  {mark}: {}", c.text));
+            out.push(format!("  {mark}: {}", c.fact));
         }
     }
     out
@@ -993,16 +1106,6 @@ fn memory() -> Option<(u64, u64)> {
     let total = kib("MemTotal:")?;
     let available = kib("MemAvailable:")?;
     Some((total.saturating_sub(available), total))
-}
-
-/// The redacted diagnostics text for `report` (facts and the log tail).
-fn diagnostics(ui: &Ui, report: &Report) -> Vec<String> {
-    let names: Vec<String> = ui.auth.people().into_iter().map(|p| p.username).collect();
-    crate::diagnostics::text(
-        &report.facts,
-        &crate::diagnostics::log_tail().lines(),
-        &names,
-    )
 }
 
 // --- The page ---------------------------------------------------------------------------------
@@ -1059,7 +1162,7 @@ fn owner_name(ui: &Ui) -> String {
 }
 
 /// The view: the topics (or the checking state) and, for the owner, the diagnostics.
-fn view(ui: &Ui, report: Option<&Report>, topic: Option<&str>) -> pages::HelpView {
+fn view(report: Option<&Report>, topic: Option<&str>) -> pages::HelpView {
     let checked = report
         .map(|r| match now_secs().saturating_sub(r.at) {
             0..60 => "Checked just now".to_string(),
@@ -1071,7 +1174,7 @@ fn view(ui: &Ui, report: Option<&Report>, topic: Option<&str>) -> pages::HelpVie
         checking: report.is_none(),
         checked,
         open: topic.filter(|t| TOPICS.contains(t)).map(str::to_string),
-        diagnostics: report.map(|r| diagnostics(ui, r)),
+        diagnostics: report.map(|r| r.diagnostics.clone()),
         member_note: None,
     }
 }
@@ -1129,7 +1232,7 @@ pub(super) async fn page(State(ui): State<Ui>, Query(q): Query<HelpQuery>) -> Re
         Some(p) => member_view(&ui, &p.id).await,
         None => {
             let report = fresh_or_start(&ui, PAGE_WAIT).await;
-            view(&ui, report.as_ref(), q.topic.as_deref())
+            view(report.as_ref(), q.topic.as_deref())
         }
     };
     ui.framed(|f| pages::help_page(f, &v)).await.into_response()
@@ -1146,7 +1249,7 @@ pub(super) async fn region(State(ui): State<Ui>, Query(q): Query<HelpQuery>) -> 
     if report.is_none() && !cache.running() {
         start(&ui);
     }
-    pages::help_region(&view(&ui, report.as_ref(), q.topic.as_deref())).into_response()
+    pages::help_region(&view(report.as_ref(), q.topic.as_deref())).into_response()
 }
 
 /// `POST /ui/settings/help/check`: Check again.
@@ -1154,10 +1257,10 @@ pub(super) async fn check(State(ui): State<Ui>, headers: HeaderMap) -> Response 
     if !is_owner() {
         return Redirect::to(HELP_URL).into_response();
     }
-    ask_network(&ui);
-    start(&ui);
+    let net_before = ask_network(&ui);
+    start_after(&ui, net_before);
     if is_htmx(&headers) {
-        return pages::help_region(&view(&ui, None, None)).into_response();
+        return pages::help_region(&view(None, None)).into_response();
     }
     wait(&ui, FORM_WAIT).await;
     Redirect::to(HELP_URL).into_response()
@@ -1202,5 +1305,74 @@ mod tests {
     fn sentences_end_once() {
         assert_eq!(sentence("Tailscale is off"), "Tailscale is off.");
         assert_eq!(sentence("Done."), "Done.");
+    }
+
+    #[test]
+    fn the_facts_carry_no_labels_names_or_addresses() {
+        let topic = Topic {
+            id: "backup",
+            title: title("backup"),
+            summary: "Alex\u{2019}s Passport is connected. Open https://box.example-tailnet.ts.net"
+                .into(),
+            state: TopicState::Problem,
+            checks: vec![
+                Check::said(
+                    CheckResult::Fail,
+                    "Alex\u{2019}s Passport isn\u{2019}t connected".into(),
+                    "the backup drive isn\u{2019}t connected",
+                ),
+                Check::new(CheckResult::Ok, "Tailscale is connected")
+                    .code("https://box.example-tailnet.ts.net"),
+            ],
+            command: Some(("Run this:".into(), "sudo tailscale serve --bg".into())),
+            action: Some(("Open Backups".into(), BACKUPS_URL.into())),
+        };
+        let out = topic_facts(&[topic]).join("\n");
+        assert_eq!(
+            out,
+            "The backup drive isn\u{2019}t found: problem\n  \
+             problem: the backup drive isn\u{2019}t connected\n  ok: Tailscale is connected"
+        );
+    }
+
+    #[test]
+    fn fact_words_keep_only_plain_text() {
+        assert_eq!(fact_word("claude-session", "a provider"), "claude-session");
+        for bad in ["Alex", "my provider", "x@y", ""] {
+            assert_eq!(fact_word(bad, "a provider"), "a provider", "{bad}");
+        }
+        assert_eq!(
+            fact_text("0.0.2-edge.3 is running", "x"),
+            "0.0.2-edge.3 is running"
+        );
+        for bad in ["Rolled back on nas.lan/x", "mail a@b.example", "\u{1b}[1m"] {
+            assert_eq!(fact_text(bad, "x"), "x", "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn check_again_waits_for_a_fresh_network_file() {
+        let dir = std::env::temp_dir().join(format!("melissa-help-net-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("network.json");
+        // No file yet: it lands after a moment, and the wait ends then.
+        let before = modified(&file);
+        let writer = {
+            let file = file.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                std::fs::write(&file, "{}").unwrap();
+            })
+        };
+        let started = std::time::Instant::now();
+        assert!(wait_for_network(&file, before, Duration::from_secs(3)).await);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        writer.await.unwrap();
+        // The helper doesn't answer: the wait gives up after `max`.
+        let before = modified(&file);
+        let started = std::time::Instant::now();
+        assert!(!wait_for_network(&file, before, Duration::from_millis(300)).await);
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

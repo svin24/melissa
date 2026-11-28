@@ -728,11 +728,11 @@ Kept separate from the container-first text above on purpose (two tracks, two au
   `/settings/help?topic=<id>#help-<id>` (`melissa_web::help_topic_href`). Host commands (firewalld's
   StrictForwardPorts, the host's own `tailscale serve`) show with Copy, under the `tailscale serve` exception.
   The firewall comes from the host helper's read-only `network.json` (request `network-check`, also written at
-  every container start); without it the page says it couldn't tell. Copy diagnostics (owner only): fixed
-  facts plus Melissa's last 200 log lines (kept in memory only), every line redacted
-  (`crates/web/src/diagnostics.rs`: secrets by field, prefix and long random runs, links, email and IP
-  addresses, `*.ts.net` names, file names, people's names, chat fields), shown in full under "Show what's
-  copied" before it can leave. Members see three topics (opening Melissa, their agents, their apps) without
+  every container start); Check again asks for a fresh one and waits up to 3 s for it. Without it the page
+  says it couldn't tell. Copy diagnostics (owner only): fixed facts (no names, addresses, host names or
+  the backup drive's label) plus Melissa's last 200 warnings and errors (kept in memory only), recorded
+  field by field through an allowlist and then redacted again (`crates/web/src/diagnostics.rs`; Q117f),
+  shown in full under "Show what's copied" before it can leave. Members see three topics (opening Melissa, their agents, their apps) without
   checks, commands or diagnostics. Open items: Q117.
 
 ## 6b. Clients (later)
@@ -1951,6 +1951,11 @@ Roadmap (rough, phases may overlap):
     podman's ports isn't worked out). (c) Members' "Ask <owner>" action (a request to the owner) isn't built:
     their remote topic says to ask, with no button. (d) No Needs attention item links to Help yet (each keeps
     its one action); `help_topic_href` is there for when one should. (e) "Open Backups" goes to
-    `/settings/backups`, not built yet (Q115a). (f) Diagnostics redaction catches accidents in log lines,
-    not a determined writer (see `diagnostics.rs`); should the log tail keep only WARN and above?
-    (g) The member's note uses the owner's username, so it can start in lower case.
+    `/settings/backups`, not built yet (Q115a). (f) Decided after review (2026-11-28): the log part is an
+    allowlist, not a filter. Only WARN and ERROR, built from the event's fields (a tracing layer), never
+    its text; field values only for safe kinds (status, count, elapsed, port, state, ...) and only numbers,
+    durations or one short lower-case word; the message only for Melissa's own events whose text ships in
+    the executable as it is (fixed text from the code; checked with one pass over the binary). The
+    redactor stays as a second pass, and lines are cut at a word's end after it. A bare `code` field is
+    never kept (sign-in and setup codes). Messages with something filled in show as `[message left out]`;
+    moving the detail into allowed fields is a per-call-site follow-up. (g) The member's note uses the owner's username, so it can start in lower case.

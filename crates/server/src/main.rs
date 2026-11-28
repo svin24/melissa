@@ -298,18 +298,18 @@ async fn main() -> anyhow::Result<()> {
         Command::Serve { demo: false } | Command::Tool { .. } => "info",
         _ => "warn",
     };
-    // Also kept in memory (the last 200 lines, nowhere else) for Settings → Help's diagnostics,
-    // which redact them before showing or copying.
-    let tail = melissa_web::diagnostics::log_tail();
-    tracing_subscriber::fmt()
-        .with_writer(tracing_subscriber::fmt::writer::MakeWriterExt::and(
-            std::io::stderr,
-            move || tail.writer(),
-        ))
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level)),
-        )
-        .init();
+    // Warnings and errors are also kept in memory (the last 200, nowhere else) for Settings →
+    // Help's diagnostics, field by field: only allowed fields and fixed messages are copied.
+    {
+        use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+        tracing_subscriber::registry()
+            .with(
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level)),
+            )
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .with(melissa_web::diagnostics::log_tail().layer())
+            .init();
+    }
 
     let dirs = Dirs::from_env()?;
     // Only the daemon (and an offline tool run, which opens the same state) migrates: client

@@ -14,10 +14,18 @@ async fn get_as(app: &Router, s: &NewSession, uri: &str) -> (StatusCode, String)
 #[tokio::test]
 async fn the_owner_sees_six_topics_and_the_diagnostics() {
     let t = TestBox::new();
-    // A log line with things that must never be copied.
-    crate::diagnostics::log_tail().push(
-        b"WARN sign-in for ana from 203.0.113.5 password=hunter2 https://login.example.com/x\n",
-    );
+    // A warning with things that must never be copied (its message ships in the test binary,
+    // so only the second pass stands between it and the copy).
+    crate::diagnostics::log_tail().push(crate::diagnostics::Captured {
+        at: 1,
+        level: tracing::Level::WARN,
+        target: "melissa_web::auth",
+        message: Some(
+            "sign-in for ana from 203.0.113.5 password=hunter2 https://login.example.com/x".into(),
+        ),
+        fields: vec![("user", None), ("status", Some("401".into()))],
+        more_fields: 0,
+    });
     let (status, page) = get_as(&t.app, &t.owner, "/settings/help").await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("<h1 class=\"settings-here\" tabindex=\"-1\">Help</h1>"));
@@ -43,6 +51,12 @@ async fn the_owner_sees_six_topics_and_the_diagnostics() {
     }
     assert!(
         diag.contains("[person]") && diag.contains("[address]"),
+        "{diag}"
+    );
+    assert!(
+        diag.contains(
+            "WARN melissa_web::auth: sign-in for [person] from [address] password=[left out]"
+        ) && diag.contains("user=[left out] status=401"),
         "{diag}"
     );
 }
