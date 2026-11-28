@@ -2776,6 +2776,16 @@ svg.icon.stopped {
   font-size: var(--font-size-sm);
 }
 
+/* A member's request: what the call really runs, under the assistant's description. */
+.approval-input {
+  color: var(--color-text-default);
+  font-size: var(--font-size-sm);
+}
+
+.approval-input code {
+  overflow-wrap: anywhere;
+}
+
 /* "NETWORK ACCESS · TCP 25565": the owner's design asks for the small capitals here. */
 .approval-tag {
   display: flex;

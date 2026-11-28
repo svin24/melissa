@@ -936,9 +936,15 @@ impl crate::ui::Ui {
             .map_or_else(|| "A member".to_string(), |p| p.username);
         let a = crate::feed::approval_words(c.id, &c.tool, &c.reason, Some(&c.args), self);
         let title = format!("{who} asks: {}", a.title);
+        // The call itself, not only the assistant's words for it (2026-11-28 review).
+        let body = match &a.input {
+            Some(Some(input)) => format!("Runs: {input}. Allow or decline it in Needs attention."),
+            Some(None) => "No exact input given. Allow or decline it in Needs attention.".into(),
+            None => "Allow or decline it in Needs attention.".into(),
+        };
         let notice = melissa_push::Notice::new(
             &title,
-            "Allow or decline it in Needs attention.",
+            &body,
             crate::components::ATTENTION_URL,
             format!("request-{}", c.id),
         );
@@ -1055,6 +1061,8 @@ async fn page(axum::extract::State(ui): axum::extract::State<crate::ui::Ui>) -> 
         icon: Option<(String, String)>,
         /// A member's request: answered here (its id), with no way into their chat.
         request: Option<u64>,
+        /// What a member's request really runs ([`crate::feed::Approval::input`]).
+        input: Option<Option<String>>,
     }
     let secs = |t: std::time::SystemTime| {
         t.duration_since(std::time::UNIX_EPOCH)
@@ -1077,16 +1085,22 @@ async fn page(axum::extract::State(ui): axum::extract::State<crate::ui::Ui>) -> 
                     .person(member)
                     .map_or_else(|| "A member".to_string(), |p| p.username);
                 let at = c.asked.map_or(now, secs);
+                // The assistant's words are labelled as its; the call itself goes under.
+                let said = if a.agent_words {
+                    format!("The assistant's description: {}", a.consequence)
+                } else {
+                    a.consequence.clone()
+                };
                 return Waiting {
                     title: format!("{who} asks: {}", a.title),
                     sub: format!(
-                        "Asked by {who} (member) in their chat with Melissa, {}. {}",
+                        "Asked by {who} (member) in their chat with Melissa, {}. {said}",
                         ago_words(now, at),
-                        a.consequence
                     ),
                     href: String::new(),
                     icon: None,
                     request: Some(c.id),
+                    input: a.input.take(),
                 };
             }
             let asked = secs(c.created);
@@ -1115,6 +1129,7 @@ async fn page(axum::extract::State(ui): axum::extract::State<crate::ui::Ui>) -> 
                 href,
                 icon,
                 request: None,
+                input: None,
             }
         })
         .collect();
@@ -1129,6 +1144,7 @@ async fn page(axum::extract::State(ui): axum::extract::State<crate::ui::Ui>) -> 
             sub: &w.sub,
             href: &w.href,
             request: w.request,
+            input: w.input.as_ref().map(Option::as_deref),
         })
         .collect();
     let when: Vec<String> = resolved

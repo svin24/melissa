@@ -25,9 +25,19 @@ pub trait PeoplePolicy: Send + Sync {
     /// `person` may open app `app` (an app nobody limited: everyone may).
     fn may_open(&self, person: &str, app: &str) -> bool;
     /// A new app was installed for `person` (None: nobody asked for it). A new app starts as
-    /// "Only" the person who asked for it; an app that already has a setting keeps it.
+    /// "Only" the person who asked for it (Everyone when nobody did); a setting left behind
+    /// by an earlier app of that name is replaced.
     fn app_created(&self, app: &str, person: Option<&str>);
+    /// `app` was removed: its setting goes too.
+    fn app_removed(&self, app: &str);
+    /// The member agent `agent` works for: a member's own chat, or a helper made for a
+    /// member. None: it works for the owner or an admin (or for nobody in particular).
+    /// Whoever talks to it, and also outside any turn, it acts within that member's reach.
+    fn member_of_agent(&self, agent: &str) -> Option<String>;
 }
+
+/// Tools that remove an app (its "Who can open it" setting is removed with it).
+pub const REMOVES_APP: &[&str] = &["uninstall_app"];
 
 /// Tools a member's turn never has: they reach other people's chats and helpers (the lead
 /// agent, other agents, schedules that run later), open the whole device to the network, run

@@ -294,6 +294,39 @@ async fn streams_end_when_the_session_or_role_goes() {
     assert!(!seen.contains("for managers"), "{seen}");
 }
 
+/// Whoever answers a member's request sees what it really runs, apart from the assistant's
+/// words for it (2026-11-28 review: the confused deputy).
+#[tokio::test]
+async fn a_members_request_shows_the_command_it_runs() {
+    let b = TestBox::new();
+    let bob = b.member.view.person.id.clone();
+    let (c, _rx) = b.lead.confirmations().request_member(
+        7,
+        "agent:execute",
+        &serde_json::json!({
+            "title": "Tidy up old images",
+            "input": {"command": "rm -rf /var/lib/melissa"}
+        }),
+        "destructive action",
+        &bob,
+    );
+    b.lead.confirmations().set_asked(c.id, &bob, true).unwrap();
+    let req = as_(&b.owner, "GET", "/attention")
+        .body(Body::empty())
+        .unwrap();
+    let (_, _, page) = send(&b.app, req).await;
+    assert!(page.contains("bob asks: Run a command?"), "{page}");
+    assert!(
+        page.contains("The assistant&#39;s description: Tidy up old images")
+            || page.contains("The assistant's description: Tidy up old images"),
+        "{page}"
+    );
+    assert!(
+        page.contains("<code>rm -rf /var/lib/melissa</code>"),
+        "{page}"
+    );
+}
+
 /// Roles: the owner and admins give them, the password is asked again (People is
 /// sensitive), and the owner's never changes.
 #[tokio::test]

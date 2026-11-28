@@ -754,6 +754,12 @@ pub struct PermissionCard<'a> {
     /// names, and when the member asked ("10:42"; None: not yet). The card has no Allow:
     /// "Ask for approval" and "Not now", then "Waiting" and Withdraw.
     pub ask: Option<(&'a str, Option<&'a str>)>,
+    /// On a member's request to run an agent's own tool: what the call really runs (the
+    /// command or URL, monospace), Some(None) when it gave none; the consequence is then
+    /// labelled as the assistant's description (2026-11-28 review). None: not shown.
+    pub input: Option<Option<&'a str>>,
+    /// The consequence is the assistant's own words (labelled when `input` shows).
+    pub agent_words: bool,
 }
 
 /// The card: a warning mark and the question, what happens and why Melissa asks, the tag line,
@@ -773,7 +779,19 @@ pub fn permission_card(c: &PermissionCard<'_>) -> Markup {
                 (glyph(Glyph::Warn))
                 h3 #{ "ap-" (c.id) } { (c.title) }
             }
-            p.consequence { (c.consequence) }
+            @if let Some(input) = c.input {
+                // What the assistant said it does, then what the call really runs.
+                p.consequence {
+                    @if c.agent_words { span.quote-label { "The assistant's description: " } }
+                    (c.consequence)
+                }
+                @match input {
+                    Some(text) => p.approval-input { span.quote-label { "Runs: " } code { (text) } },
+                    None => p.approval-input { "The assistant didn't give the exact input." },
+                }
+            } @else {
+                p.consequence { (c.consequence) }
+            }
             @if !c.network.is_empty() { (super::network_box(c.network)) }
             @if let Some(q) = c.quote {
                 // A 2px rule, then "You asked:" (muted) and the owner's words, two lines at most.

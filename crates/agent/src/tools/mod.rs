@@ -391,13 +391,16 @@ impl ToolRegistry {
         // What the call does, it does for the person whose message started the turn: an app
         // it installs records them, a helper it hands a job to works for them too.
         // A member's turn acts within what that member may do ([`crate::people`]).
-        let member = ctx.person.as_ref().and_then(|p| {
-            let policy = self.people.get()?;
-            (!policy.manages(p)).then(|| crate::people::Member {
-                person: p.clone(),
-                policy: policy.clone(),
-            })
-        });
+        // An agent that works for a member (their own chat, a helper made for them) acts
+        // within that member's reach whoever talks to it, and also outside any turn.
+        let member = self
+            .member_for(ctx.person.as_deref(), &ctx.scope)
+            .and_then(|person| {
+                Some(crate::people::Member {
+                    person,
+                    policy: self.people.get()?.clone(),
+                })
+            });
         match (ctx.person.clone(), member) {
             (Some(person), Some(member)) => {
                 let call = crate::people::MEMBER.scope(member, self.call_as(task, ctx, name, args));
@@ -408,8 +411,27 @@ impl ToolRegistry {
                     .scope(person, self.call_as(task, ctx, name, args))
                     .await
             }
-            (None, _) => self.call_as(task, ctx, name, args).await,
+            (None, Some(member)) => {
+                crate::people::MEMBER
+                    .scope(member, self.call_as(task, ctx, name, args))
+                    .await
+            }
+            (None, None) => self.call_as(task, ctx, name, args).await,
         }
+    }
+
+    /// The member a call acts for, if any: the member the agent works for (`scope`), else
+    /// the person whose message started the turn when they are a member. None without a
+    /// policy ([`ToolRegistry::set_people`]).
+    pub fn member_for(&self, person: Option<&str>, scope: &Scope) -> Option<String> {
+        let policy = self.people.get()?;
+        if let Scope::Agent { id } = scope {
+            if let Some(m) = policy.member_of_agent(id) {
+                return Some(m);
+            }
+        }
+        let p = person?;
+        (!policy.manages(p)).then(|| p.to_string())
     }
 
     async fn call_as(
@@ -603,18 +625,31 @@ impl ToolRegistry {
             );
         }
 
+        // Does this call make a new app (not install over one that exists)? Asked before the
+        // call: afterwards it exists either way.
+        let creates = tool
+            .target()
+            .is_some_and(|t| t.kind == ResourceKind::Workspace && t.access == Access::Create);
+        let new_app = match (&app, creates, self.people.get()) {
+            (Some(a), true, Some(_)) => {
+                matches!(self.owner_of(ResourceKind::Workspace, a).await, Ok(None))
+            }
+            _ => false,
+        };
         let audited = args.clone();
         let result = tool.call_in(task, ctx, args).await;
         if spec.labels.reads_untrusted && result.is_ok() {
             ctx.tainted = true;
         }
-        // A new app starts as "Only" the person who asked for it.
-        let created = tool
-            .target()
-            .is_some_and(|t| t.kind == ResourceKind::Workspace && t.access == Access::Create);
-        if let (true, Ok(_), Some(app), Some(policy)) = (created, &result, &app, self.people.get())
-        {
-            policy.app_created(app, crate::audit::requester().as_deref());
+        if let (Ok(_), Some(app), Some(policy)) = (&result, &app, self.people.get()) {
+            if new_app {
+                // A new app starts as "Only" the person who asked for it (replacing whatever
+                // an earlier app of that name left behind).
+                policy.app_created(app, crate::audit::requester().as_deref());
+            } else if crate::people::REMOVES_APP.contains(&name) {
+                // Gone: who could open it goes with it.
+                policy.app_removed(app);
+            }
         }
         let mut outcome = match &result {
             Ok(_) => "ok".to_string(),
@@ -714,6 +749,7 @@ impl ToolRegistry {
     pub async fn confirm_for(
         &self,
         person: Option<&str>,
+        scope: &Scope,
         task: TaskId,
         rule: Option<RuleOffer>,
         name: &str,
@@ -721,7 +757,7 @@ impl ToolRegistry {
         reason: &str,
         wait: Option<Duration>,
     ) -> Result<(), ToolError> {
-        match self.member_of(person) {
+        match self.member_for(person, scope) {
             Some(m) => {
                 self.ask(
                     task,
@@ -740,13 +776,6 @@ impl ToolRegistry {
                     .await
             }
         }
-    }
-
-    /// `person` is a member (not the owner or an admin), by the policy set with
-    /// [`ToolRegistry::set_people`]; None without one.
-    pub fn member_of(&self, person: Option<&str>) -> Option<String> {
-        let (p, policy) = (person?, self.people.get()?);
-        (!policy.manages(p)).then(|| p.to_string())
     }
 
     /// [`ToolRegistry::confirm`], waiting `wait` instead of the confirmation timeout when

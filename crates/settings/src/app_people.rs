@@ -145,21 +145,30 @@ impl AppPeople {
         })
     }
 
-    /// A new app was installed for `person`: Only them, unless it already has a setting.
-    /// Nobody asked (None): it keeps whatever it has (Everyone without one).
+    /// A new app was installed for `person`: Only them. Nobody asked (None): Everyone (no
+    /// setting). Either way a setting an earlier app of the same name left behind is replaced:
+    /// it was about another app.
     pub fn created(&self, app: &str, person: Option<&str>) -> Result<(), AppPeopleError> {
-        let Some(person) = person else {
-            return Ok(());
-        };
-        if lock(&self.inner.file).apps.contains_key(app) {
+        match person {
+            Some(person) => self.set(
+                app,
+                WhoOpens::Only {
+                    person: person.to_string(),
+                },
+            ),
+            None => self.removed(app),
+        }
+    }
+
+    /// `app` was removed: its setting goes with it (Everyone again, should an app of that
+    /// name come back without anyone asking for it).
+    pub fn removed(&self, app: &str) -> Result<(), AppPeopleError> {
+        if !lock(&self.inner.file).apps.contains_key(app) {
             return Ok(());
         }
-        self.set(
-            app,
-            WhoOpens::Only {
-                person: person.to_string(),
-            },
-        )
+        self.change(|f| {
+            f.apps.remove(app);
+        })
     }
 
     /// `person` was removed: they leave every Chosen list, and what was Only theirs becomes
@@ -214,11 +223,18 @@ mod tests {
         let s = AppPeople::open(&path);
         assert_eq!(s.get("nextcloud"), WhoOpens::Everyone);
         assert!(s.lets("p-sam", "nextcloud"));
-        s.created("minecraft", Some("p-sam")).unwrap();
+        // A stale setting (an earlier "minecraft", for kim) is replaced by the new app's.
         s.created("minecraft", Some("p-kim")).unwrap();
+        s.created("minecraft", Some("p-sam")).unwrap();
         assert!(s.lets("p-sam", "minecraft") && !s.lets("p-kim", "minecraft"));
+        s.created("nobodys", Some("p-kim")).unwrap();
         s.created("nobodys", None).unwrap();
         assert_eq!(s.get("nobodys"), WhoOpens::Everyone);
+        // Removed: the setting goes with the app.
+        s.set("gone", WhoOpens::Chosen { people: vec![] }).unwrap();
+        s.removed("gone").unwrap();
+        assert_eq!(s.get("gone"), WhoOpens::Everyone);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("\"gone\""));
         s.set(
             "photos",
             WhoOpens::Chosen {

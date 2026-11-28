@@ -206,6 +206,7 @@ impl PolicyPermissions {
                     .registry
                     .confirm_for(
                         ctx.person.as_deref(),
+                        &ctx.scope,
                         self.ctx.task,
                         rule,
                         &name,

@@ -14,11 +14,14 @@ use crate::people::PeoplePolicy;
 use crate::test_support::TestTool;
 
 const ADA: &str = "d-0a1b2c3d.a1";
+/// A helper made for the member `p-sam`.
+const SAMS: &str = "d-0a1b2c3d.a2";
 
 /// `p-owner` and `p-admin` manage; `p-sam` is a member who may open `nextcloud` only.
 #[derive(Default)]
 struct Policy {
     created: Mutex<Vec<(String, Option<String>)>>,
+    removed: Mutex<Vec<String>>,
 }
 
 impl PeoplePolicy for Policy {
@@ -33,6 +36,12 @@ impl PeoplePolicy for Policy {
             .lock()
             .unwrap()
             .push((app.into(), person.map(str::to_string)));
+    }
+    fn app_removed(&self, app: &str) {
+        self.removed.lock().unwrap().push(app.into());
+    }
+    fn member_of_agent(&self, agent: &str) -> Option<String> {
+        (agent == SAMS).then(|| "p-sam".to_string())
     }
 }
 
@@ -68,6 +77,7 @@ fn registry() -> (ToolRegistry, Arc<Policy>) {
             app_tool("app_status", Effect::None, Access::Read),
             app_tool("start_app", Effect::Reversible, Access::Change),
             app_tool("deploy_app", Effect::Deploy, Access::Create),
+            app_tool("uninstall_app", Effect::Destructive, Access::Change),
             TestTool::new("ask_lead").reply(|_| json!("ok")).arc(),
         ],
         None,
@@ -141,6 +151,53 @@ async fn a_members_turn_has_no_reach_beyond_their_apps() {
     assert!(reg.call(3, &mut owner, "ask_lead", json!({})).await.is_ok());
 }
 
+/// A helper made for a member acts within that member's reach also outside any turn (an MCP
+/// call with nobody's message behind it), and no standing permission answers its changes.
+#[tokio::test]
+async fn a_members_helper_is_limited_outside_a_turn_too() {
+    let (reg, _) = registry();
+    reg.set_bypass(true).unwrap();
+    let ctx = || TaskContext {
+        scope: Scope::Agent { id: SAMS.into() },
+        person: None,
+        attended: true,
+        preapproved: BTreeSet::from(["start_app".to_string()]),
+        ..TaskContext::default()
+    };
+    assert!(matches!(
+        reg.call(3, &mut ctx(), "ask_lead", json!({})).await,
+        Err(ToolError::UnknownTool(_))
+    ));
+    assert!(matches!(
+        reg.call(3, &mut ctx(), "app_status", json!({"app": "minecraft"}))
+            .await,
+        Err(ToolError::Refused(_))
+    ));
+    let call = {
+        let reg = reg.clone();
+        tokio::spawn(async move {
+            reg.call(3, &mut ctx(), "start_app", json!({"app": "nextcloud"}))
+                .await
+        })
+    };
+    let c = pending(&reg).await;
+    assert_eq!(c.member.as_deref(), Some("p-sam"));
+    assert!(c.user_only && c.rule.is_none(), "{c:?}");
+    assert!(
+        reg.set_bypass(true).unwrap().is_empty(),
+        "the bypass skips it"
+    );
+    reg.confirmations().resolve(c.id, Verdict::Denied);
+    assert!(call.await.unwrap().is_err());
+    // The same agent's own permission prompts (its sandbox) are a member's request too.
+    assert_eq!(
+        reg.member_for(None, &Scope::Agent { id: SAMS.into() })
+            .as_deref(),
+        Some("p-sam")
+    );
+    assert_eq!(reg.member_for(None, &Scope::Agent { id: ADA.into() }), None);
+}
+
 /// Every change in a member's turn waits for an owner's or admin's own yes: never a rule, the
 /// bypass or pre-approval; the member asks for it and may take the ask back.
 #[tokio::test]
@@ -195,4 +252,25 @@ async fn a_new_app_starts_as_only_the_person_who_asked() {
             ("other".to_string(), Some("p-owner".to_string()))
         ]
     );
+}
+
+/// Installing over an app that exists keeps its "Who can open it"; uninstalling removes it.
+#[tokio::test]
+async fn only_a_new_app_gets_a_setting_and_an_uninstall_removes_it() {
+    let (reg, policy) = registry();
+    let over = spawn(&reg, "p-owner", "deploy_app", json!({"app": "nextcloud"}));
+    let c = pending(&reg).await;
+    reg.confirmations().resolve(c.id, Verdict::Approved);
+    over.await.unwrap().unwrap();
+    assert!(policy.created.lock().unwrap().is_empty());
+    let gone = spawn(
+        &reg,
+        "p-owner",
+        "uninstall_app",
+        json!({"app": "nextcloud"}),
+    );
+    let c = pending(&reg).await;
+    reg.confirmations().resolve(c.id, Verdict::Approved);
+    gone.await.unwrap().unwrap();
+    assert_eq!(*policy.removed.lock().unwrap(), ["nextcloud".to_string()]);
 }

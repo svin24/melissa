@@ -507,6 +507,13 @@ pub fn approval_content(a: &Approval, target: &str) -> Markup {
             .ask
             .as_ref()
             .map(|k| (k.deciders.as_str(), k.asked.as_deref())),
+        // A member's request shows the call itself, not only the assistant's words.
+        input: a
+            .input
+            .as_ref()
+            .filter(|_| a.ask.is_some())
+            .map(Option::as_deref),
+        agent_words: a.agent_words,
     })
 }
 

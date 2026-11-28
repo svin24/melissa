@@ -57,4 +57,17 @@ impl melissa_agent::people::PeoplePolicy for People {
             tracing::warn!("who can open {app}: {e}");
         }
     }
+
+    fn member_of_agent(&self, agent: &str) -> Option<String> {
+        let a = self.lead.agents().registry().get(agent)?;
+        let person = a.personal.or(a.creator)?;
+        // Only a known member's: a creator can also be "lead", "ui" or the owner.
+        (self.auth.role_of(&person) == Some(melissa_auth::Role::Member)).then_some(person)
+    }
+
+    fn app_removed(&self, app: &str) {
+        if let Err(e) = self.apps.removed(app) {
+            tracing::warn!("who can open {app}: {e}");
+        }
+    }
 }

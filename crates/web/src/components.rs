@@ -3116,6 +3116,8 @@ mod tests {
             quote: None,
             network: &[],
             ask: None,
+            input: None,
+            agent_words: false,
         })
         .into_string()
     }
@@ -3141,6 +3143,8 @@ mod tests {
                 quote: None,
                 network: &[],
                 ask: Some(("alex or robin", asked)),
+                input: None,
+                agent_words: false,
             })
             .into_string()
         };
@@ -3165,6 +3169,44 @@ mod tests {
         );
     }
 
+    /// A member's request to run a command shows the command itself, under the assistant's
+    /// description of it (labelled as such).
+    #[test]
+    fn a_members_command_request_shows_the_real_command() {
+        let card = |input| {
+            permission_card(&PermissionCard {
+                id: 4,
+                target: "c-4",
+                title: "Run a command?",
+                consequence: "Tidy up old images",
+                reason: "destructive action",
+                kind: "Command",
+                detail: None,
+                destructive: true,
+                permanent: false,
+                yes: "Run it",
+                no: "Decline",
+                state: ApprovalState::Pending,
+                always: None,
+                quote: None,
+                network: &[],
+                ask: Some(("alex", None)),
+                input,
+                agent_words: true,
+            })
+            .into_string()
+        };
+        let html = card(Some(Some("rm -rf /var/lib/data")));
+        assert!(
+            html.contains("The assistant&#39;s description: ")
+                || html.contains("The assistant's description: "),
+            "{html}"
+        );
+        assert!(html.contains("<code>rm -rf /var/lib/data</code>"), "{html}");
+        let none = card(Some(None));
+        assert!(none.contains("didn"), "{none}");
+    }
+
     #[test]
     fn approval_cards_quote_the_owners_words_on_a_line_of_their_own() {
         let card = |quote| {
@@ -3185,6 +3227,8 @@ mod tests {
                 quote,
                 network: &[],
                 ask: None,
+                input: None,
+                agent_words: false,
             })
             .into_string()
         };

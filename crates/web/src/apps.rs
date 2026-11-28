@@ -852,6 +852,7 @@ async fn force_delete(
     let name = display_app(&app);
     match ui.lead.user_force_delete(&app).await {
         Ok(_) => {
+            forget_app(&ui, &app);
             ui.cluster.refresh_now().await;
             let msg = format!("{name} and its data are gone.");
             let extra = Extra {
@@ -957,6 +958,13 @@ async fn api_logs(
     tool_response(call(&ui, "app_logs", logs_args(&app, &q), false).await)
 }
 
+/// A force-deleted app's "Who can open it" goes with it.
+fn forget_app(ui: &Ui, app: &str) {
+    if let Err(e) = ui.settings.app_people().removed(app) {
+        tracing::warn!("who can open {app}: {e}");
+    }
+}
+
 async fn api_force_delete(
     State(ui): State<Ui>,
     Path(app): Path<String>,
@@ -976,6 +984,9 @@ async fn api_force_delete(
         );
     }
     let result: Result<ForceDeleted, LeadError> = ui.lead.user_force_delete(&app).await;
+    if result.is_ok() {
+        forget_app(&ui, &app);
+    }
     ui.cluster.refresh_now().await;
     match result {
         Ok(done) => Json(done).into_response(),
