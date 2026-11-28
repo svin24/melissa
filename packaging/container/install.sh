@@ -6,7 +6,11 @@
 #   sudo packaging/container/install.sh               preflight, install, start, print the UI URL
 #   sudo packaging/container/install.sh --preflight   only check the host
 #
-# Environment (all optional):
+# Environment (all optional). A reinstall keeps every choice of the earlier install: each variable
+# below defaults to the value in install.env (/var/lib/melissa-container), and a variable set in the
+# environment always wins. HOST_TAILSCALE=auto is stored as the yes/no it resolved to, so a host that
+# starts running tailscaled later does not change Melissa's Tailscale on a reinstall (HOST_TAILSCALE=auto
+# decides again). The install prints one line with the values it kept.
 #   CHANNEL=edge                    which published image to follow: edge (every master commit that
 #                                   passed the release gate) or stable (tagged releases)
 #   IMAGE=ghcr.io/svin24/melissa:$CHANNEL
@@ -49,6 +53,9 @@
 #                                   prints them (README, "Docker on the same host")
 #   NET_CHECK=yes                   after the start, check that the container can look up
 #                                   NET_CHECK_HOST=example.com (a DNS lookup; no: skip it)
+#   DRIVE_AUTOMOUNT=yes             the backup drive (Settings → Backups) is mounted when a backup
+#                                   uses it and unmounted after 10 idle minutes (a disk can sleep);
+#                                   no: mounted whenever it is plugged in (melissa-host-update)
 #
 # AppArmor (Ubuntu): install.sh installs and loads Melissa's own profile for its container
 # (/etc/apparmor.d/melissa-container, apparmor.sh) and runs the container under it, so Ubuntu's
@@ -67,15 +74,29 @@ STATE=/var/lib/melissa-container
 INSTALL_ENV=${INSTALL_ENV:-$STATE/install.env}
 CHANNEL=${CHANNEL:-edge}
 case "$CHANNEL" in edge | stable) ;; *) echo "melissa-install: CHANNEL must be edge or stable" >&2; exit 2 ;; esac
-# A reinstall keeps the image (and its update mode) it was installed with, unless IMAGE says otherwise.
-if [ -z "${IMAGE:-}" ] && [ -r "$INSTALL_ENV" ]; then
-    IMAGE=$(sed -n 's/^IMAGE=//p' "$INSTALL_ENV" | tr -d '"' | tail -n 1)
-    [ -n "${AUTO_UPDATE:-}" ] || AUTO_UPDATE=$(sed -n 's/^AUTO_UPDATE=//p' "$INSTALL_ENV" | tr -d '"' | tail -n 1)
-fi
-# The owner's update time is kept by a reinstall (Settings → Updates writes it to install.env).
-if [ -z "${SCHEDULE:-}" ] && [ -r "$INSTALL_ENV" ]; then
-    SCHEDULE=$(sed -n 's/^SCHEDULE=//p' "$INSTALL_ENV" | tr -d '"' | tail -n 1)
-fi
+# A reinstall keeps every choice of the earlier install (install.env, written by install_files),
+# unless the environment says otherwise: an explicit variable always wins. KEPT lists what was taken
+# from the file (printed once before the preflight).
+prev_get() { [ -r "$INSTALL_ENV" ] || return 0; sed -n "s/^$1=//p" "$INSTALL_ENV" | tr -d '"' | tail -n 1; }
+KEPT=''
+# keep VAR...: for each unset (or empty) VAR, the value install.env has. APP_ADDRESSES counts as set
+# when empty (APP_ADDRESSES= clears the earlier addresses).
+keep() {
+    local k v
+    for k in "$@"; do
+        if [ "$k" = APP_ADDRESSES ]; then [ -z "${APP_ADDRESSES+x}" ] || continue
+        else [ -z "${!k:-}" ] || continue; fi
+        v=$(prev_get "$k")
+        [ -n "$v" ] || continue
+        printf -v "$k" '%s' "$v"
+        KEPT="$KEPT $k=$v"
+    done
+}
+# The image and its update mode go together: a new IMAGE gets that image's default mode.
+if [ -z "${IMAGE:-}" ]; then keep IMAGE AUTO_UPDATE; fi
+# SCHEDULE is also changed by Settings → Updates (it writes install.env).
+keep SCHEDULE VERIFY UI_PORT UI_BIND APP_PORT_BASE BIND APP_ADDRESSES ALLOW_ADDRESS_MISMATCH \
+    SET_SYSCTLS HOST_TAILSCALE TAILSCALE_NAME DOCKER_FORWARD NET_CHECK NET_CHECK_HOST DRIVE_AUTOMOUNT
 SCHEDULE=${SCHEDULE:-daily-03}
 [[ $SCHEDULE =~ ^(daily|mon|tue|wed|thu|fri|sat|sun)-([01][0-9]|2[0-3])$ ]] \
     || { echo "melissa-install: SCHEDULE must be daily-HH or mon..sun-HH (HH 00..23)" >&2; exit 2; }
@@ -91,6 +112,8 @@ HOST_TAILSCALE=${HOST_TAILSCALE:-auto}
 DOCKER_FORWARD=${DOCKER_FORWARD:-auto}
 NET_CHECK=${NET_CHECK:-yes}
 NET_CHECK_HOST=${NET_CHECK_HOST:-example.com}
+DRIVE_AUTOMOUNT=${DRIVE_AUTOMOUNT:-yes}
+case "$DRIVE_AUTOMOUNT" in yes | no) ;; *) echo "melissa-install: DRIVE_AUTOMOUNT must be yes or no" >&2; exit 2 ;; esac
 SYS_NET=${SYS_NET:-/sys/class/net}
 case "$IMAGE" in localhost/*) AUTO_UPDATE=${AUTO_UPDATE:-local} ;; *) AUTO_UPDATE=${AUTO_UPDATE:-registry} ;; esac
 case "$AUTO_UPDATE" in registry | local | off) ;; *) echo "melissa-install: AUTO_UPDATE must be registry, local or off" >&2; exit 2 ;; esac
@@ -516,8 +539,10 @@ install_files() {
     # Outside the sed below: a failure there would silently drop the PublishPort line.
     host_ts=$(host_tailscale) || die "cannot tell whether the host runs Tailscale (HOST_TAILSCALE)"
     ts_port_line=$(tailscale_port_line) || die "cannot decide whether to publish Tailscale's port"
-    mkdir -p "$STATE/status" "$STATE/request" "$(dirname "$QUADLET")" "$LIBEXEC" "$SHARE"
-    chmod 0755 "$STATE" "$STATE/status"; chmod 0700 "$STATE/request"
+    # backup-drives: where the helper mounts the backup drive; the Quadlet shares it at
+    # /run/melissa-backup (it must exist before the container starts).
+    mkdir -p "$STATE/status" "$STATE/request" "$STATE/backup-drives" "$(dirname "$QUADLET")" "$LIBEXEC" "$SHARE"
+    chmod 0755 "$STATE" "$STATE/status" "$STATE/backup-drives"; chmod 0700 "$STATE/request"
     printf '%s\n' br_netfilter overlay > "$MODULES_FILE"
     sed -e "s#@IMAGE@#$IMAGE#" -e "s#@UI_BIND@#$UI_BIND#" \
         -e "s#@UI_PORT@#$UI_PORT#" -e "s#@BIND@#$BIND#" -e "s#@APP_PORT_BASE@#$APP_PORT_BASE#" \
@@ -540,6 +565,7 @@ install_files() {
     timer_ours=$(podman_timer_migrate "${timer_ours:-no}")
     cat > "$STATE/install.env" <<EOF
 # Written by packaging/container/install.sh; read by melissa-host-update and uninstall.sh.
+# Every install-time choice is here: a reinstall takes them as its defaults (an environment variable wins).
 IMAGE=$IMAGE
 AUTO_UPDATE=$AUTO_UPDATE
 SCHEDULE=$SCHEDULE
@@ -550,6 +576,15 @@ UI_PORT=$UI_PORT
 UI_BIND=$UI_BIND
 BIND=$BIND
 APP_PORT_BASE=$APP_PORT_BASE
+APP_ADDRESSES="${APP_ADDRESSES:-}"
+ALLOW_ADDRESS_MISMATCH=$ALLOW_ADDRESS_MISMATCH
+SET_SYSCTLS=$SET_SYSCTLS
+HOST_TAILSCALE=$host_ts
+TAILSCALE_NAME="${TAILSCALE_NAME:-}"
+DOCKER_FORWARD=$DOCKER_FORWARD
+NET_CHECK=$NET_CHECK
+NET_CHECK_HOST=$NET_CHECK_HOST
+DRIVE_AUTOMOUNT=$DRIVE_AUTOMOUNT
 TIMER_OURS=${timer_ours:-no}
 DOCKER_FORWARD_SUBNETS="$docker_subnets"
 EOF
@@ -926,9 +961,10 @@ wait_for() { # seconds, description, command...
 case "${1:-}" in
 --preflight) preflight; exit $? ;;
 "") ;;
-*) sed -n '2,58p' "$0"; exit 2 ;;
+*) sed -n '2,65p' "$0"; exit 2 ;;
 esac
 
+[ -z "$KEPT" ] || say "kept from the previous install (install.env; an environment variable overrides):$KEPT"
 preflight || die "preflight failed (see above)"
 mkdir -p "$STATE"
 apparmor_setup

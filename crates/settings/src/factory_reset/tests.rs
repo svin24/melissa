@@ -32,6 +32,7 @@ fn the_lists_never_reach_what_stays() {
         "/var/lib/melissa-container/request",
         "/run/melissa-update",
         "/run/melissa-update-request",
+        "/run/melissa-backup",
         "/var/lib/rancher",
         MARKER_DIR,
     ] {

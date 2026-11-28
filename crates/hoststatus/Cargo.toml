@@ -1,0 +1,15 @@
+[package]
+name = "melissa-hoststatus"
+version = "0.0.1"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Melissa: what the container host's helper reports (drives for backups, free space for the disk check)"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
